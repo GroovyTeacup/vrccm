@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { openUrl } from "@tauri-apps/plugin-opener";
+import { openPath, openUrl } from "@tauri-apps/plugin-opener";
 
 import type {
   AddOutcome,
@@ -20,6 +20,9 @@ import type {
   VisitStats,
   WorldPictures,
   MonthCount,
+  ReceiptPreview,
+  OverlayStatus,
+  Capabilities,
 } from "./types";
 
 export function worldsSearch(query: SearchArgs): Promise<World[]> {
@@ -156,6 +159,37 @@ export function visitsRecent(limit?: number): Promise<RecentVisit[]> {
   return invoke("visits_recent", { limit });
 }
 
+/**
+ * Render the VR receipt for a picture and return where the PNG landed.
+ *
+ * Milestone 1 has no headset output yet, so this is how the overlay's real data
+ * path is exercised: it reads the picture's library row, maps it to a receipt,
+ * and writes the panel to a file. Omit `path` to use the newest picture.
+ */
+export function vrReceiptPreview(path?: string): Promise<ReceiptPreview> {
+  return invoke("vr_receipt_preview", { path });
+}
+
+/** How the SteamVR overlay is doing. */
+export function vrOverlayStatus(): Promise<OverlayStatus> {
+  return invoke("vr_overlay_status");
+}
+
+/** What this build can do, so the UI can hide actions that would fail. */
+export function capabilities(): Promise<Capabilities> {
+  return invoke("capabilities");
+}
+
+/** Open the log folder, for attaching a log to a bug report. */
+export function logsOpen(): Promise<string> {
+  return invoke("logs_open");
+}
+
 export function openExternal(url: string): Promise<void> {
   return openUrl(url);
+}
+
+/** Open a local file with the OS default application. */
+export function openFile(path: string): Promise<void> {
+  return openPath(path);
 }

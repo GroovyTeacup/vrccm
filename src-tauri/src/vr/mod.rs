@@ -1,0 +1,436 @@
+//! The SteamVR receipt overlay.
+//!
+//! Milestone 1 is deliberately offline: this module can compose a panel and
+//! write it to a PNG, but it does not link OpenVR yet. That keeps `cargo check`
+//! and `cargo test` fast, and lets the layout be judged from a file rather than
+//! from inside a headset. Milestone 2 adds `openvr.rs` alongside this, feeding
+//! the same buffer to `SetOverlayRaw`.
+//!
+//! The pipeline is: read a library row, map it to a [`Receipt`], decode the
+//! screenshot, scale it to the panel, composite the caption over it, then hand
+//! the pixels to OpenVR in the channel order it wants. Each step is a plain
+//! function so it can be tested without a headset — and `vr_receipt_preview`
+//! runs the whole thing against the real database and writes a PNG, which is how
+//! milestone 1 is exercised.
+
+// `to_overlay_bytes` and some layout helpers exist for milestone 2's OpenVR
+// submission and are exercised only by tests until then.
+#![allow(dead_code)]
+
+pub mod layout;
+pub mod openvr;
+pub mod panel;
+pub mod receipt;
+pub mod text;
+pub mod theme;
+
+use tiny_skia::Pixmap;
+
+pub use panel::{render, Receipt};
+
+/// What a preview run produced, reported back to the UI so it can show the
+/// caption text alongside the PNG path rather than the user having to open the
+/// file to find out whether the data was right.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReceiptPreview {
+    /// Where the rendered PNG was written.
+    pub png: String,
+    pub world_name: String,
+    pub subtitle: String,
+    pub status: String,
+    pub in_library: bool,
+    /// The screenshot that was rendered, so the two can be compared.
+    pub picture: String,
+    /// Whether a headset accepted the panel. False is normal when no headset is
+    /// attached; the PNG is still written.
+    pub overlay: bool,
+    /// The overlay thread's state, so the UI can explain a `false` above.
+    pub overlay_state: openvr::Status,
+}
+
+pub const WIDTH: u32 = theme::WIDTH;
+pub const HEIGHT: u32 = theme::HEIGHT;
+
+/// Scale a decoded screenshot to exactly the panel size.
+///
+/// Screenshots are typically 1920x1080 or larger and there can be several
+/// waiting at once, so this is a box filter rather than a resampling one: it
+/// averages each source block instead of interpolating, which is both cheaper
+/// and closer to what a downscale should look like.
+///
+/// The output is exactly `WIDTH` x `HEIGHT` because the picture is drawn
+/// full-bleed across the panel. Sources that are not 16:9 are scaled to cover
+/// and centre-cropped, which matches how the gallery crops its thumbnails, so
+/// nothing is ever stretched.
+pub fn thumbnail_from(source: &Pixmap) -> Pixmap {
+    let (target_w, target_h) = (WIDTH, HEIGHT);
+    let (sw, sh) = (source.width(), source.height());
+
+    // Cover the panel: scale by the larger ratio so nothing letterboxes, then
+    // centre-crop the overflow.
+    let scale = (target_w as f32 / sw as f32).max(target_h as f32 / sh as f32);
+    let offset_x = (sw as f32 * scale - target_w as f32) / 2.0;
+    let offset_y = (sh as f32 * scale - target_h as f32) / 2.0;
+
+    let src = source.data();
+    let mut out = Pixmap::new(target_w, target_h).expect("panel size is non-zero");
+    let dst = out.data_mut();
+
+    for y in 0..target_h {
+        let sy0 = (((y as f32 + offset_y) / scale) as u32).min(sh - 1);
+        let sy1 = ((((y + 1) as f32 + offset_y) / scale).ceil() as u32).clamp(sy0 + 1, sh);
+        for x in 0..target_w {
+            let sx0 = (((x as f32 + offset_x) / scale) as u32).min(sw - 1);
+            let sx1 = ((((x + 1) as f32 + offset_x) / scale).ceil() as u32).clamp(sx0 + 1, sw);
+
+            let mut sums = [0u32; 4];
+            let mut count = 0u32;
+            for sy in sy0..sy1 {
+                for sx in sx0..sx1 {
+                    let index = ((sy * sw + sx) * 4) as usize;
+                    for channel in 0..4 {
+                        sums[channel] += src[index + channel] as u32;
+                    }
+                    count += 1;
+                }
+            }
+            let count = count.max(1);
+            let index = ((y * target_w + x) * 4) as usize;
+            for channel in 0..4 {
+                dst[index + channel] = (sums[channel] / count) as u8;
+            }
+        }
+    }
+    out
+}
+
+/// Load a screenshot and scale it for the panel. Returns `None` for anything
+/// unreadable, which the renderer draws as a placeholder.
+pub fn load_thumbnail(path: &std::path::Path) -> Option<Pixmap> {
+    let source = Pixmap::load_png(path).ok()?;
+    Some(thumbnail_from(&source))
+}
+
+/// Convert a rendered panel to the byte order OpenVR expects.
+///
+/// `tiny-skia` renders RGBA. `SetOverlayRaw` takes no format flag and OpenVR is
+/// documented to expect BGRA on Windows, so this swaps the red and blue
+/// channels. It is a single function on purpose: if the assumption turns out to
+/// be wrong in the headset, this is the only place to change, and the renderer
+/// and its tests stay untouched.
+pub fn to_overlay_bytes(pixmap: &Pixmap) -> Vec<u8> {
+    let mut bytes = pixmap.data().to_vec();
+    for pixel in bytes.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    bytes
+}
+
+/// Milestone 1's acceptance artefact: draw the panel and write it to a PNG so
+/// the layout can be inspected without a headset.
+pub fn write_preview(
+    receipt: &Receipt,
+    thumbnail: Option<&std::path::Path>,
+    out: &std::path::Path,
+) -> Result<(), String> {
+    let thumb = thumbnail.and_then(load_thumbnail);
+    let pixmap = render(receipt, thumb.as_ref());
+    if let Some(parent) = out.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    pixmap.save_png(out).map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tiny_skia::Color;
+
+    fn sample(width: u32, height: u32, color: Color) -> Pixmap {
+        let mut pixmap = Pixmap::new(width, height).unwrap();
+        pixmap.fill(color);
+        pixmap
+    }
+
+    fn receipt() -> Receipt {
+        Receipt {
+            world_name: "Sample World".into(),
+            subtitle: "Nov 28, 2026  ·  1920×1080".into(),
+            status: "Added to library".into(),
+            in_library: true,
+            path: "C:/Pictures/VRChat/shot.png".into(),
+        }
+    }
+
+    fn sample_path() -> std::path::PathBuf {
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("sample-data")
+            .join("VRChat_2026-11-26_23-47-50.746_1920x1080_wrld_00000000-0000-4000-8000-000000000002.png")
+    }
+
+    fn preview_path(name: &str) -> std::path::PathBuf {
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("vr-preview")
+            .join(name)
+    }
+
+    #[test]
+    fn a_screenshot_scales_to_the_panel_exactly() {
+        let source = sample(1920, 1080, Color::from_rgba8(10, 20, 30, 255));
+        let thumb = thumbnail_from(&source);
+        assert_eq!(thumb.width(), WIDTH);
+        assert_eq!(thumb.height(), HEIGHT);
+    }
+
+    #[test]
+    fn portrait_sources_are_cropped_to_the_panel_ratio() {
+        let source = sample(1080, 1920, Color::from_rgba8(10, 20, 30, 255));
+        let thumb = thumbnail_from(&source);
+        assert_eq!(thumb.width(), WIDTH);
+        assert_eq!(thumb.height(), HEIGHT);
+    }
+
+    #[test]
+    fn tiny_sources_still_produce_a_panel_sized_image() {
+        let source = sample(4, 3, Color::from_rgba8(200, 100, 50, 255));
+        let thumb = thumbnail_from(&source);
+        assert_eq!(thumb.width(), WIDTH);
+        assert_eq!(thumb.height(), HEIGHT);
+    }
+
+    #[test]
+    fn averaging_preserves_colour() {
+        let source = sample(64, 64, Color::from_rgba8(200, 100, 50, 255));
+        let thumb = thumbnail_from(&source);
+        let pixel = thumb.pixel(thumb.width() / 2, thumb.height() / 2).unwrap();
+        assert_eq!(pixel.red(), 200);
+        assert_eq!(pixel.green(), 100);
+        assert_eq!(pixel.blue(), 50);
+    }
+
+    #[test]
+    fn overlay_bytes_swap_red_and_blue() {
+        let source = sample(2, 2, Color::from_rgba8(10, 20, 30, 255));
+        let bytes = to_overlay_bytes(&source);
+        // BGRA order: blue first, then green, red, alpha.
+        assert_eq!(&bytes[0..4], &[30, 20, 10, 255]);
+    }
+
+    #[test]
+    fn overlay_bytes_leave_alpha_last() {
+        let source = sample(1, 1, Color::from_rgba8(1, 2, 3, 128));
+        let bytes = to_overlay_bytes(&source);
+        assert_eq!(bytes[3], source.data()[3]);
+    }
+
+    /// Milestone 1's acceptance artefact: render the panel to a file so the
+    /// layout can be inspected without a headset.
+    #[test]
+    fn preview_renders_to_a_png() {
+        let out = preview_path("receipt.png");
+        write_preview(&receipt(), None, &out).expect("preview should write");
+        assert!(out.is_file(), "expected {out:?}");
+        println!("wrote {}", out.display());
+    }
+
+    #[test]
+    fn preview_without_a_world_name_renders() {
+        let out = preview_path("receipt-unknown-world.png");
+        let receipt = Receipt {
+            world_name: String::new(),
+            subtitle: "Nov 28, 2026  ·  1920×1080".into(),
+            status: "Not in library".into(),
+            in_library: false,
+            path: String::new(),
+        };
+        write_preview(&receipt, None, &out).expect("preview should write");
+        assert!(out.is_file());
+    }
+
+    /// The panel with a real VRChat screenshot filling it, so the cover-crop,
+    /// the scrim and the rounded frame can be checked against a genuine capture
+    /// rather than a flat colour.
+    #[test]
+    fn preview_with_a_real_screenshot() {
+        let sample = sample_path();
+        if !sample.is_file() {
+            return; // The sample is optional; skip without it.
+        }
+        let out = preview_path("receipt-with-thumbnail.png");
+        let mut receipt = receipt();
+        receipt.path = sample.to_string_lossy().to_string();
+        write_preview(&receipt, Some(&sample), &out).expect("preview should write");
+        assert!(out.is_file());
+
+        // The panel must now contain actual picture content rather than the
+        // placeholder fill.
+        let pixmap = render(&receipt, load_thumbnail(&sample).as_ref());
+        let mut distinct = std::collections::HashSet::new();
+        for y in 8..HEIGHT / 2 {
+            for x in 8..WIDTH - 8 {
+                distinct.insert(pixmap.pixel(x, y).map(|pixel| pixel.red()).unwrap_or(0));
+            }
+        }
+        assert!(distinct.len() > 20, "picture looks flat: {} values", distinct.len());
+    }
+
+    /// A portrait capture must not stretch: it is scaled to cover the 16:9
+    /// panel and centre-cropped.
+    #[test]
+    fn portrait_thumbnail_is_cropped_not_stretched() {
+        let mut source = Pixmap::new(1080, 1920).unwrap();
+        source.fill(Color::from_rgba8(90, 40, 200, 255));
+        let thumb = thumbnail_from(&source);
+        assert_eq!(thumb.width(), WIDTH);
+        assert_eq!(thumb.height(), HEIGHT);
+        // The crop is horizontal, so the middle of the result is still the fill.
+        let pixel = thumb.pixel(WIDTH / 2, HEIGHT / 2).unwrap();
+        assert_eq!((pixel.red(), pixel.green(), pixel.blue()), (90, 40, 200));
+    }
+
+    /// Milestone 1's acceptance check, end to end: a real database row, the real
+    /// mapping, the real renderer, written to a PNG. This is the same path
+    /// `vr_receipt_preview` runs, minus the Tauri plumbing.
+    #[test]
+    fn a_library_row_renders_through_the_whole_pipeline() {
+        let sample = sample_path();
+        if !sample.is_file() {
+            return; // The sample is optional; skip without it.
+        }
+
+        let connection = crate::db::open_memory().unwrap();
+        let path = sample.to_string_lossy().to_string();
+        connection
+            .execute(
+                "INSERT INTO pictures (
+                    path, file_name, file_size, modified_at, taken_at, width, height,
+                    world_id, world_name, author_id, author_name, instance_id, note,
+                    players, search_text, indexed_at
+                ) VALUES (?1, ?2, 1, 1, '2026-11-26T23:47:50.746', 1920, 1080,
+                          'wrld_00000000-0000-4000-8000-000000000002', 'Sample World',
+                          'usr_1', 'Teacup', '', '', '[]', '', '')",
+                rusqlite::params![
+                    path,
+                    "VRChat_2026-11-26_23-47-50.746_1920x1080_wrld_00000000-0000-4000-8000-000000000002.png",
+                ],
+            )
+            .unwrap();
+
+        // The library status comes from the worlds table, which is empty here.
+        let detail = crate::pictures::get(&connection, &path).unwrap().unwrap();
+        let in_library = crate::db::world_exists(&connection, &detail.world_id).unwrap();
+        assert!(!in_library);
+
+        let receipt = receipt::from_detail(&detail, in_library);
+        assert_eq!(receipt.world_name, "Sample World");
+        assert_eq!(receipt.subtitle, "1920×1080  ·  23:47");
+        assert_eq!(receipt.status, "Not saved");
+
+        let out = preview_path("receipt-from-library.png");
+        write_preview(&receipt, Some(&sample), &out).expect("preview should write");
+        assert!(out.is_file());
+
+        // The picture must have made it through, and the panel must still be
+        // clipped to its rounded frame.
+        let pixmap = render(&receipt, load_thumbnail(&sample).as_ref());
+        let mut distinct = std::collections::HashSet::new();
+        for y in 8..HEIGHT / 2 {
+            for x in 8..WIDTH - 8 {
+                distinct.insert(pixmap.pixel(x, y).map(|pixel| pixel.red()).unwrap_or(0));
+            }
+        }
+        assert!(distinct.len() > 20, "picture looks flat: {} values", distinct.len());
+        assert_eq!(pixmap.pixel(0, 0).unwrap().alpha(), 0);
+    }
+
+    /// Print the panel as coarse ASCII so the layout can be checked in a
+    /// terminal. `cargo test --features vr ascii -- --nocapture`
+    #[test]
+    fn ascii_dump_for_layout_review() {
+        let pixmap = render(&receipt(), None);
+        // 8x8 blocks, mapped to a density ramp by alpha and luminance.
+        let (cols, rows) = (WIDTH as usize / 8, HEIGHT as usize / 8);
+        let ramp = b" .:-=+*#%@";
+        for row in 0..rows {
+            let mut line = String::with_capacity(cols);
+            for col in 0..cols {
+                let pixel = pixmap.pixel((col * 8 + 4) as u32, (row * 8 + 4) as u32).unwrap();
+                let value = if pixel.alpha() == 0 {
+                    0.0
+                } else {
+                    (pixel.red() as f32 + pixel.green() as f32 + pixel.blue() as f32) / (3.0 * 255.0)
+                };
+                let index = ((value * (ramp.len() - 1) as f32).round() as usize).min(ramp.len() - 1);
+                line.push(ramp[index] as char);
+            }
+            println!("{line}");
+        }
+    }
+
+    /// Text must actually be visible, not merely drawn off-screen.
+    #[test]
+    fn title_area_contains_ink() {
+        let mut value = receipt();
+        value.subtitle = String::new();
+        value.status = String::new();
+        let pixmap = render(&value, None);
+        let layout = super::layout::receipt();
+        let mut bright = 0;
+        for y in layout.title.y as u32..layout.title.bottom() as u32 {
+            for x in layout.title.x as u32..layout.title.right() as u32 {
+                if pixmap.pixel(x, y).map(|pixel| pixel.red()).unwrap_or(0) > 200 {
+                    bright += 1;
+                }
+            }
+        }
+        assert!(bright > 400, "expected title glyphs, found {bright} bright pixels");
+    }
+
+    #[test]
+    fn the_open_pill_contains_a_centred_label() {
+        let pixmap = render(&receipt(), None);
+        let layout = super::layout::receipt();
+        let mut ink = 0;
+        for y in layout.open.y as u32..layout.open.bottom() as u32 {
+            for x in layout.open.x as u32..layout.open.right() as u32 {
+                let pixel = pixmap.pixel(x, y).unwrap();
+                // Light label text on the translucent chip.
+                if pixel.red() > 200 && pixel.green() > 200 {
+                    ink += 1;
+                }
+            }
+        }
+        assert!(ink > 40, "expected a label in the open pill, found {ink}");
+    }
+
+    #[test]
+    fn the_status_dot_reports_library_state() {
+        let added = render(&receipt(), None);
+        let mut absent = receipt();
+        absent.status = "Not saved".into();
+        absent.in_library = false;
+        let missing = render(&absent, None);
+        let layout = super::layout::receipt();
+        let pixel_at = |pixmap: &Pixmap, x: f32, y: f32| {
+            pixmap
+                .pixel(x as u32, y as u32)
+                .map(|p| (p.red(), p.green(), p.blue()))
+        };
+        // The dot sits just left of the right-aligned label.
+        let y = layout.status.y + layout.status.h / 2.0;
+        let mut differs = false;
+        for x in layout.status.x as u32..layout.status.right() as u32 {
+            if pixel_at(&added, x as f32, y) != pixel_at(&missing, x as f32, y) {
+                differs = true;
+                break;
+            }
+        }
+        assert!(
+            differs,
+            "the status marker should differ between saved and unsaved worlds"
+        );
+    }
+}

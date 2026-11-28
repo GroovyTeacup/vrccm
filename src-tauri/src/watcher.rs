@@ -76,10 +76,14 @@ pub fn spawn(app: AppHandle) {
                 files = tick.files;
                 caught_up = true;
                 if tick.presence_changed {
-                    let _ = app.emit("presence", &tick.presence);
+                    if let Err(error) = app.emit("presence", &tick.presence) {
+                        log::warn!("could not emit presence: {error}");
+                    }
                 }
                 if tick.visits_changed {
-                    let _ = app.emit("world-visited", ());
+                    if let Err(error) = app.emit("world-visited", ()) {
+                        log::warn!("could not emit world-visited: {error}");
+                    }
                 }
                 let now = Instant::now();
                 for path in tick.screenshots {
@@ -128,7 +132,11 @@ fn poll(app: &AppHandle, mut files: HashMap<String, FileCursor>, caught_up: bool
         });
         let length = match std::fs::metadata(path) {
             Ok(metadata) => metadata.len(),
-            Err(_) => continue,
+            Err(error) => {
+                // A log can be deleted or rotated mid-session; not fatal.
+                log::debug!("could not stat log {}: {error}", path.display());
+                continue;
+            }
         };
         if !caught_up && newest.as_ref() != Some(&key) {
             cursor.position = length;
@@ -141,7 +149,10 @@ fn poll(app: &AppHandle, mut files: HashMap<String, FileCursor>, caught_up: bool
         let read_from = if !caught_up { 0 } else { cursor.position };
         let chunk = match read_from_offset(path, read_from) {
             Ok(read) => read,
-            Err(_) => continue,
+            Err(error) => {
+                log::warn!("could not read log {}: {error}", path.display());
+                continue;
+            }
         };
         let (bytes, lines) = complete_lines(&chunk);
         cursor.position = read_from + bytes as u64;
@@ -314,7 +325,9 @@ async fn index_ready(app: &AppHandle, pending: &mut Vec<PendingShot>) {
     }
     pending.retain(|shot| now < shot.give_up && (shot.indexed.is_none() || now < shot.settle_until));
     if changed {
-        let _ = app.emit("picture-added", ());
+        if let Err(error) = app.emit("picture-added", ()) {
+            log::warn!("could not emit picture-added: {error}");
+        }
     }
     drop(guard);
 
@@ -376,7 +389,11 @@ fn list_logs() -> Vec<PathBuf> {
                 }
             })
             .collect(),
-        Err(_) => return Vec::new(),
+        Err(error) => {
+            // Normal when VRChat is not installed: the watcher then just idles.
+            log::debug!("no VRChat log directory at {}: {error}", dir.display());
+            return Vec::new();
+        }
     };
     files.sort_by_key(|(_, modified)| *modified);
     files.into_iter().map(|(path, _)| path).collect()

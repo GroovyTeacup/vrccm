@@ -178,6 +178,38 @@ export type MonthCount = {
   count: number;
 };
 
+/**
+ * The result of a VR receipt preview: where the panel PNG was written, and the
+ * caption text that went into it. Milestone 1 has no headset output, so this is
+ * how the overlay's data path is inspected.
+ */
+export type ReceiptPreview = {
+  png: string;
+  worldName: string;
+  subtitle: string;
+  status: string;
+  inLibrary: boolean;
+  picture: string;
+  /** Whether a headset accepted the panel. False is normal with no HMD attached. */
+  overlay: boolean;
+  /** The overlay thread's state, explaining `overlay`. */
+  overlayState: OverlayStatus;
+};
+
+export type OverlayStatus =
+  | { state: "unavailable"; detail: string }
+  | { state: "waitingForHeadset" }
+  | { state: "ready" }
+  | { state: "failed"; detail: string };
+
+/** What the running build can do. */
+export type Capabilities = {
+  /** Whether the SteamVR overlay is compiled in. */
+  vr: boolean;
+  /** Whether the SteamVR runtime was found. False still allows PNG previews. */
+  steamvr: boolean;
+};
+
 export type IndexProgress = {
   done: number;
   total: number;

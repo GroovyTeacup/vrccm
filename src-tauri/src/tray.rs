@@ -46,9 +46,17 @@ pub fn init(app: &AppHandle) -> tauri::Result<()> {
 /// keeps the idle footprint small: closing destroys the webview entirely.
 pub fn show(app: &AppHandle) -> tauri::Result<()> {
     if let Some(window) = app.get_webview_window(WINDOW) {
-        let _ = window.show();
-        let _ = window.unminimize();
-        let _ = window.set_focus();
+        // A window that exists but will not focus is a real problem, but not
+        // worth failing the whole action over.
+        if let Err(error) = window.show() {
+            log::warn!("could not show the window: {error}");
+        }
+        if let Err(error) = window.unminimize() {
+            log::warn!("could not unminimize the window: {error}");
+        }
+        if let Err(error) = window.set_focus() {
+            log::warn!("could not focus the window: {error}");
+        }
         return Ok(());
     }
     build(app)?;
@@ -90,7 +98,9 @@ pub fn follow_presence(app: &AppHandle) {
             _ => "VRCCM — not in VRChat".to_string(),
         };
         if let Some(tray) = handle.tray_by_id(TRAY_ID) {
-            let _ = tray.set_tooltip(Some(&label));
+            if let Err(error) = tray.set_tooltip(Some(&label)) {
+                log::warn!("could not set the tray tooltip: {error}");
+            }
         }
     });
 }

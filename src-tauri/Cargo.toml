@@ -15,16 +15,31 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 flate2 = "1"
+# Optional: the VR overlay renderer. Off by default so a plain `cargo check`
+# never needs the OpenVR C++ build.
+fontdue = { version = "0.9", optional = true }
+# Loads openvr_api.dll at runtime instead of linking OpenVR's C++ headers. This
+# is deliberate: it keeps CMake out of the build, and it means a machine without
+# SteamVR installed gets a clean "unavailable" rather than a link error. The
+# FnTable function-pointer indices are verified against `openvr_capi.h` and
+# documented in `src/vr/openvr.rs`.
+libloading = { version = "0.8", optional = true }
+log = "0.4"
 reqwest = { version = "0.12", default-features = false, features = ["charset", "http2", "native-tls"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", features = ["protocol-asset", "tray-icon"] }
+tauri-plugin-log = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-single-instance = "2"
 tokio = { version = "1", features = ["sync", "time"] }
+tiny-skia = { version = "0.12", optional = true }
 url = "2"
 
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
+# Renders the SteamVR overlay panel and submits it to OpenVR. The OpenVR runtime
+# is loaded dynamically at runtime, so this feature adds no C++ build step.
+vr = ["dep:fontdue", "dep:tiny-skia", "dep:libloading"]

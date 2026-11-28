@@ -14,3 +14,9 @@ test.txt
 .idea/
 .DS_Store
 Thumbs.db
+
+# Local agent state, not part of the project
+.cursor/hooks/state/
+
+# Kept local: agent conventions, not shipped with the app
+AGENTS.md

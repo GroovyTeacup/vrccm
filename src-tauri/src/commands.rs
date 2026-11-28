@@ -5,10 +5,13 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::api::{self, Cookies};
 use crate::db::{self, SearchQuery, WorldDto};
+use crate::logging;
 use crate::pictures;
-use crate::settings::{self, Config, TagMap};
-use crate::worlds::{self, MappedWorld};
+use crate::settings::{self, Config, TagMap};use crate::worlds::{self, MappedWorld};
 use crate::AppState;
+
+#[cfg(feature = "vr")]
+use crate::vr;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -797,6 +800,127 @@ pub fn world_visits(state: State<AppState>, id: String) -> Result<db::VisitStats
 pub fn visits_recent(state: State<AppState>, limit: Option<usize>) -> Result<Vec<db::RecentVisit>, String> {
     let connection = lock_db(&state)?;
     db::recent_visits(&connection, limit.unwrap_or(20).clamp(1, 200))
+}
+
+/// Render the newest screenshot through the VR receipt renderer and return the
+/// PNG path.
+///
+/// `path` renders a specific picture instead of the newest one, which is what
+/// the gallery passes when previewing a chosen shot.
+///
+/// With the `vr` feature the panel is rendered, written beside the database for
+/// inspection, and pushed to OpenVR. The PNG is always written; `overlay` says
+/// whether a headset accepted it, so the UI can tell the difference between
+/// "rendered" and "showing in your headset".
+///
+/// A stub exists without the `vr` feature so the command is always registered:
+/// the frontend should not have to know which features were compiled in, and a
+/// clear error beats an opaque "command not found".
+#[cfg(feature = "vr")]
+#[tauri::command]
+pub fn vr_receipt_preview(
+    state: State<AppState>,
+    path: Option<String>,
+) -> Result<vr::ReceiptPreview, String> {
+    let connection = lock_db(&state)?;
+
+    let detail = match path {
+        Some(path) => pictures::get(&connection, &path)?
+            .ok_or_else(|| "That picture is not in the library.".to_string())?,
+        None => {
+            let found = pictures::search(&connection, "", "taken", "", &[], false, false)?;
+            found
+                .into_iter()
+                .next()
+                .and_then(|picture| pictures::get(&connection, &picture.path).ok().flatten())
+                .ok_or_else(|| "There are no pictures to preview yet.".to_string())?
+        }
+    };
+
+    let in_library = db::world_exists(&connection, &detail.world_id)?;
+    let receipt = vr::receipt::from_detail(&detail, in_library);
+    drop(connection);
+
+    // Written beside the database rather than into the app bundle: this is a
+    // diagnostic artefact, and it must be somewhere the user can open.
+    let out = state
+        .db_path
+        .parent()
+        .unwrap_or(&state.thumbs_dir)
+        .join("vr-receipt.png");
+    let photo = std::path::Path::new(&detail.path);
+    vr::write_preview(&receipt, Some(photo), &out)?;
+
+    let overlay = vr::openvr::publish(&receipt, Some(photo)).is_some();
+
+    Ok(vr::ReceiptPreview {
+        png: out.to_string_lossy().to_string(),
+        world_name: receipt.world_name,
+        subtitle: receipt.subtitle,
+        status: receipt.status,
+        in_library,
+        picture: detail.path,
+        overlay,
+        overlay_state: vr::openvr::status(),
+    })
+}
+
+#[cfg(not(feature = "vr"))]
+#[tauri::command]
+pub fn vr_receipt_preview(_state: State<AppState>, _path: Option<String>) -> Result<(), String> {
+    Err("This build was compiled without the `vr` feature.".to_string())
+}
+
+/// What this build can do, so the UI can hide actions that would fail.
+///
+/// The `vr` cargo feature is off by default, which means `vr_receipt_preview`
+/// resolves to a stub that always errors. Reporting capabilities up front is
+/// better than showing a button whose only outcome is "Couldn't render".
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Capabilities {
+    /// Whether the SteamVR overlay is compiled in.
+    pub vr: bool,
+    /// Whether the SteamVR runtime was found on this machine. False does not
+    /// stop the PNG preview from working.
+    pub steamvr: bool,
+}
+
+#[tauri::command]
+pub fn capabilities() -> Capabilities {
+    #[cfg(feature = "vr")]
+    {
+        Capabilities {
+            vr: true,
+            steamvr: vr::openvr::runtime_available(),
+        }
+    }
+    #[cfg(not(feature = "vr"))]
+    {
+        Capabilities {
+            vr: false,
+            steamvr: false,
+        }
+    }
+}
+
+/// Open the log folder, so a user can attach the log to a bug report.
+#[tauri::command]
+pub fn logs_open(app: AppHandle) -> Result<String, String> {
+    logging::open_log_dir(app)
+}
+
+/// How the SteamVR overlay is doing, for a status line in the UI.
+#[cfg(feature = "vr")]
+#[tauri::command]
+pub fn vr_overlay_status() -> vr::openvr::Status {
+    vr::openvr::status()
+}
+
+#[cfg(not(feature = "vr"))]
+#[tauri::command]
+pub fn vr_overlay_status() -> String {
+    "unavailable".to_string()
 }
 
 pub async fn index_pictures_startup(app: &AppHandle, state: &AppState) -> Result<pictures::IndexReport, String> {

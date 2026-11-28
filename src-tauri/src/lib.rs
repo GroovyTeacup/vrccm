@@ -2,12 +2,16 @@ mod api;
 mod commands;
 mod db;
 mod import;
+mod logging;
 mod pictures;
 mod query;
 mod settings;
 mod tray;
 mod watcher;
 mod worlds;
+
+#[cfg(feature = "vr")]
+mod vr;
 
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -31,6 +35,10 @@ pub struct AppState {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let context = tauri::generate_context!();
+    let identifier = context.config().identifier.clone();
+    logging::install_panic_hook();
+
     tauri::Builder::default()
         // Registered first: a second launch must hand off to this instance
         // before any other plugin initializes, so two watchers never share the
@@ -38,10 +46,12 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
             let _ = tray::show(app);
         }))
+        .plugin(logging::plugin(&identifier))
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
+            log::info!("VRCCM starting; data at {}", dir.display());
             let thumbs_dir = dir.join("thumbnails");
             std::fs::create_dir_all(&thumbs_dir)?;
             let db_path = dir.join("vrccm.db");
@@ -49,12 +59,17 @@ pub fn run() {
             let config_path = dir.join("config.json");
             let (config, config_load_error) = match settings::load(&config_path) {
                 Ok(config) => (config, None),
-                Err(error) => (settings::Config::default(), Some(error)),
+                Err(error) => {
+                    log::warn!("config could not be read, using defaults: {error}");
+                    (settings::Config::default(), Some(error))
+                }
             };
             let client = api::VrchatClient::new()?;
             let scope = app.asset_protocol_scope();
             for folder in &config.picture_folders {
-                let _ = scope.allow_directory(folder, true);
+                if let Err(error) = scope.allow_directory(folder, true) {
+                    log::warn!("could not allow picture folder {folder}: {error}");
+                }
             }
             app.manage(AppState {
                 db: Mutex::new(conn),
@@ -72,12 +87,20 @@ pub fn run() {
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let state = handle.state::<AppState>();
-                let _ = commands::index_pictures_startup(&handle, &state).await;
+                if let Err(error) = commands::index_pictures_startup(&handle, &state).await {
+                    log::error!("startup picture index failed: {error}");
+                }
             });
             watcher::spawn(app.handle().clone());
-            tray::init(app.handle())?;
+            #[cfg(feature = "vr")]
+            vr::openvr::spawn();
+            if let Err(error) = tray::init(app.handle()) {
+                log::error!("tray could not be initialised: {error}");
+                return Err(error.into());
+            }
             tray::follow_presence(app.handle());
             tray::build(app.handle())?;
+            log::info!("VRCCM ready");
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -118,8 +141,12 @@ pub fn run() {
             commands::presence_get,
             commands::world_visits,
             commands::visits_recent,
+            commands::vr_receipt_preview,
+            commands::vr_overlay_status,
+            commands::capabilities,
+            commands::logs_open,
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building VRCCM")
         .run(|app, event| {
             // Destroying the last window would normally end the process. The

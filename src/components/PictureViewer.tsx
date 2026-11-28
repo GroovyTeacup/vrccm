@@ -1,7 +1,7 @@
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 
-import { worldAdd, worldGet } from "../api";
+import { capabilities, openFile, vrReceiptPreview, worldAdd, worldGet } from "../api";
 import type { Picture, PictureDetail, PicturePlayer, World } from "../types";
 import { Thumb } from "./Thumb";
 
@@ -38,6 +38,11 @@ export function PictureViewer({
   const [failed, setFailed] = useState(false);
   const [playerFilter, setPlayerFilter] = useState("");
   const [copyState, setCopyState] = useState<"idle" | "copying" | "copied" | "failed">("idle");
+  const [vrState, setVrState] = useState<"idle" | "working" | "rendered" | "shown" | "failed">("idle");
+  // Hidden until the build confirms it has the renderer. Without this the button
+  // appears in every build and fails with "Couldn't render" when the `vr` feature
+  // is off.
+  const [vrReady, setVrReady] = useState(false);
   const extra = detail && detail.path === summary.path ? detail : null;
   const title = summary.worldName || summary.fileName || "Picture";
   const ratio = summary.width && summary.height ? summary.width / summary.height : 16 / 9;
@@ -55,9 +60,30 @@ export function PictureViewer({
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
+    capabilities().then(
+      (result) => {
+        if (!cancelled) {
+          setVrReady(result.vr);
+        }
+      },
+      () => {
+        // A build without the command at all: keep the button hidden.
+        if (!cancelled) {
+          setVrReady(false);
+        }
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
     setFailed(false);
     setPlayerFilter("");
     setCopyState("idle");
+    setVrState("idle");
   }, [summary.path]);
 
   const nearby = windowAround(pictures, summary.path, frameCount);
@@ -100,6 +126,31 @@ export function PictureViewer({
       setCopyState("copied");
     } catch {
       setCopyState("failed");
+    }
+  }
+
+  /**
+   * Render this picture as the VR receipt panel and send it to SteamVR.
+   *
+   * The PNG is written regardless, so this also works with no headset attached —
+   * which is the normal case for a Quest over Virtual Desktop. When no headset
+   * takes the panel, open the PNG instead so the result is still visible.
+   */
+  async function previewReceipt() {
+    setVrState("working");
+    try {
+      const result = await vrReceiptPreview(summary.path);
+      if (result.overlay) {
+        setVrState("shown");
+      } else {
+        setVrState("rendered");
+        await openFile(result.png);
+      }
+    } catch (reason) {
+      setVrState("failed");
+      // Not surfaced in the UI, but recorded: the log is the place to find out
+      // why, and this is the class of error that used to vanish entirely.
+      console.error("VR receipt render failed", reason);
     }
   }
 
@@ -241,6 +292,17 @@ export function PictureViewer({
         >
           {copyLabel(copyState)}
         </button>
+        {vrReady ? (
+          <button
+            type="button"
+            className="secondary wide picture-copy"
+            disabled={vrState === "working"}
+            title="Render this picture as the SteamVR receipt panel"
+            onClick={() => void previewReceipt()}
+          >
+            {vrLabel(vrState)}
+          </button>
+        ) : null}
         {summary.worldId ? (
           <PictureWorld
             id={summary.worldId}
@@ -473,6 +535,22 @@ function copyLabel(state: "idle" | "copying" | "copied" | "failed"): string {
     return "Couldn't copy";
   }
   return "Copy image";
+}
+
+function vrLabel(state: "idle" | "working" | "rendered" | "shown" | "failed"): string {
+  if (state === "working") {
+    return "Rendering…";
+  }
+  if (state === "shown") {
+    return "Showing in headset";
+  }
+  if (state === "rendered") {
+    return "Rendered (no headset)";
+  }
+  if (state === "failed") {
+    return "Couldn't render";
+  }
+  return "Send to VR";
 }
 
 function formatTaken(value: string): string {
