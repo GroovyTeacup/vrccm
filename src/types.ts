@@ -22,8 +22,24 @@ export type World = {
   lastRefreshedAt: string | null;
   favorited: boolean;
   fetchError: string | null;
+  lastVisitedAt: string | null;
+  visitCount: number;
   userTags: string[];
   apiTags: string[];
+};
+
+export type VisitStats = {
+  count: number;
+  firstAt: string | null;
+  lastAt: string | null;
+};
+
+export type RecentVisit = {
+  worldId: string;
+  worldName: string;
+  lastAt: string;
+  count: number;
+  inLibrary: boolean;
 };
 
 export type AddOutcome = {
@@ -44,7 +60,15 @@ export type SearchArgs = {
   sort: SortKey;
 };
 
-export type SortKey = "added" | "name" | "updated" | "visits" | "favorites" | "created" | "visited";
+export type SortKey =
+  | "added"
+  | "name"
+  | "updated"
+  | "visits"
+  | "favorites"
+  | "created"
+  | "visited"
+  | "myvisits";
 
 export type Presence = {
   worldId: string;

@@ -16,6 +16,8 @@ import type {
   PictureDetail,
   PictureSort,
   Presence,
+  RecentVisit,
+  VisitStats,
   WorldPictures,
   MonthCount,
 } from "./types";
@@ -144,6 +146,14 @@ export function picturesReindexIfEmpty(): Promise<IndexReport> {
 
 export function presenceGet(): Promise<Presence | null> {
   return invoke("presence_get");
+}
+
+export function worldVisits(id: string): Promise<VisitStats> {
+  return invoke("world_visits", { id });
+}
+
+export function visitsRecent(limit?: number): Promise<RecentVisit[]> {
+  return invoke("visits_recent", { limit });
 }
 
 export function openExternal(url: string): Promise<void> {

@@ -2,7 +2,7 @@ import { convertFileSrc } from "@tauri-apps/api/core";
 import { useEffect, useState } from "react";
 
 import { openExternal, picturesForWorld } from "../api";
-import { formatCount, formatWhen, instanceLaunchUrl, platformLabel, youtubeUrl } from "../format";
+import { formatCount, formatWhen, instanceLaunchUrl, platformLabel, visitText, youtubeUrl } from "../format";
 import type { Picture, World, WorldPictures } from "../types";
 import { Thumb } from "./Thumb";
 import { TagField } from "./TagField";
@@ -185,6 +185,10 @@ export function WorldDrawer({
         <div>
           <dt>Visits</dt>
           <dd>{formatCount(world.visits)}</dd>
+        </div>
+        <div>
+          <dt>Your visits</dt>
+          <dd>{visitText(world)}</dd>
         </div>
         <div>
           <dt>Favorites</dt>

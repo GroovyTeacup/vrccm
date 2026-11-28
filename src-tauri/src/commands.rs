@@ -787,6 +787,18 @@ pub fn presence_get(state: State<AppState>) -> Option<crate::watcher::Presence> 
     state.presence.lock().ok().and_then(|presence| presence.clone())
 }
 
+#[tauri::command]
+pub fn world_visits(state: State<AppState>, id: String) -> Result<db::VisitStats, String> {
+    let connection = lock_db(&state)?;
+    db::visit_stats(&connection, &id)
+}
+
+#[tauri::command]
+pub fn visits_recent(state: State<AppState>, limit: Option<usize>) -> Result<Vec<db::RecentVisit>, String> {
+    let connection = lock_db(&state)?;
+    db::recent_visits(&connection, limit.unwrap_or(20).clamp(1, 200))
+}
+
 pub async fn index_pictures_startup(app: &AppHandle, state: &AppState) -> Result<pictures::IndexReport, String> {
     index_pictures(app, state, IndexRun::Startup).await
 }

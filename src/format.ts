@@ -16,6 +16,18 @@ export function formatCount(value: number | null): string {
   return value.toLocaleString();
 }
 
+/** Your own visit count, paired with when you were last there. */
+export function visitText(world: { visitCount: number; lastVisitedAt: string | null }): string {
+  if (world.visitCount <= 0) {
+    return "Never";
+  }
+  const times = world.visitCount === 1 ? "Once" : `${world.visitCount.toLocaleString()} times`;
+  if (!world.lastVisitedAt) {
+    return times;
+  }
+  return `${times} · last ${formatWhen(world.lastVisitedAt)}`;
+}
+
 const PLATFORM_LABELS: Record<string, string> = {
   standalonewindows: "PC",
   android: "Quest",

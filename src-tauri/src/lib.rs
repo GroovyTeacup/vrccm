@@ -5,6 +5,7 @@ mod import;
 mod pictures;
 mod query;
 mod settings;
+mod tray;
 mod watcher;
 mod worlds;
 
@@ -31,6 +32,12 @@ pub struct AppState {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        // Registered first: a second launch must hand off to this instance
+        // before any other plugin initializes, so two watchers never share the
+        // same SQLite file.
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            let _ = tray::show(app);
+        }))
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
@@ -68,7 +75,19 @@ pub fn run() {
                 let _ = commands::index_pictures_startup(&handle, &state).await;
             });
             watcher::spawn(app.handle().clone());
+            tray::init(app.handle())?;
+            tray::follow_presence(app.handle());
+            tray::build(app.handle())?;
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            // Closing destroys the window instead of hiding it, so no webview
+            // stays resident. The Rust process keeps the log watcher alive, and
+            // the tray rebuilds the window when asked.
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.destroy();
+            }
         })
         .invoke_handler(tauri::generate_handler![
             commands::worlds_search,
@@ -97,7 +116,20 @@ pub fn run() {
             commands::pictures_reindex,
             commands::pictures_reindex_if_empty,
             commands::presence_get,
+            commands::world_visits,
+            commands::visits_recent,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running VRCCM");
+        .build(tauri::generate_context!())
+        .expect("error while building VRCCM")
+        .run(|app, event| {
+            // Destroying the last window would normally end the process. The
+            // tray owns the app's lifetime instead, so the log watcher keeps
+            // running with no window and no webview.
+            if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
+                if code.is_none() {
+                    api.prevent_exit();
+                }
+            }
+            let _ = app;
+        });
 }

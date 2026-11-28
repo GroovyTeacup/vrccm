@@ -107,3 +107,23 @@ CREATE TABLE IF NOT EXISTS log_offsets (
     path TEXT PRIMARY KEY,
     position INTEGER NOT NULL
 );
+
+-- One row per world entry, including worlds that are not in the library. The
+-- library holds what the user chose to keep; this holds where they actually
+-- went. Deliberately no foreign key to worlds: removing a world from the
+-- library must not erase the fact that it was visited.
+--
+-- (world_id, entered_at) is unique because the log is re-read from the start
+-- on launch, so the same entry line is parsed many times. The log stamp is the
+-- natural key that makes those repeats collapse instead of accumulating.
+CREATE TABLE IF NOT EXISTS world_visits (
+    id INTEGER PRIMARY KEY,
+    world_id TEXT NOT NULL,
+    world_name TEXT NOT NULL DEFAULT '',
+    location TEXT NOT NULL DEFAULT '',
+    entered_at TEXT NOT NULL,
+    UNIQUE (world_id, entered_at)
+);
+
+CREATE INDEX IF NOT EXISTS idx_world_visits_world ON world_visits(world_id);
+CREATE INDEX IF NOT EXISTS idx_world_visits_entered ON world_visits(entered_at);

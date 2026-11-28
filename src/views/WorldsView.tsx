@@ -909,9 +909,10 @@ export function WorldsView({
               >
                 <option value="added">Recently added</option>
                 <option value="visited">Recently visited</option>
+                <option value="myvisits">Most visited by me</option>
                 <option value="name">Name</option>
                 <option value="updated">Updated</option>
-                <option value="visits">Visits</option>
+                <option value="visits">Visits (worldwide)</option>
                 <option value="favorites">Favorites</option>
                 <option value="created">Created</option>
               </select>

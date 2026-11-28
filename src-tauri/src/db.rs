@@ -13,7 +13,7 @@ w.capacity, w.recommended_capacity, w.release_status, \
 w.image_url, w.thumbnail_image_url, w.thumbnail_path, \
 w.created_at, w.updated_at, w.publication_date, w.labs_publication_date, \
 w.visits, w.api_favorite_count, w.preview_youtube_id, w.platforms, \
-w.added_at, w.last_refreshed_at, w.favorited, w.fetch_error";
+w.added_at, w.last_refreshed_at, w.favorited, w.fetch_error, w.last_visited_at";
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -41,8 +41,28 @@ pub struct WorldDto {
     pub last_refreshed_at: Option<String>,
     pub favorited: bool,
     pub fetch_error: Option<String>,
+    pub last_visited_at: Option<String>,
+    pub visit_count: i64,
     pub user_tags: Vec<String>,
     pub api_tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct VisitStats {
+    pub count: i64,
+    pub first_at: Option<String>,
+    pub last_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RecentVisit {
+    pub world_id: String,
+    pub world_name: String,
+    pub last_at: String,
+    pub count: i64,
+    pub in_library: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -99,7 +119,7 @@ pub fn init(connection: &Connection) -> Result<(), String> {
             .execute_batch(SCHEMA)
             .map_err(|error| error.to_string())?;
         connection
-            .pragma_update(None, "user_version", 5_i64)
+            .pragma_update(None, "user_version", 6_i64)
             .map_err(|error| error.to_string())?;
     } else if version < 2 {
         connection
@@ -174,6 +194,28 @@ pub fn init(connection: &Connection) -> Result<(), String> {
             .map_err(|error| error.to_string())?;
         connection
             .pragma_update(None, "user_version", 5_i64)
+            .map_err(|error| error.to_string())?;
+    }
+    if version != 0 && version < 6 {
+        connection
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS world_visits (
+                    id INTEGER PRIMARY KEY,
+                    world_id TEXT NOT NULL,
+                    world_name TEXT NOT NULL DEFAULT '',
+                    location TEXT NOT NULL DEFAULT '',
+                    entered_at TEXT NOT NULL,
+                    UNIQUE (world_id, entered_at)
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_world_visits_world ON world_visits(world_id);
+                 CREATE INDEX IF NOT EXISTS idx_world_visits_entered ON world_visits(entered_at);
+                 INSERT OR IGNORE INTO world_visits (world_id, world_name, entered_at)
+                    SELECT id, name, last_visited_at FROM worlds
+                    WHERE last_visited_at IS NOT NULL;",
+            )
+            .map_err(|error| error.to_string())?;
+        connection
+            .pragma_update(None, "user_version", 6_i64)
             .map_err(|error| error.to_string())?;
     }
     Ok(())
@@ -717,6 +759,10 @@ fn order_clause(sort: &str) -> &'static str {
         "updated" => "ORDER BY COALESCE(w.updated_at, '') DESC, w.id ASC",
         "visits" => "ORDER BY COALESCE(w.visits, -1) DESC, w.id ASC",
         "visited" => "ORDER BY COALESCE(w.last_visited_at, '') DESC, w.id ASC",
+        "myvisits" => {
+            "ORDER BY (SELECT COUNT(*) FROM world_visits v WHERE v.world_id = w.id) DESC, \
+             COALESCE(w.last_visited_at, '') DESC, w.id ASC"
+        }
         "favorites" => "ORDER BY COALESCE(w.api_favorite_count, -1) DESC, w.id ASC",
         "created" => "ORDER BY COALESCE(w.created_at, '') DESC, w.id ASC",
         _ => "ORDER BY w.added_at DESC, w.id ASC",
@@ -754,7 +800,21 @@ fn query_worlds(
     drop(rows);
     drop(statement);
     attach_tags(connection, &mut worlds)?;
+    attach_visit_counts(connection, &mut worlds)?;
     Ok(worlds)
+}
+
+/// Fill in `visit_count` for a batch of worlds with a single grouped query.
+fn attach_visit_counts(connection: &Connection, worlds: &mut [WorldDto]) -> Result<(), String> {
+    if worlds.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<String> = worlds.iter().map(|world| world.id.clone()).collect();
+    let counts = visit_counts(connection, &ids)?;
+    for world in worlds.iter_mut() {
+        world.visit_count = counts.get(&world.id).copied().unwrap_or(0);
+    }
+    Ok(())
 }
 
 fn read_world(row: &rusqlite::Row<'_>) -> Result<WorldDto, String> {
@@ -785,6 +845,8 @@ fn read_world(row: &rusqlite::Row<'_>) -> Result<WorldDto, String> {
         last_refreshed_at: row.get(20).map_err(|error| error.to_string())?,
         favorited: favorited != 0,
         fetch_error: row.get(22).map_err(|error| error.to_string())?,
+        last_visited_at: row.get(23).map_err(|error| error.to_string())?,
+        visit_count: 0,
         user_tags: Vec::new(),
         api_tags: Vec::new(),
     })
@@ -826,15 +888,120 @@ fn attach_tags(connection: &Connection, worlds: &mut [WorldDto]) -> Result<(), S
     Ok(())
 }
 
-pub fn note_visit(connection: &Connection, id: &str, at: &str) -> Result<bool, String> {
-    let changed = connection
+/// Record a world entry. Appends to `world_visits` and keeps the denormalized
+/// `worlds.last_visited_at` cache in step for sorting.
+///
+/// Returns true only when this is a visit that was not already recorded, so
+/// re-reading the same log lines on launch is silent. The visit is stored even
+/// when the world is not in the library.
+pub fn note_visit(
+    connection: &Connection,
+    id: &str,
+    name: &str,
+    location: &str,
+    at: &str,
+) -> Result<bool, String> {
+    let inserted = connection
+        .execute(
+            "INSERT INTO world_visits (world_id, world_name, location, entered_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(world_id, entered_at) DO NOTHING",
+            params![id, name.trim(), location, at],
+        )
+        .map_err(|error| error.to_string())?;
+    if inserted == 0 {
+        return Ok(false);
+    }
+    connection
         .execute(
             "UPDATE worlds SET last_visited_at = ?2
              WHERE id = ?1 AND (last_visited_at IS NULL OR last_visited_at < ?2)",
             params![id, at],
         )
         .map_err(|error| error.to_string())?;
-    Ok(changed > 0)
+    Ok(true)
+}
+
+/// Visit count and first/last entry for one world, counting entries made
+/// before the world was added to the library.
+pub fn visit_stats(connection: &Connection, id: &str) -> Result<VisitStats, String> {
+    connection
+        .query_row(
+            "SELECT COUNT(*), MIN(entered_at), MAX(entered_at)
+             FROM world_visits WHERE world_id = ?1",
+            params![id],
+            |row| {
+                Ok(VisitStats {
+                    count: row.get(0)?,
+                    first_at: row.get(1)?,
+                    last_at: row.get(2)?,
+                })
+            },
+        )
+        .map_err(|error| error.to_string())
+}
+
+/// Visit counts for many worlds in one pass, for list and gallery rows.
+pub fn visit_counts(
+    connection: &Connection,
+    ids: &[String],
+) -> Result<std::collections::HashMap<String, i64>, String> {
+    if ids.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let mut sql = String::from("SELECT world_id, COUNT(*) FROM world_visits WHERE world_id IN (");
+    sql.push_str(&placeholders(ids.len()));
+    sql.push_str(") GROUP BY world_id");
+    let values: Vec<rusqlite::types::Value> = ids
+        .iter()
+        .map(|id| rusqlite::types::Value::Text(id.clone()))
+        .collect();
+    let mut statement = connection
+        .prepare(&sql)
+        .map_err(|error| error.to_string())?;
+    let rows = statement
+        .query_map(params_from_iter(values.iter()), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })
+        .map_err(|error| error.to_string())?;
+    let mut counts = std::collections::HashMap::new();
+    for row in rows {
+        let (id, count) = row.map_err(|error| error.to_string())?;
+        counts.insert(id, count);
+    }
+    Ok(counts)
+}
+
+/// Recently entered worlds, most recent first, whether or not they are in the
+/// library. `in_library` lets the caller offer an add action.
+pub fn recent_visits(connection: &Connection, limit: usize) -> Result<Vec<RecentVisit>, String> {
+    let mut statement = connection
+        .prepare(
+            "SELECT v.world_id,
+                    COALESCE(NULLIF(w.name, ''), NULLIF(v.world_name, ''), v.world_id),
+                    MAX(v.entered_at),
+                    COUNT(*),
+                    w.id IS NOT NULL
+             FROM world_visits v
+             LEFT JOIN worlds w ON w.id = v.world_id
+             GROUP BY v.world_id
+             ORDER BY MAX(v.entered_at) DESC
+             LIMIT ?1",
+        )
+        .map_err(|error| error.to_string())?;
+    let rows = statement
+        .query_map(params![limit as i64], |row| {
+            Ok(RecentVisit {
+                world_id: row.get(0)?,
+                world_name: row.get(1)?,
+                last_at: row.get(2)?,
+                count: row.get(3)?,
+                in_library: row.get::<_, i64>(4)? != 0,
+            })
+        })
+        .map_err(|error| error.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())
 }
 
 pub fn log_offsets(connection: &Connection) -> Result<std::collections::HashMap<String, i64>, String> {
@@ -889,7 +1056,7 @@ mod tests {
         let version: i64 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 5);
+        assert_eq!(version, 6);
     }
 
     #[test]
@@ -1342,5 +1509,176 @@ mod tests {
         assert_eq!(listed[0].author_name, "Someone");
         delete_saved_filter(&connection, saved.id).unwrap();
         assert!(list_saved_filters(&connection).unwrap().is_empty());
+    }
+
+    #[test]
+    fn note_visit_counts_each_entry_and_ignores_repeats() {
+        let connection = open_memory().unwrap();
+        save_mapped(&connection, &sample(), None, "2026-11-01T00:00:00").unwrap();
+
+        // Three separate entries into the same world.
+        assert!(note_visit(
+            &connection,
+            SAMPLE_WORLD_ID,
+            "Forge",
+            "wrld_x:1",
+            "2026-11-02T10:00:00"
+        )
+        .unwrap());
+        assert!(note_visit(
+            &connection,
+            SAMPLE_WORLD_ID,
+            "Forge",
+            "wrld_x:2",
+            "2026-11-02T14:30:00"
+        )
+        .unwrap());
+        assert!(note_visit(
+            &connection,
+            SAMPLE_WORLD_ID,
+            "Forge",
+            "wrld_x:3",
+            "2026-11-03T09:15:00"
+        )
+        .unwrap());
+
+        // The same log line parsed again on relaunch must not add a visit.
+        assert!(!note_visit(
+            &connection,
+            SAMPLE_WORLD_ID,
+            "Forge",
+            "wrld_x:1",
+            "2026-11-02T10:00:00"
+        )
+        .unwrap());
+        assert!(!note_visit(
+            &connection,
+            SAMPLE_WORLD_ID,
+            "Forge",
+            "wrld_x:3",
+            "2026-11-03T09:15:00"
+        )
+        .unwrap());
+
+        let stats = visit_stats(&connection, SAMPLE_WORLD_ID).unwrap();
+        assert_eq!(stats.count, 3);
+        assert_eq!(stats.first_at.as_deref(), Some("2026-11-02T10:00:00"));
+        assert_eq!(stats.last_at.as_deref(), Some("2026-11-03T09:15:00"));
+
+        // The denormalized cache tracks the newest entry.
+        let world = load_world(&connection, SAMPLE_WORLD_ID).unwrap().unwrap();
+        assert_eq!(
+            world.last_visited_at.as_deref(),
+            Some("2026-11-03T09:15:00")
+        );
+        assert_eq!(world.visit_count, 3);
+    }
+
+    #[test]
+    fn visits_are_kept_for_worlds_outside_the_library() {
+        let connection = open_memory().unwrap();
+        let drifter = "wrld_11111111-2222-3333-4444-555555555555";
+        assert!(note_visit(
+            &connection,
+            drifter,
+            "Somewhere Else",
+            "",
+            "2026-11-04T12:00:00"
+        )
+        .unwrap());
+
+        // Not in the library, so it has no world row...
+        assert!(load_world(&connection, drifter).unwrap().is_none());
+        // ...but the visit is still counted.
+        assert_eq!(visit_stats(&connection, drifter).unwrap().count, 1);
+
+        let recent = recent_visits(&connection, 10).unwrap();
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].world_id, drifter);
+        assert_eq!(recent[0].world_name, "Somewhere Else");
+        assert!(!recent[0].in_library);
+    }
+
+    #[test]
+    fn deleting_a_world_keeps_its_visit_history() {
+        let connection = open_memory().unwrap();
+        save_mapped(&connection, &sample(), None, "2026-11-01T00:00:00").unwrap();
+        note_visit(
+            &connection,
+            SAMPLE_WORLD_ID,
+            "Forge",
+            "",
+            "2026-11-02T10:00:00",
+        )
+        .unwrap();
+        note_visit(
+            &connection,
+            SAMPLE_WORLD_ID,
+            "Forge",
+            "",
+            "2026-11-05T10:00:00",
+        )
+        .unwrap();
+
+        delete_world(&connection, SAMPLE_WORLD_ID).unwrap();
+
+        // The library entry is gone; where the user actually went is not.
+        assert!(load_world(&connection, SAMPLE_WORLD_ID).unwrap().is_none());
+        assert_eq!(visit_stats(&connection, SAMPLE_WORLD_ID).unwrap().count, 2);
+        let recent = recent_visits(&connection, 10).unwrap();
+        assert_eq!(recent[0].count, 2);
+        assert!(!recent[0].in_library);
+    }
+
+    #[test]
+    fn recent_visits_groups_by_world_and_orders_by_newest() {
+        let connection = open_memory().unwrap();
+        let a = "wrld_aaaaaaaa-0000-0000-0000-000000000000";
+        let b = "wrld_bbbbbbbb-0000-0000-0000-000000000000";
+        note_visit(&connection, a, "Older", "", "2026-11-01T08:00:00").unwrap();
+        note_visit(&connection, b, "Newer", "", "2026-11-02T08:00:00").unwrap();
+        note_visit(&connection, a, "Older", "", "2026-11-03T08:00:00").unwrap();
+
+        let recent = recent_visits(&connection, 10).unwrap();
+        assert_eq!(recent.len(), 2);
+        assert_eq!(recent[0].world_id, a);
+        assert_eq!(recent[0].count, 2);
+        assert_eq!(recent[1].world_id, b);
+        assert_eq!(recent[1].count, 1);
+    }
+
+    #[test]
+    fn sorting_by_my_visits_outranks_the_api_count() {
+        let connection = open_memory().unwrap();
+        let popular = "wrld_cccccccc-0000-0000-0000-000000000000";
+        let mine = "wrld_dddddddd-0000-0000-0000-000000000000";
+        ensure_stub(&connection, popular, "Popular", "2026-11-01T00:00:00").unwrap();
+        ensure_stub(&connection, mine, "Mine", "2026-11-01T00:00:00").unwrap();
+        connection
+            .execute(
+                "UPDATE worlds SET visits = 9000000 WHERE id = ?1",
+                params![popular],
+            )
+            .unwrap();
+        note_visit(&connection, mine, "Mine", "", "2026-11-02T08:00:00").unwrap();
+        note_visit(&connection, mine, "Mine", "", "2026-11-03T08:00:00").unwrap();
+
+        let by_mine = search(
+            &connection,
+            &SearchQuery {
+                query: String::new(),
+                tags: Vec::new(),
+                platforms: Vec::new(),
+                release_statuses: Vec::new(),
+                favorited_only: false,
+                author_id: String::new(),
+                author_name: String::new(),
+                sort: "myvisits".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(by_mine[0].id, mine);
+        assert_eq!(by_mine[0].visit_count, 2);
+        assert_eq!(by_mine[1].visit_count, 0);
     }
 }

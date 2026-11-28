@@ -117,7 +117,7 @@ fn poll(app: &AppHandle, mut files: HashMap<String, FileCursor>, caught_up: bool
 
     let previous = state.presence.lock().ok().and_then(|presence| presence.clone());
     let mut current = if caught_up { previous.clone() } else { None };
-    let mut visits: Vec<(String, String)> = Vec::new();
+    let mut visits: Vec<(String, String, String, String)> = Vec::new();
     let mut screenshots = Vec::new();
 
     for path in &logs {
@@ -154,7 +154,7 @@ fn poll(app: &AppHandle, mut files: HashMap<String, FileCursor>, caught_up: bool
                     location,
                     at,
                 }) => {
-                    visits.push((world_id.clone(), at));
+                    visits.push((world_id.clone(), world_name.clone(), location.clone(), at));
                     current = Some(Presence {
                         world_id,
                         world_name,
@@ -173,8 +173,8 @@ fn poll(app: &AppHandle, mut files: HashMap<String, FileCursor>, caught_up: bool
 
     let connection = state.db.lock().map_err(|_| "The database lock was poisoned.".to_string())?;
     let mut visits_changed = false;
-    for (id, at) in &visits {
-        if db::note_visit(&connection, id, at)? {
+    for (id, name, location, at) in &visits {
+        if db::note_visit(&connection, id, name, location, at)? {
             visits_changed = true;
         }
     }
