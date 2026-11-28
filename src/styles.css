@@ -1186,6 +1186,64 @@ button.row-author:focus-visible {
   box-shadow: inset 3px 0 0 var(--accent);
 }
 
+/* Multi-selection membership, distinct from the drawer's `.selected`. */
+.row.picked {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  box-shadow: inset 3px 0 0 color-mix(in srgb, var(--accent) 70%, transparent);
+}
+
+.card.picked {
+  border-color: color-mix(in srgb, var(--accent) 70%, transparent);
+}
+
+.selection-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.selection-count {
+  font-weight: 650;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.selection-tags {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+/* Dimmed when only some of the selection carries the tag. */
+.tag-pill.some {
+  opacity: 0.6;
+}
+
+.selection-tag-input {
+  min-height: 32px;
+  height: 32px;
+  width: 150px;
+  padding: 0 8px;
+  font-size: 13px;
+}
+
+.selection-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.selection-progress {
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+
 .row-title {
   font-weight: 650;
   white-space: nowrap;
