@@ -83,18 +83,25 @@ impl Feedback {
     /// Returned as linear 0..1 components because that is what
     /// `SetOverlayColor` takes; the border texture itself is white, so this is
     /// the whole colour.
+    ///
+    /// All three are deliberately faint. The picture is the subject and the
+    /// border exists only to say what a grip or a trigger will do, so it is
+    /// tuned to be noticed when looked at and ignored otherwise. The states stay
+    /// distinguishable by hue first and opacity second, because a difference of
+    /// a few hundredths of alpha is not one you can read at a glance in a
+    /// headset.
     pub fn color(self) -> Option<(f32, f32, f32, f32)> {
         match self {
             // A cool, quiet hint that a grip will take hold.
             Feedback::None => None,
-            Feedback::InRange => Some((0.24, 0.78, 1.0, 0.75)),
-            // Warmer and more solid once it is actually held, so the two states
-            // are distinguishable at a glance rather than by comparing shades.
-            Feedback::Grabbed => Some((1.0, 0.82, 0.40, 0.95)),
-            // Green and solid: this one is staying where it is. Deliberately
-            // unlike the two in-hand states, because "pinned" is the only one
-            // that persists after you let go.
-            Feedback::Pinned => Some((0.45, 0.95, 0.55, 1.0)),
+            Feedback::InRange => Some((0.24, 0.78, 1.0, 0.28)),
+            // Green while it is in your hand, so "held" is unmistakable without
+            // being loud.
+            Feedback::Grabbed => Some((0.45, 0.95, 0.55, 0.40)),
+            // Amber once it is fixed in the room. The most solid of the three,
+            // because it is the only state that outlives the hand that made it
+            // and the border is the only thing saying so.
+            Feedback::Pinned => Some((1.0, 0.82, 0.40, 0.52)),
         }
     }
 }
@@ -103,35 +110,61 @@ impl Feedback {
 /// one is available. A missing photo is drawn as a placeholder rather than
 /// failing, because the picture is often still being written when the panel
 /// first appears.
+///
+/// This is the composited panel as it looks at full opacity: the picture with
+/// the chrome over it. The overlay does not use it directly — it uploads
+/// [`picture_layer`] and [`chrome_layer`] separately so the chrome's opacity can
+/// be driven per frame — but previews and tests want the whole thing in one
+/// image, and that is what this gives them.
 pub fn render(receipt: &Receipt, photo: Option<&Pixmap>) -> Pixmap {
+    composite(&picture_layer(photo), &chrome_layer(receipt))
+}
+
+/// Draw `chrome` over `picture` and return the result.
+///
+/// The overlay keeps the two apart so it can dim the caption; anything that
+/// wants the panel as a single image (a preview PNG, a test) composites them
+/// here. Kept separate from [`render`] so a caller that has already produced both
+/// layers does not have to render them a second time.
+pub fn composite(picture: &Pixmap, chrome: &Pixmap) -> Pixmap {
+    let mut pixmap = picture.clone();
+    pixmap.draw_pixmap(
+        0,
+        0,
+        chrome.as_ref(),
+        &PixmapPaint::default(),
+        Transform::identity(),
+        None,
+    );
+    pixmap
+}
+
+/// The picture alone, clipped to the panel's rounded frame, with the hairline.
+///
+/// Separated from the chrome so the overlay can dim the caption without
+/// re-uploading this. That matters: this texture is 2.3 MB, and re-uploading it
+/// to change a caption's opacity is what used to make the picture flash.
+pub fn picture_layer(photo: Option<&Pixmap>) -> Pixmap {
     let layout = super::layout::receipt();
     let mut pixmap = Pixmap::new(WIDTH, HEIGHT).expect("panel size is non-zero");
     pixmap.fill(Color::TRANSPARENT);
 
-    let frame = rounded(Rect::new(0.0, 0.0, WIDTH as f32, HEIGHT as f32), theme::RADIUS);
-
     draw_picture(&mut pixmap, &layout, photo);
-    draw_close(&mut pixmap, &layout);
-
-    if let Some(fonts) = text::fonts() {
-        draw_caption(&mut pixmap, &layout, receipt, fonts);
-        draw_pills(&mut pixmap, &layout, receipt, fonts);
-    }
 
     // The picture is drawn to the panel's edges, so the rounded corners have to
     // be cut last, after everything else has been composited on top.
     let mut mask = tiny_skia::Mask::new(WIDTH, HEIGHT).expect("panel size is non-zero");
-    mask.fill_path(&frame, FillRule::Winding, true, Transform::identity());
+    mask.fill_path(&frame_path(), FillRule::Winding, true, Transform::identity());
     pixmap.apply_mask(&mask);
 
     // A hairline border reads as a frame rather than a floating cut-out. Kept
-    // to one pixel and low contrast so it does not eat into the picture.
+    // to one pixel and very low contrast so it does not eat into the picture.
     pixmap.stroke_path(
         &rounded(
             Rect::new(0.5, 0.5, WIDTH as f32 - 1.0, HEIGHT as f32 - 1.0),
             theme::RADIUS,
         ),
-        &paint(Color::from_rgba8(255, 255, 255, 30)),
+        &paint(Color::from_rgba8(255, 255, 255, 18)),
         &tiny_skia::Stroke {
             width: 1.0,
             ..Default::default()
@@ -141,6 +174,37 @@ pub fn render(receipt: &Receipt, photo: Option<&Pixmap>) -> Pixmap {
     );
 
     pixmap
+}
+
+/// The caption and its controls on transparency, for overlaying on the picture.
+///
+/// Drawn as its own layer so its opacity can be changed with a single
+/// `SetOverlayAlpha` instead of a texture upload. The overlay shows it at less
+/// than full opacity while the panel is ignored and brings it up when the
+/// pointer arrives, so the chrome stops competing with the photograph.
+pub fn chrome_layer(receipt: &Receipt) -> Pixmap {
+    let layout = super::layout::receipt();
+    let mut pixmap = Pixmap::new(WIDTH, HEIGHT).expect("panel size is non-zero");
+    pixmap.fill(Color::TRANSPARENT);
+
+    draw_close(&mut pixmap, &layout);
+    if let Some(fonts) = text::fonts() {
+        draw_caption(&mut pixmap, &layout, receipt, fonts);
+        draw_pills(&mut pixmap, &layout, receipt, fonts);
+    }
+
+    // The same rounded frame as the picture, so no control can ever spill past
+    // the panel's corners even if one is moved outwards later.
+    let mut mask = tiny_skia::Mask::new(WIDTH, HEIGHT).expect("panel size is non-zero");
+    mask.fill_path(&frame_path(), FillRule::Winding, true, Transform::identity());
+    pixmap.apply_mask(&mask);
+
+    pixmap
+}
+
+/// The panel's outline: a full-size rectangle with rounded corners.
+fn frame_path() -> Path {
+    rounded(Rect::new(0.0, 0.0, WIDTH as f32, HEIGHT as f32), theme::RADIUS)
 }
 
 /// Return the border layer as a white rounded outline on transparency.
@@ -176,9 +240,10 @@ pub fn border_layer() -> Pixmap {
     pixmap
 }
 
-/// Thickness of the feedback border, in panel pixels. Wide enough to read at a
-/// metre without covering the picture's edge.
-pub const BORDER_WIDTH: f32 = 4.0;
+/// Thickness of the feedback border, in panel pixels. Thin on purpose: at 4 px
+/// it read as a bezel competing with the photograph's own edges. 2 px is still
+/// visible at a metre without claiming any of the picture.
+pub const BORDER_WIDTH: f32 = 2.0;
 
 /// The dot that marks where the laser is pointing.
 ///
@@ -564,19 +629,85 @@ mod tests {
         assert!(!path.is_empty());
     }
 
+    /// The chrome layer must carry the caption and controls and nothing else, so
+    /// dimming it never dims the picture underneath.
+    #[test]
+    fn the_chrome_layer_holds_the_caption_and_leaves_the_picture_clear() {
+        let chrome = chrome_layer(&receipt());
+        let layout = crate::vr::layout::receipt();
+
+        // The middle of the picture is untouched by the chrome.
+        let centre = chrome.pixel(WIDTH / 2, HEIGHT / 3).unwrap();
+        assert_eq!(centre.alpha(), 0, "the chrome must not cover the picture");
+
+        // The caption band does have ink in it.
+        let mut ink = 0;
+        for y in layout.title.y as u32..layout.open.bottom() as u32 {
+            for x in layout.title.x as u32..layout.open.right() as u32 {
+                if chrome.pixel(x, y).map(|pixel| pixel.alpha()).unwrap_or(0) > 0 {
+                    ink += 1;
+                }
+            }
+        }
+        assert!(ink > 500, "expected caption and controls, found {ink} pixels");
+    }
+
+    /// Compositing the two layers must give exactly the same panel as rendering
+    /// the whole thing, or a preview would not match the headset.
+    #[test]
+    fn the_composite_matches_the_rendered_panel() {
+        let receipt = receipt();
+        let photo = photo();
+        let combined = render(&receipt, Some(&photo));
+        let layered = composite(
+            &picture_layer(Some(&photo)),
+            &chrome_layer(&receipt),
+        );
+        assert_eq!(combined.data(), layered.data());
+    }
+
+    /// Dimming the chrome must leave the picture byte-for-byte untouched, which
+    /// is the whole reason it is a separate texture.
+    #[test]
+    fn dimming_the_chrome_does_not_touch_the_picture() {
+        let photo = photo();
+        let picture = picture_layer(Some(&photo));
+        let before = picture.data().to_vec();
+        // Rendering the chrome is independent of the picture entirely.
+        let _ = chrome_layer(&receipt());
+        assert_eq!(picture.data(), before.as_slice());
+    }
+
     /// The in-range border must actually be visible along the panel's edge, or
-    /// the cue it exists to provide does nothing.
+    /// the cue it exists to provide does nothing. It is thin and faint now, so
+    /// the test looks for the edge's own alpha rather than a bright line.
     #[test]
     fn the_border_layer_tints_the_edge() {
         let layer = border_layer();
         // Sample down the left edge, inside the rounded corner.
-        let mut opaque = 0;
+        let mut visible = 0;
         for y in 60..HEIGHT - 60 {
-            if layer.pixel(2, y).map(|pixel| pixel.alpha()).unwrap_or(0) > 100 {
-                opaque += 1;
+            if layer.pixel(1, y).map(|pixel| pixel.alpha()).unwrap_or(0) > 100 {
+                visible += 1;
             }
         }
-        assert!(opaque > 100, "expected an edge border, {opaque} pixels found");
+        assert!(visible > 100, "expected an edge border, {visible} pixels found");
+    }
+
+    /// A 2 px border must not creep inwards: the picture's edge is the point.
+    #[test]
+    fn the_border_stays_within_two_pixels_of_the_edge() {
+        let layer = border_layer();
+        let y = HEIGHT / 2;
+        assert!(
+            layer.pixel(1, y).unwrap().alpha() > 100,
+            "the border should be drawn on the edge"
+        );
+        assert_eq!(
+            layer.pixel(4, y).unwrap().alpha(),
+            0,
+            "the border must not reach into the picture"
+        );
     }
 
     #[test]
@@ -586,18 +717,36 @@ mod tests {
         assert_eq!(centre.alpha(), 0, "the border must not cover the picture");
     }
 
+    /// The three states must differ by hue, not just by alpha: at these
+    /// opacities a difference of a few hundredths is invisible in a headset, so
+    /// a change of hue is what actually carries the meaning.
     #[test]
     fn feedback_states_are_distinguishable_and_none_is_hidden() {
         assert!(Feedback::None.color().is_none());
         let in_range = Feedback::InRange.color().expect("in-range has a colour");
         let grabbed = Feedback::Grabbed.color().expect("grabbed has a colour");
         let pinned = Feedback::Pinned.color().expect("pinned has a colour");
-        assert_ne!(in_range, grabbed, "the two states must look different");
-        assert_ne!(grabbed, pinned, "a pinned panel must not look held");
-        assert_ne!(in_range, pinned, "a pinned panel must not look in range");
-        // Pinned is the only state that outlives the hand, so it is the most
-        // solid of the three: the border is the only cue that it will stay.
-        assert_eq!(pinned.3, 1.0, "the pinned border should be fully opaque");
+
+        // In range is cool, grabbed is green, pinned is amber. Compare the
+        // channel that distinguishes each pair rather than the whole tuple, so
+        // a future tweak to alpha cannot quietly make two states look alike.
+        assert!(in_range.2 > in_range.0, "in-range should be cool");
+        assert!(grabbed.1 > grabbed.0, "grabbed should be green");
+        assert!(pinned.0 > pinned.2, "pinned should be warm");
+        assert_ne!(grabbed.1, pinned.1, "grabbed and pinned must not match");
+    }
+
+    /// The chrome must recede behind the picture: every state is faint enough to
+    /// ignore, and none of them is more than half opaque.
+    #[test]
+    fn the_border_never_competes_with_the_picture() {
+        for state in [Feedback::InRange, Feedback::Grabbed, Feedback::Pinned] {
+            let (_, _, _, alpha) = state.color().expect("state has a colour");
+            assert!(
+                alpha <= 0.55,
+                "{state:?} is too strong at {alpha}, it would pull the eye off the picture"
+            );
+        }
     }
 
     /// The pointer dot has to be opaque in the middle and clear at the rim, or

@@ -56,7 +56,7 @@ use super::affine::{
 };
 use super::layout::{self, Action, Layout};
 use super::panel::Feedback;
-use super::{load_thumbnail, render, to_overlay_bytes, Receipt};
+use super::{load_thumbnail, to_overlay_bytes, Receipt};
 
 /// `HmdMatrix34_t`: 3x4 row-major affine transform, rotation then translation.
 /// The grab maths lives in [`super::affine`], which tests it without a headset.
@@ -138,6 +138,24 @@ const FOCUS_OFFSET_Z: f32 = 0.004;
 /// the cursor permanently dimmer than designed.
 const CURSOR_ALPHA: f32 = 0.95;
 const FOCUS_ALPHA: f32 = 0.9;
+
+/// Chrome opacity while the panel is being ignored.
+///
+/// The caption and controls are a footnote to the photograph, so at rest they sit
+/// back and let it read. Low enough to recede, high enough that you can still
+/// read the world name without hunting for it.
+pub const CHROME_REST_ALPHA: f32 = 0.45;
+/// Chrome opacity while the pointer is on the panel. Only the chrome brightens:
+/// the picture never changes, which is the whole point of it being a separate
+/// layer.
+const CHROME_FOCUS_ALPHA: f32 = 1.0;
+
+/// How long the chrome takes to move between those two opacities.
+///
+/// Without a ramp the caption snaps the instant the ray crosses the panel's
+/// edge, which is a visible flick as you sweep past. This is short enough to feel
+/// immediate and long enough to hide the step.
+const CHROME_FADE_SECONDS: f32 = 0.12;
 
 /// How long an auto-shown panel stays before it fades away, in seconds.
 ///
@@ -317,6 +335,12 @@ struct Shown {
     width: u32,
     height: u32,
     bytes: Vec<u8>,
+    /// The chrome — caption, close button, controls — as its own texture.
+    ///
+    /// Kept apart from `bytes` so its opacity can be changed with one
+    /// `SetOverlayAlpha` as the pointer comes and goes. Empty when there is no
+    /// chrome to draw, which is also what tells the session to skip the layer.
+    chrome: Vec<u8>,
     /// Whether this panel times out. Only auto-shown receipts do; a panel the
     /// user asked for from the desktop stays until it is closed.
     transient: bool,
@@ -420,11 +444,12 @@ pub fn spawn() {
 /// `panel` is the pixmap they came from, kept so the thread can redraw the
 /// grab-state border without a round trip. Returns `false` when the VR thread is
 /// not running, which is not an error: the caller is a best-effort UI action.
-pub fn show(width: u32, height: u32, bytes: Vec<u8>, transient: bool) -> bool {
+pub fn show(width: u32, height: u32, bytes: Vec<u8>, chrome: Vec<u8>, transient: bool) -> bool {
     send(Command::Show(Shown {
         width,
         height,
         bytes,
+        chrome,
         transient,
     }))
 }
@@ -439,11 +464,12 @@ pub fn hide() -> bool {
 /// Distinct from [`show`] because it must not re-anchor: the panel keeps its
 /// size, its parent and its offset, so the user's view does not jump. Returns
 /// `false` when the VR thread is not running.
-pub fn update(width: u32, height: u32, bytes: Vec<u8>) -> bool {
+pub fn update(width: u32, height: u32, bytes: Vec<u8>, chrome: Vec<u8>) -> bool {
     send(Command::Update(Shown {
         width,
         height,
         bytes,
+        chrome,
         // Ignored by the `Update` arm: the panel's transient state is a property
         // of the panel, not of the pixels replacing it.
         transient: false,
@@ -477,15 +503,25 @@ pub fn runtime_available() -> bool {
 /// Render a receipt and submit it to the overlay.
 ///
 /// Rendering happens on the calling thread, not the VR thread, so a slow PNG
-/// decode cannot delay a headset connection. Returns the rendered panel, or
-/// `None` when the VR thread is not running.
+/// decode cannot delay a headset connection. The picture and the chrome are
+/// rendered as two textures so the overlay can dim the caption on its own; see
+/// [`super::panel::chrome_layer`]. Returns the rendered panel, or `None` when the
+/// VR thread is not running.
 pub fn publish(receipt: &Receipt, photo: Option<&Path>, transient: bool) -> Option<Pixmap> {
     let thumb = photo.and_then(load_thumbnail);
-    let pixmap = render(receipt, thumb.as_ref());
-    let bytes = to_overlay_bytes(&pixmap);
-    if show(pixmap.width(), pixmap.height(), bytes, transient) {
+    let picture = super::panel::picture_layer(thumb.as_ref());
+    let chrome = super::panel::chrome_layer(receipt);
+    let (width, height) = (picture.width(), picture.height());
+    let submitted = show(
+        width,
+        height,
+        to_overlay_bytes(&picture),
+        to_overlay_bytes(&chrome),
+        transient,
+    );
+    if submitted {
         remember(receipt, photo);
-        Some(pixmap)
+        Some(super::panel::composite(&picture, &chrome))
     } else {
         None
     }
@@ -499,11 +535,18 @@ pub fn publish(receipt: &Receipt, photo: Option<&Path>, transient: bool) -> Opti
 /// the action pill flipping once a world has been added.
 pub fn republish(receipt: &Receipt, photo: Option<&Path>) -> Option<Pixmap> {
     let thumb = photo.and_then(load_thumbnail);
-    let pixmap = render(receipt, thumb.as_ref());
-    let bytes = to_overlay_bytes(&pixmap);
-    if update(pixmap.width(), pixmap.height(), bytes) {
+    let picture = super::panel::picture_layer(thumb.as_ref());
+    let chrome = super::panel::chrome_layer(receipt);
+    let (width, height) = (picture.width(), picture.height());
+    let submitted = update(
+        width,
+        height,
+        to_overlay_bytes(&picture),
+        to_overlay_bytes(&chrome),
+    );
+    if submitted {
         remember(receipt, photo);
-        Some(pixmap)
+        Some(super::panel::composite(&picture, &chrome))
     } else {
         None
     }
@@ -669,6 +712,13 @@ impl Runtime {
                 log::warn!("could not create the hover overlay");
                 0
             });
+        // The caption and controls, so they can be dimmed while the panel is
+        // ignored without touching the picture texture.
+        let chrome = create_overlay(overlay, "vrccm.receipt.chrome", "VRCCM Receipt Chrome")
+            .unwrap_or_else(|| {
+                log::warn!("could not create the chrome overlay; the caption will stay bright");
+                0
+            });
 
         Ok(Session {
             runtime: Arc::clone(self),
@@ -678,8 +728,11 @@ impl Runtime {
             border,
             cursor,
             focus,
+            chrome,
+            chrome_alpha: Ramp::new(CHROME_REST_ALPHA),
             cursor_shown: false,
             focus_shown: false,
+            chrome_shown: false,
             pointer: None,
             aim_trim: aim_trim(),
             trigger_down: None,
@@ -859,6 +912,53 @@ enum PinPick {
     InRange,
     /// This hand is gripping inside the rectangle and takes the panel.
     Grab(u32),
+}
+
+/// A value that eases towards a target at a fixed rate.
+///
+/// Used for the chrome's opacity. Kept as its own type, free of OpenVR, so the
+/// easing can be tested without a headset: a ramp that overshoots or never quite
+/// arrives is the kind of bug that only shows up as a caption that flickers.
+#[derive(Debug, Clone, Copy)]
+struct Ramp {
+    value: f32,
+    target: f32,
+}
+
+impl Ramp {
+    fn new(value: f32) -> Self {
+        Self {
+            value,
+            target: value,
+        }
+    }
+
+    /// Aim at a new target. Restarting from the current value is what makes a
+    /// half-finished ramp reverse smoothly rather than jump.
+    fn aim(&mut self, target: f32) {
+        self.target = target;
+    }
+
+    /// Advance by `elapsed` seconds and return the current value.
+    ///
+    /// `seconds` is the time taken to traverse a *full* alpha range, so the rate
+    /// is `1 / seconds` per second regardless of how far this particular ramp has
+    /// to travel. Constant-rate rather than exponential: an exponential approach
+    /// never actually reaches its target, so the caption would sit a hair under
+    /// full opacity for ever and the last frame would always be a visible step.
+    fn advance(&mut self, elapsed: f32, seconds: f32) -> f32 {
+        if seconds <= 0.0 {
+            self.value = self.target;
+            return self.value;
+        }
+        let step = elapsed / seconds;
+        if self.value < self.target {
+            self.value = (self.value + step).min(self.target);
+        } else if self.value > self.target {
+            self.value = (self.value - step).max(self.target);
+        }
+        self.value
+    }
 }
 
 /// Decide whether a hand picks up a panel that is fixed in the play space.
@@ -1158,10 +1258,18 @@ struct Session {
     cursor: u64,
     /// Handle of the hover ring, or 0 when it could not be created.
     focus: u64,
+    /// Handle of the caption and controls, or 0 when it could not be created.
+    /// Drawn as its own overlay so it can be dimmed without re-uploading the
+    /// picture, which is what made the image flash whenever its chrome changed.
+    chrome: u64,
+    /// Current chrome opacity, eased towards rest or full as the pointer comes
+    /// and goes. Only the chrome dims: the picture is never touched.
+    chrome_alpha: Ramp,
     /// Whether each decoration is currently on screen, so `ShowOverlay` and
     /// `HideOverlay` are only called when the answer changes.
     cursor_shown: bool,
     focus_shown: bool,
+    chrome_shown: bool,
     /// Where the pointer is on the panel, if a controller is aimed at it.
     pointer: Option<Pointer>,
     /// The elevation correction applied to the pointing ray, in radians.
@@ -1786,6 +1894,11 @@ fn next_home(
             if self.focus != 0 {
                 set(self.focus, alpha * FOCUS_ALPHA);
             }
+            if self.chrome != 0 {
+                // The chrome has its own rest/bright opacity, so the panel fade
+                // scales it rather than taking it over.
+                set(self.chrome, alpha * self.chrome_alpha.value);
+            }
         }
     }
 
@@ -1913,7 +2026,7 @@ fn next_home(
             set_width(self.border, PANEL_WIDTH_METERS);
             let set_order: unsafe extern "C" fn(u64, u32) -> i32 =
                 slot(self.overlay, overlay_index::SET_OVERLAY_SORT_ORDER);
-            set_order(self.border, 1);
+            set_order(self.border, 2);
         }
         // Hidden until a hand comes near.
         // SAFETY: slot 42 is HideOverlay(handle).
@@ -1923,6 +2036,87 @@ fn next_home(
             hide(self.border);
         }
         Ok(())
+    }
+
+    /// Upload the chrome layer once, sized to the panel.
+    ///
+    /// Its pixels never change while the panel is up, only its opacity, so this
+    /// runs once per panel like [`Self::prepare_border`]. The caller supplies the
+    /// bytes because they were rendered off the VR thread.
+    fn prepare_chrome(&mut self, width: u32, height: u32, bytes: &[u8]) -> Result<(), String> {
+        if self.chrome == 0 || bytes.is_empty() {
+            return Ok(());
+        }
+        // SAFETY: slot 60 is SetOverlayRaw on the chrome handle.
+        let uploaded = unsafe {
+            let set_raw: unsafe extern "C" fn(u64, *const c_void, u32, u32, u32) -> i32 =
+                slot(self.overlay, overlay_index::SET_OVERLAY_RAW);
+            set_raw(
+                self.chrome,
+                bytes.as_ptr() as *const c_void,
+                width,
+                height,
+                4,
+            )
+        };
+        if uploaded != 0 {
+            return Err(format!("SetOverlayRaw failed for the chrome with {uploaded}."));
+        }
+        // Same size as the panel, sorted above it but below the pointer and the
+        // border, so the dot and the state frame are never covered by text. It
+        // has to be strictly above the panel: the panel's own order is 0, and a
+        // tie would let the picture win the depth sort.
+        self.size_layer(self.chrome, PANEL_WIDTH_METERS, 1);
+        // A republish replaces the pixels of a panel that is already on screen,
+        // so it must not snap the chrome back to rest while the user is pointing
+        // at it. Only the initial upload resets the ramp; here the current value
+        // is kept and re-applied.
+        if !self.chrome_shown {
+            self.chrome_alpha = Ramp::new(CHROME_REST_ALPHA);
+        }
+        self.apply_chrome_alpha();
+        self.chrome_shown = true;
+        self.set_visible(self.chrome, true);
+        Ok(())
+    }
+
+    /// Push the current chrome opacity to the overlay.
+    ///
+    /// Multiplied by the panel's fade so a panel that is still ramping in dims
+    /// its chrome with it rather than showing it at full strength over a
+    /// half-visible picture.
+    fn apply_chrome_alpha(&self) {
+        if self.chrome == 0 {
+            return;
+        }
+        // SAFETY: slot 15 is SetOverlayAlpha(handle, float).
+        unsafe {
+            let set_alpha: unsafe extern "C" fn(u64, f32) -> i32 =
+                slot(self.overlay, overlay_index::SET_OVERLAY_ALPHA);
+            set_alpha(self.chrome, self.chrome_alpha.value * self.lifecycle.alpha());
+        }
+    }
+
+    /// Advance the chrome opacity towards rest or full, given whether the
+    /// pointer is on the panel.
+    ///
+    /// Called once per frame. The alpha is only pushed when it actually changed,
+    /// so a settled caption costs nothing at 90 Hz.
+    fn tick_chrome(&mut self, attended: bool) {
+        if self.chrome == 0 {
+            return;
+        }
+        let target = if attended {
+            CHROME_FOCUS_ALPHA
+        } else {
+            CHROME_REST_ALPHA
+        };
+        self.chrome_alpha.aim(target);
+        let before = self.chrome_alpha.value;
+        self.chrome_alpha.advance(FRAME_SECONDS, CHROME_FADE_SECONDS);
+        if (self.chrome_alpha.value - before).abs() > f32::EPSILON {
+            self.apply_chrome_alpha();
+        }
     }
 
     /// Poses for every tracked device, in standing space.
@@ -1983,6 +2177,11 @@ fn next_home(
         let feedback = self.tick_grab(&poses);
         self.last_feedback = feedback;
         let frame = self.tick_pointer(&poses);
+
+        // The chrome follows the pointer: dim while the panel is ignored, full
+        // while it is being aimed at. Driven after the pointer so it reacts to
+        // this frame's hit rather than the previous one.
+        self.tick_chrome(self.pointer.is_some());
 
         // The close button starts the fade rather than cutting the panel away,
         // so dismissing is the same soft exit as the timeout.
@@ -2283,7 +2482,7 @@ fn next_home(
             let hide: unsafe extern "C" fn(u64) -> i32 =
                 slot(self.overlay, overlay_index::HIDE_OVERLAY);
             hide(self.handle);
-            for layer in [self.border, self.cursor, self.focus] {
+            for layer in [self.border, self.cursor, self.focus, self.chrome] {
                 if layer != 0 {
                     hide(layer);
                 }
@@ -2299,6 +2498,7 @@ fn next_home(
         // hand pose. A pinned panel stays pinned across screenshots.
         self.cursor_shown = false;
         self.focus_shown = false;
+        self.chrome_shown = false;
         self.pointer = None;
         self.trigger_down = None;
         self.holder_trigger = TriggerEdge::default();
@@ -2345,6 +2545,9 @@ const RETRY_INTERVAL: Duration = Duration::from_secs(2);
 /// picked up without a noticeable lag. Only used while something is showing:
 /// with no panel the thread blocks on the channel and costs nothing.
 const FRAME_INTERVAL: Duration = Duration::from_millis(11);
+
+/// The same interval in seconds, for the per-frame ramps.
+const FRAME_SECONDS: f32 = 0.011;
 
 fn run(receiver: Receiver<Command>) {
     // Loaded once and reused across retries, so a headset that is not streaming
@@ -2447,6 +2650,10 @@ fn run(receiver: Receiver<Command>) {
                                     log::warn!("feedback border unavailable: {detail}");
                                 } else if let Err(detail) = active.prepare_pointer() {
                                     log::warn!("pointer decorations unavailable: {detail}");
+                                } else if let Err(detail) =
+                                    active.prepare_chrome(shown.width, shown.height, &shown.chrome)
+                                {
+                                    log::warn!("chrome layer unavailable: {detail}");
                                 } else {
                                     // Reconnecting mid-life shows the panel again
                                     // as if it had just arrived, from zero alpha
@@ -2483,7 +2690,8 @@ fn run(receiver: Receiver<Command>) {
                 // Reset the border state: a new panel starts with no feedback,
                 // so the first tick's comparison cannot be stale.
                 feedback = Feedback::None;
-                let (width, height, bytes) = (shown.width, shown.height, shown.bytes.clone());
+                let (width, height) = (shown.width, shown.height);
+                let (bytes, chrome) = (shown.bytes.clone(), shown.chrome.clone());
                 let transient = shown.transient;
                 pending = Some(shown);
                 if let Some(active) = session.as_mut() {
@@ -2495,6 +2703,8 @@ fn run(receiver: Receiver<Command>) {
                         log::warn!("feedback border unavailable: {detail}");
                     } else if let Err(detail) = active.prepare_pointer() {
                         log::warn!("pointer decorations unavailable: {detail}");
+                    } else if let Err(detail) = active.prepare_chrome(width, height, &chrome) {
+                        log::warn!("chrome layer unavailable: {detail}");
                     } else {
                         // Start at zero opacity *before* the upload shows the
                         // panel, so it cannot flash at full alpha for one frame
@@ -2530,6 +2740,12 @@ fn run(receiver: Receiver<Command>) {
                 if let Some(active) = session.as_mut() {
                     if let Err(detail) = active.upload(width, height, &shown.bytes) {
                         set_status(Status::Failed { detail });
+                    } else if let Err(detail) =
+                        active.prepare_chrome(width, height, &shown.chrome)
+                    {
+                        // The picture is already replaced, so this is a degraded
+                        // caption rather than a failed update.
+                        log::warn!("chrome layer unavailable: {detail}");
                     }
                 }
                 pending = Some(shown);
@@ -2605,7 +2821,7 @@ mod tests {
     #[test]
     fn sending_without_a_thread_is_not_a_panic() {
         // No `spawn` in this test, so the slot is empty.
-        assert!(!show(1, 1, vec![0, 0, 0, 0], false));
+        assert!(!show(1, 1, vec![0, 0, 0, 0], Vec::new(), false));
         assert!(!hide());
     }
 
@@ -2732,6 +2948,62 @@ mod tests {
         lifecycle.deadline =
             Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
         assert!(!lifecycle.tick_timeout(false), "a pinned panel stays");
+    }
+
+    /// The ramp must reach its target exactly and then stop, in both directions.
+    /// An exponential approach would never quite arrive, leaving the caption a
+    /// hair under full opacity for ever and stepping on the last frame.
+    #[test]
+    fn the_chrome_ramp_reaches_its_target_and_stops() {
+        let mut ramp = Ramp::new(0.45);
+        ramp.aim(1.0);
+
+        // The rate is a full alpha range per `seconds`, so a tenth of the
+        // duration moves 0.1 regardless of the distance to travel.
+        assert!((ramp.advance(0.012, 0.12) - 0.55).abs() < 1e-3);
+        // Enough time to cover the remaining 0.45 lands exactly on the target.
+        assert_eq!(ramp.advance(0.06, 0.12), 1.0);
+        // Settled: further frames change nothing, so no alpha is pushed.
+        assert_eq!(ramp.advance(0.011, 0.12), 1.0);
+
+        // Reversing from full does not jump: it starts from where it is.
+        ramp.aim(0.45);
+        let partway = ramp.advance(0.012, 0.12);
+        assert!((partway - 0.9).abs() < 1e-3, "got {partway}");
+        assert_eq!(ramp.advance(0.06, 0.12), 0.45);
+    }
+
+    /// A ramp must never overshoot its target, which would show as a caption
+    /// brighter than full or dimmer than rest for a frame.
+    #[test]
+    fn the_chrome_ramp_does_not_overshoot() {
+        let mut ramp = Ramp::new(0.45);
+        ramp.aim(1.0);
+        // One very long frame: it should land on the target, not past it.
+        assert_eq!(ramp.advance(10.0, 0.12), 1.0);
+        ramp.aim(0.45);
+        assert_eq!(ramp.advance(10.0, 0.12), 0.45);
+    }
+
+    /// A zero-duration fade is a snap rather than a division by zero.
+    #[test]
+    fn a_zero_length_ramp_snaps() {
+        let mut ramp = Ramp::new(0.2);
+        ramp.aim(0.9);
+        assert_eq!(ramp.advance(0.011, 0.0), 0.9);
+    }
+
+    /// The chrome must sit dimmer at rest than when pointed at, and both must be
+    /// inside the alpha range OpenVR accepts.
+    #[test]
+    fn the_chrome_sits_back_at_rest() {
+        assert!(CHROME_REST_ALPHA < CHROME_FOCUS_ALPHA);
+        assert!(CHROME_REST_ALPHA > 0.0 && CHROME_FOCUS_ALPHA <= 1.0);
+        // Dim enough to be unobtrusive, bright enough to read a world name.
+        assert!(
+            (0.35..=0.55).contains(&CHROME_REST_ALPHA),
+            "rest alpha {CHROME_REST_ALPHA} is outside the readable-but-quiet band"
+        );
     }
 
     /// The hand the panel is anchored to must never drive the pointer: its own

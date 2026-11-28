@@ -264,6 +264,111 @@ mod tests {
         assert!(out.is_file());
     }
 
+    /// The panel as it actually appears at rest: chrome at its dim opacity. This
+    /// is the look the design is for, so it is worth having as a file to judge
+    /// rather than only as an assertion.
+    #[test]
+    fn preview_shows_the_chrome_at_rest() {
+        let sample = sample_path();
+        if !sample.is_file() {
+            return; // The sample is optional; skip without it.
+        }
+        let thumb = load_thumbnail(&sample);
+        let picture = panel::picture_layer(thumb.as_ref());
+        let mut chrome = panel::chrome_layer(&receipt());
+        // Scale the chrome's alpha the way the overlay does at rest.
+        let data = chrome.data_mut();
+        let rest = openvr::CHROME_REST_ALPHA;
+        for pixel in data.chunks_exact_mut(4) {
+            for channel in 0..4 {
+                pixel[channel] = (pixel[channel] as f32 * rest) as u8;
+            }
+        }
+        let out = preview_path("receipt-at-rest.png");
+        let combined = panel::composite(&picture, &chrome);
+        if let Some(parent) = out.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        combined.save_png(&out).expect("preview should write");
+        assert!(out.is_file());
+    }
+
+    /// The three border states, side by side, so their subtlety can be judged
+    /// against the picture rather than only from their alpha numbers.
+    ///
+    /// The border is a white texture tinted at runtime, so this reproduces that
+    /// multiply here: each state is drawn over the panel at its own colour.
+    #[test]
+    fn preview_shows_the_border_states() {
+        let sample = sample_path();
+        if !sample.is_file() {
+            return; // The sample is optional; skip without it.
+        }
+        use panel::Feedback;
+        use tiny_skia::{Pixmap, PixmapPaint, Transform};
+
+        let thumb = load_thumbnail(&sample);
+        let picture = panel::picture_layer(thumb.as_ref());
+        let mut chrome = panel::chrome_layer(&receipt());
+        let rest = openvr::CHROME_REST_ALPHA;
+        for pixel in chrome.data_mut().chunks_exact_mut(4) {
+            for channel in 0..4 {
+                pixel[channel] = (pixel[channel] as f32 * rest) as u8;
+            }
+        }
+        let base = panel::composite(&picture, &chrome);
+
+        let states = [
+            ("in-range", Feedback::InRange),
+            ("grabbed", Feedback::Grabbed),
+            ("pinned", Feedback::Pinned),
+        ];
+        let mut strip = Pixmap::new(WIDTH * states.len() as u32, HEIGHT).unwrap();
+        for (index, (name, state)) in states.iter().enumerate() {
+            let mut frame = base.clone();
+            let border = panel::border_layer();
+            let (red, green, blue, alpha) = state.color().expect("state has a colour");
+            // Reproduce `SetOverlayColor` (multiply) and `SetOverlayAlpha`.
+            let tinted = {
+                let mut layer = border.clone();
+                for pixel in layer.data_mut().chunks_exact_mut(4) {
+                    let source = pixel[3] as f32 / 255.0;
+                    let a = source * alpha;
+                    // Premultiplied, which is how tiny-skia stores pixels.
+                    pixel[0] = (red * a * 255.0) as u8;
+                    pixel[1] = (green * a * 255.0) as u8;
+                    pixel[2] = (blue * a * 255.0) as u8;
+                    pixel[3] = (a * 255.0) as u8;
+                }
+                layer
+            };
+            frame.draw_pixmap(
+                0,
+                0,
+                tinted.as_ref(),
+                &PixmapPaint::default(),
+                Transform::identity(),
+                None,
+            );
+            strip.draw_pixmap(
+                (index * WIDTH as usize) as i32,
+                0,
+                frame.as_ref(),
+                &PixmapPaint::default(),
+                Transform::identity(),
+                None,
+            );
+            println!("border strip {index}: {name}");
+        }
+
+        let out = preview_path("receipt-border-states.png");
+        if let Some(parent) = out.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        strip.save_png(&out).expect("preview should write");
+        assert!(out.is_file());
+    }
+
     /// The panel with a real VRChat screenshot filling it, so the cover-crop,
     /// the scrim and the rounded frame can be checked against a genuine capture
     /// rather than a flat colour.
