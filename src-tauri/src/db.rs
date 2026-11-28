@@ -495,6 +495,22 @@ pub fn delete_world(connection: &Connection, id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Delete many worlds in one transaction. Ids that are not present are skipped.
+/// Returns how many rows were actually removed.
+pub fn delete_worlds(connection: &Connection, ids: &[String]) -> Result<usize, String> {
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(|error| error.to_string())?;
+    let mut deleted = 0usize;
+    for id in ids {
+        deleted += transaction
+            .execute("DELETE FROM worlds WHERE id = ?1", params![id])
+            .map_err(|error| error.to_string())?;
+    }
+    transaction.commit().map_err(|error| error.to_string())?;
+    Ok(deleted)
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TagCount {
@@ -1786,5 +1802,21 @@ mod tests {
         .unwrap();
         assert_eq!(changed, 1);
         assert!(user_tags_of(&connection, "wrld_missing").unwrap().is_empty());
+    }
+
+    #[test]
+    fn delete_worlds_counts_only_rows_that_existed() {
+        let connection = open_memory().unwrap();
+        ensure_stub(&connection, "wrld_a", "A", "2026-11-26T00:00:00Z").unwrap();
+        ensure_stub(&connection, "wrld_b", "B", "2026-11-26T00:00:00Z").unwrap();
+
+        let deleted = delete_worlds(
+            &connection,
+            &["wrld_a".into(), "wrld_b".into(), "wrld_gone".into()],
+        )
+        .unwrap();
+        assert_eq!(deleted, 2);
+        assert!(!world_exists(&connection, "wrld_a").unwrap());
+        assert!(!world_exists(&connection, "wrld_b").unwrap());
     }
 }
