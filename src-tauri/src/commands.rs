@@ -790,6 +790,20 @@ pub fn presence_get(state: State<AppState>) -> Option<crate::watcher::Presence> 
     state.presence.lock().ok().and_then(|presence| presence.clone())
 }
 
+/// Take the picture the headset asked to open, if there is one.
+///
+/// The event is the live path; this is the one that survives the window having
+/// been destroyed at the moment of the click. Taking it clears it, so reopening
+/// the window later does not jump to an old picture.
+#[tauri::command]
+pub fn vr_take_pending_open(state: State<AppState>) -> Option<String> {
+    state
+        .pending_open
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take())
+}
+
 #[tauri::command]
 pub fn world_visits(state: State<AppState>, id: String) -> Result<db::VisitStats, String> {
     let connection = lock_db(&state)?;
@@ -857,29 +871,49 @@ fn vr_receipt_preview_inner(
     let receipt = vr::receipt::from_detail(&detail, in_library);
     drop(connection);
 
-    // Written beside the database rather than into the app bundle: this is a
-    // diagnostic artefact, and it must be somewhere the user can open.
+    let photo = std::path::Path::new(&detail.path);
+
+    // A panel the user asked for does not time out: they opened it to look at
+    // it, and it stays until they close it.
+    //
+    // `publish` hands back the pixmap it rendered, so the diagnostic PNG below
+    // reuses those pixels instead of rendering the panel a second time. It is
+    // only written when no headset took the panel: otherwise the frontend never
+    // opens it, and encoding it cost more than the entire render.
+    let rendered = vr::openvr::publish(&receipt, Some(photo), false);
+    let overlay = rendered.is_some();
+
+    // Beside the database rather than in the app bundle: this is a diagnostic
+    // artefact, and it must be somewhere the user can open.
     let out = state
         .db_path
         .parent()
         .unwrap_or(&state.thumbs_dir)
         .join("vr-receipt.png");
-    let photo = std::path::Path::new(&detail.path);
-    vr::write_preview(&receipt, Some(photo), &out)?;
 
-    let overlay = vr::openvr::publish(&receipt, Some(photo)).is_some();
-    if !overlay {
-        log::warn!(
-            "receipt rendered to {} but no headset accepted it: {:?}",
-            out.display(),
-            vr::openvr::status()
-        );
-    } else {
-        log::info!("receipt pushed to the overlay for {:?}", detail.path);
-    }
+    let png = match &rendered {
+        Some(_) => {
+            log::info!("receipt pushed to the overlay for {:?}", detail.path);
+            // No PNG is written. The frontend only opens this file when
+            // `overlay` is false, and encoding a 1024x576 PNG cost more than
+            // the entire render plus decode, so it is produced only when it is
+            // the only way to see the result.
+            String::new()
+        }
+        None => {
+            // Nothing is on screen, so the PNG is the only way to see it.
+            log::warn!(
+                "no headset accepted the receipt, writing it to {}: {:?}",
+                out.display(),
+                vr::openvr::status()
+            );
+            vr::write_preview(&receipt, Some(photo), &out)?;
+            out.to_string_lossy().to_string()
+        }
+    };
 
     Ok(vr::ReceiptPreview {
-        png: out.to_string_lossy().to_string(),
+        png,
         world_name: receipt.world_name,
         subtitle: receipt.subtitle,
         status: receipt.status,
@@ -890,10 +924,143 @@ fn vr_receipt_preview_inner(
     })
 }
 
+/// Show the receipt for a picture that just appeared, without going through the
+/// frontend.
+///
+/// This is what makes the overlay a capture companion rather than a preview
+/// button: the log watcher calls it the moment a screenshot is indexed, so the
+/// panel is already in front of you when you lower the camera. Runs on the
+/// caller's thread — rendering is the expensive part and it must not happen on
+/// the VR thread.
+#[cfg(feature = "vr")]
+pub fn vr_show_receipt(app: &AppHandle, path: &str, transient: bool) {
+    let state = app.state::<AppState>();
+    let receipt = {
+        let Ok(connection) = lock_db(&state) else {
+            log::warn!("could not show the receipt: the database lock is poisoned");
+            return;
+        };
+        let detail = match pictures::get(&connection, path) {
+            Ok(Some(detail)) => detail,
+            Ok(None) => {
+                log::warn!("could not show the receipt: {path} is not indexed");
+                return;
+            }
+            Err(reason) => {
+                log::warn!("could not show the receipt: {reason}");
+                return;
+            }
+        };
+        let in_library = db::world_exists(&connection, &detail.world_id).unwrap_or(false);
+        vr::receipt::from_detail(&detail, in_library)
+    };
+
+    let photo = std::path::Path::new(path);
+    if vr::openvr::publish(&receipt, Some(photo), transient).is_some() {
+        log::info!("receipt shown automatically for {path:?}");
+    } else {
+        log::debug!("no headset took the automatic receipt for {path:?}");
+    }
+}
+
 #[cfg(not(feature = "vr"))]
 #[tauri::command]
 pub fn vr_receipt_preview(_state: State<AppState>, _path: Option<String>) -> Result<(), String> {
     Err("This build was compiled without the `vr` feature.".to_string())
+}
+
+/// Carry out a click on the panel's action pill.
+///
+/// The VR thread cannot touch the database or the filesystem, so it reports the
+/// click and this decides what it meant. Two outcomes, chosen by the receipt's
+/// own library state rather than by a second lookup, so the button can never do
+/// something other than what its label said:
+///
+/// - **Open in App** — the world is in the library, so raise the window on the
+///   picture the panel is showing.
+/// - **Add world** — the world is not in the library, so add it and republish
+///   the panel with the pill flipped.
+///
+/// The add is a full API fetch, so it needs a cookie. Without one the failure is
+/// reported back onto the panel rather than swallowed: the click visibly did
+/// something, and the panel says why it did not work.
+#[cfg(feature = "vr")]
+pub async fn vr_panel_action(app: &AppHandle) {
+    let Some(current) = vr::openvr::current() else {
+        log::warn!("a panel action arrived with no panel on screen");
+        return;
+    };
+
+    if current.receipt.in_library {
+        // The gallery already knows how to focus a path, so this is the same
+        // action as clicking the picture in the desktop UI.
+        let path = current.receipt.path.clone();
+        // Park it first: the window may not exist yet, and `tray::show` builds
+        // it after this point, so an event alone would be lost.
+        if let Ok(mut slot) = app.state::<AppState>().pending_open.lock() {
+            *slot = Some(path.clone());
+        }
+        if let Err(error) = crate::tray::show(app) {
+            log::warn!("could not raise the window: {error}");
+        }
+        // And emit for the case where the window was already up and listening.
+        if let Err(error) = app.emit("vr-open-picture", &path) {
+            log::warn!("could not ask the window to open {path}: {error}");
+        }
+        log::info!("opened {path} in the app from the headset");
+        return;
+    }
+
+    let world_id = current.receipt.world_id.clone();
+    if world_id.is_empty() {
+        log::warn!("the panel has no world id, so it cannot be added");
+        return;
+    }
+
+    // Show that the click landed before the fetch, which can take seconds.
+    let mut busy = current.receipt.clone();
+    busy.action = vr::receipt::ACTION_BUSY.to_string();
+    republish(&busy, current.photo.as_deref());
+
+    let state = app.state::<AppState>();
+    let outcome = world_add(state, world_id).await;
+
+    // Re-render from whatever is true now: success flips the pill, failure puts
+    // it back with a reason, and either way the status dot matches reality.
+    let mut next = current.receipt.clone();
+    match outcome {
+        Ok(result) if result.ok => {
+            next.in_library = true;
+            next.status = vr::receipt::status(true).to_string();
+            next.action = vr::receipt::action_label(true).to_string();
+            log::info!("added {} from the headset", next.world_id);
+            if let Err(error) = app.emit("world-added", ()) {
+                log::warn!("could not announce the added world: {error}");
+            }
+        }
+        Ok(result) => {
+            next.action = vr::receipt::action_label(false).to_string();
+            next.status = "Add failed".into();
+            log::warn!("adding {} failed: {} {}", next.world_id, result.code, result.message);
+        }
+        Err(reason) => {
+            next.action = vr::receipt::action_label(false).to_string();
+            next.status = "Add failed".into();
+            log::warn!("adding {} failed: {reason}", next.world_id);
+        }
+    }
+    republish(&next, current.photo.as_deref());
+}
+
+/// Re-render the panel in place from a receipt, without re-anchoring it.
+///
+/// A no-op when no headset has the panel, which is the normal case: the click
+/// only arrives from a headset that is showing it.
+#[cfg(feature = "vr")]
+fn republish(receipt: &vr::Receipt, photo: Option<&std::path::Path>) {
+    if vr::openvr::republish(receipt, photo).is_none() {
+        log::debug!("no headset took the updated panel");
+    }
 }
 
 /// What this build can do, so the UI can hide actions that would fail.

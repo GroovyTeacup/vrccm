@@ -77,6 +77,23 @@ pub fn status(in_library: bool) -> &'static str {
     }
 }
 
+/// What the action pill says.
+///
+/// The same pill does two jobs, so its label is the only thing that tells the
+/// user which one it is. "Add world" is deliberately a verb on the thing rather
+/// than "Add to library": the panel is about a world, and the library is the
+/// app's word for it, not the user's.
+pub fn action_label(in_library: bool) -> &'static str {
+    if in_library {
+        "Open in App"
+    } else {
+        "Add world"
+    }
+}
+
+/// The label shown while an add request is in flight.
+pub const ACTION_BUSY: &str = "Adding…";
+
 /// Assemble the receipt. `in_library` is passed in rather than looked up so this
 /// stays a pure function; the caller owns the database.
 pub fn from_detail(detail: &PictureDetail, in_library: bool) -> Receipt {
@@ -86,6 +103,8 @@ pub fn from_detail(detail: &PictureDetail, in_library: bool) -> Receipt {
         status: status(in_library).to_string(),
         in_library,
         path: detail.path.clone(),
+        world_id: detail.world_id.clone(),
+        action: action_label(in_library).to_string(),
     }
 }
 
@@ -184,5 +203,25 @@ mod tests {
         assert!(receipt.in_library);
         assert_eq!(receipt.status, "In library");
         assert_eq!(receipt.world_name, "Sample World");
+    }
+
+    #[test]
+    fn the_action_pill_names_what_it_will_do() {
+        assert_eq!(action_label(true), "Open in App");
+        assert_eq!(action_label(false), "Add world");
+    }
+
+    /// The pill must follow the library state, or the button promises one thing
+    /// and does another.
+    #[test]
+    fn the_receipts_action_follows_the_library_state() {
+        assert_eq!(from_detail(&detail(), true).action, "Open in App");
+        assert_eq!(from_detail(&detail(), false).action, "Add world");
+    }
+
+    #[test]
+    fn the_receipt_keeps_the_world_id_for_the_add_action() {
+        let receipt = from_detail(&detail(), false);
+        assert_eq!(receipt.world_id, "wrld_00000000-0000-4000-8000-000000000002");
     }
 }

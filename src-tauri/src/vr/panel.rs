@@ -40,6 +40,13 @@ pub struct Receipt {
     pub in_library: bool,
     /// Absolute path of the screenshot, used by the "open" action.
     pub path: String,
+    /// The world this shot was taken in, used by the "add" action.
+    pub world_id: String,
+    /// The action pill's label, e.g. "Open in App", "Add world" or "Adding…".
+    ///
+    /// Passed in rather than derived from `in_library` so a transient state such
+    /// as a request in flight can be shown without the renderer knowing about it.
+    pub action: String,
 }
 
 impl Receipt {
@@ -48,6 +55,46 @@ impl Receipt {
             "Screenshot"
         } else {
             self.world_name.trim()
+        }
+    }
+}
+
+/// Whether the panel is being pointed at or held, which decides the border.
+///
+/// The panel has no other way to tell the user their hand is in range: it is
+/// drawn over the hand, so depth cannot be judged by eye. A border change is
+/// the cheapest honest cue, and it costs nothing until it changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Feedback {
+    /// Nothing is near the panel: the usual hairline frame.
+    #[default]
+    None,
+    /// A hand is inside the grab area, so a grip would take it.
+    InRange,
+    /// The panel is being held and is following a hand.
+    Grabbed,
+    /// The panel is fixed in the play space, not held by anything.
+    Pinned,
+}
+
+impl Feedback {
+    /// The border tint and opacity, or `None` when the border is hidden.
+    ///
+    /// Returned as linear 0..1 components because that is what
+    /// `SetOverlayColor` takes; the border texture itself is white, so this is
+    /// the whole colour.
+    pub fn color(self) -> Option<(f32, f32, f32, f32)> {
+        match self {
+            // A cool, quiet hint that a grip will take hold.
+            Feedback::None => None,
+            Feedback::InRange => Some((0.24, 0.78, 1.0, 0.75)),
+            // Warmer and more solid once it is actually held, so the two states
+            // are distinguishable at a glance rather than by comparing shades.
+            Feedback::Grabbed => Some((1.0, 0.82, 0.40, 0.95)),
+            // Green and solid: this one is staying where it is. Deliberately
+            // unlike the two in-hand states, because "pinned" is the only one
+            // that persists after you let go.
+            Feedback::Pinned => Some((0.45, 0.95, 0.55, 1.0)),
         }
     }
 }
@@ -94,6 +141,115 @@ pub fn render(receipt: &Receipt, photo: Option<&Pixmap>) -> Pixmap {
     );
 
     pixmap
+}
+
+/// Return the border layer as a white rounded outline on transparency.
+///
+/// The colour is applied at runtime with `SetOverlayColor`, which multiplies
+/// the texture. Drawing it white means one texture serves every feedback state,
+/// so switching between "in range" and "grabbed" never re-uploads anything.
+pub fn border_layer() -> Pixmap {
+    let mut pixmap = Pixmap::new(WIDTH, HEIGHT).expect("panel size is non-zero");
+    pixmap.fill(Color::TRANSPARENT);
+
+    let width = BORDER_WIDTH;
+    let inset = width / 2.0;
+    pixmap.stroke_path(
+        &rounded(
+            Rect::new(
+                inset,
+                inset,
+                WIDTH as f32 - width,
+                HEIGHT as f32 - width,
+            ),
+            theme::RADIUS,
+        ),
+        &paint(Color::WHITE),
+        &tiny_skia::Stroke {
+            width,
+            ..Default::default()
+        },
+        Transform::identity(),
+        None,
+    );
+
+    pixmap
+}
+
+/// Thickness of the feedback border, in panel pixels. Wide enough to read at a
+/// metre without covering the picture's edge.
+pub const BORDER_WIDTH: f32 = 4.0;
+
+/// The dot that marks where the laser is pointing.
+///
+/// SteamVR draws its own pointer only while the dashboard is open, so the panel
+/// draws one too: it has to stay usable in normal play. A dark rim keeps the dot
+/// legible over a bright sky, and it survives the runtime tint because the tint
+/// multiplies, and black stays black.
+pub fn cursor_layer() -> Pixmap {
+    const SIZE: u32 = 64;
+    const RADIUS: f32 = 15.0;
+
+    let mut pixmap = Pixmap::new(SIZE, SIZE).expect("cursor size is non-zero");
+    pixmap.fill(Color::TRANSPARENT);
+    let centre = SIZE as f32 / 2.0;
+
+    pixmap.fill_path(
+        &circle(centre, centre, RADIUS + 3.0),
+        &paint(Color::from_rgba8(0, 0, 0, 120)),
+        FillRule::Winding,
+        Transform::identity(),
+        None,
+    );
+    pixmap.fill_path(
+        &circle(centre, centre, RADIUS),
+        &paint(Color::WHITE),
+        FillRule::Winding,
+        Transform::identity(),
+        None,
+    );
+
+    pixmap
+}
+
+/// The ring drawn around the close button while the pointer is over it.
+///
+/// The button is a 36 px disc, so this is a circle. White, and tinted at runtime
+/// like the border, so hovering costs one `SetOverlayColor` and no upload.
+pub fn focus_layer() -> Pixmap {
+    const SIZE: u32 = 64;
+    const RADIUS: f32 = 26.0;
+    const STROKE: f32 = 5.0;
+
+    let mut pixmap = Pixmap::new(SIZE, SIZE).expect("focus size is non-zero");
+    pixmap.fill(Color::TRANSPARENT);
+    let centre = SIZE as f32 / 2.0;
+
+    pixmap.stroke_path(
+        &circle(centre, centre, RADIUS),
+        &paint(Color::WHITE),
+        &tiny_skia::Stroke {
+            width: STROKE,
+            ..Default::default()
+        },
+        Transform::identity(),
+        None,
+    );
+
+    pixmap
+}
+
+/// A circle, drawn as a square rounded to its own inradius.
+fn circle(centre_x: f32, centre_y: f32, radius: f32) -> Path {
+    rounded(
+        Rect::new(
+            centre_x - radius,
+            centre_y - radius,
+            radius * 2.0,
+            radius * 2.0,
+        ),
+        radius,
+    )
 }
 
 fn draw_picture(pixmap: &mut Pixmap, layout: &Layout, photo: Option<&Pixmap>) {
@@ -266,7 +422,7 @@ fn draw_pills(pixmap: &mut Pixmap, layout: &Layout, receipt: &Receipt, fonts: &t
     text::draw_centered(
         pixmap,
         &fonts.regular,
-        "Open in App",
+        &text::fit(&fonts.regular, &receipt.action, theme::PILL_PX, rect.w - 24.0),
         rect.x,
         rect.w,
         text::baseline_in(rect, theme::PILL_PX),
@@ -326,6 +482,8 @@ mod tests {
             status: "Added".into(),
             in_library: true,
             path: "C:/Pictures/VRChat/shot.png".into(),
+            world_id: "wrld_00000000-0000-4000-8000-000000000002".into(),
+            action: "Open in App".into(),
         }
     }
 
@@ -404,5 +562,108 @@ mod tests {
     fn oversized_radius_is_clamped() {
         let path = rounded(Rect::new(0.0, 0.0, 40.0, 20.0), 500.0);
         assert!(!path.is_empty());
+    }
+
+    /// The in-range border must actually be visible along the panel's edge, or
+    /// the cue it exists to provide does nothing.
+    #[test]
+    fn the_border_layer_tints_the_edge() {
+        let layer = border_layer();
+        // Sample down the left edge, inside the rounded corner.
+        let mut opaque = 0;
+        for y in 60..HEIGHT - 60 {
+            if layer.pixel(2, y).map(|pixel| pixel.alpha()).unwrap_or(0) > 100 {
+                opaque += 1;
+            }
+        }
+        assert!(opaque > 100, "expected an edge border, {opaque} pixels found");
+    }
+
+    #[test]
+    fn the_border_layer_leaves_the_centre_clear() {
+        let layer = border_layer();
+        let centre = layer.pixel(WIDTH / 2, HEIGHT / 2).unwrap();
+        assert_eq!(centre.alpha(), 0, "the border must not cover the picture");
+    }
+
+    #[test]
+    fn feedback_states_are_distinguishable_and_none_is_hidden() {
+        assert!(Feedback::None.color().is_none());
+        let in_range = Feedback::InRange.color().expect("in-range has a colour");
+        let grabbed = Feedback::Grabbed.color().expect("grabbed has a colour");
+        let pinned = Feedback::Pinned.color().expect("pinned has a colour");
+        assert_ne!(in_range, grabbed, "the two states must look different");
+        assert_ne!(grabbed, pinned, "a pinned panel must not look held");
+        assert_ne!(in_range, pinned, "a pinned panel must not look in range");
+        // Pinned is the only state that outlives the hand, so it is the most
+        // solid of the three: the border is the only cue that it will stay.
+        assert_eq!(pinned.3, 1.0, "the pinned border should be fully opaque");
+    }
+
+    /// The pointer dot has to be opaque in the middle and clear at the rim, or
+    /// it either cannot be seen or covers the button it is pointing at.
+    #[test]
+    fn the_cursor_layer_is_a_solid_dot() {
+        let layer = cursor_layer();
+        let centre = layer.pixel(32, 32).unwrap();
+        assert!(centre.alpha() > 200, "cursor centre should be solid, got {centre:?}");
+        // A corner is outside the circle, so the overlay is not a square.
+        assert_eq!(layer.pixel(0, 0).unwrap().alpha(), 0);
+    }
+
+    /// The hover ring must be an outline, not a disc: it sits on the close
+    /// button and would hide the "×" if it filled in.
+    #[test]
+    fn the_focus_layer_is_a_ring() {
+        let layer = focus_layer();
+        // The ring passes near the edge, and the middle is clear.
+        let mut ring_pixels = 0;
+        for x in 0..64 {
+            if layer.pixel(x, 32).map(|p| p.alpha()).unwrap_or(0) > 100 {
+                ring_pixels += 1;
+            }
+        }
+        assert!(ring_pixels >= 4, "expected a ring, found {ring_pixels} pixels");
+        assert_eq!(
+            layer.pixel(32, 32).unwrap().alpha(),
+            0,
+            "the ring must not cover the glyph"
+        );
+    }
+
+    /// The hover ring is drawn white so a runtime tint can colour it without a
+    /// second texture. `tiny-skia` stores premultiplied pixels, so only the
+    /// fully opaque ones read as pure white; the antialiased edges are dimmer by
+    /// design and are excluded.
+    #[test]
+    fn the_focus_layer_is_white_for_tinting() {
+        let layer = focus_layer();
+        let opaque: Vec<_> = layer
+            .pixels()
+            .iter()
+            .filter(|pixel| pixel.alpha() == 255)
+            .collect();
+        assert!(!opaque.is_empty(), "the ring should have solid pixels");
+        assert!(
+            opaque
+                .iter()
+                .all(|pixel| pixel.red() == 255 && pixel.green() == 255 && pixel.blue() == 255),
+            "the ring must be white for the tint to work"
+        );
+    }
+
+    #[test]
+    fn the_cursor_disc_is_white_with_a_dark_rim() {
+        let layer = cursor_layer();
+        let disc = layer.pixel(32, 32).unwrap();
+        assert_eq!(
+            (disc.red(), disc.green(), disc.blue()),
+            (255, 255, 255),
+            "the dot itself must be white"
+        );
+        // A rim pixel is dark, which keeps the dot legible against the picture.
+        let rim = layer.pixel(32, 32 - 17).unwrap();
+        assert!(rim.alpha() > 0, "the rim should be drawn");
+        assert!(rim.red() < 60, "the rim should be dark, got {rim:?}");
     }
 }

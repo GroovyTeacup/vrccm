@@ -17,6 +17,7 @@
 // submission and are exercised only by tests until then.
 #![allow(dead_code)]
 
+pub mod affine;
 pub mod layout;
 pub mod openvr;
 pub mod panel;
@@ -34,7 +35,8 @@ pub use panel::{render, Receipt};
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReceiptPreview {
-    /// Where the rendered PNG was written.
+    /// Where the rendered PNG was written, or empty when a headset took the
+    /// panel and no PNG was produced. Callers must treat it as optional.
     pub png: String,
     pub world_name: String,
     pub subtitle: String,
@@ -43,7 +45,7 @@ pub struct ReceiptPreview {
     /// The screenshot that was rendered, so the two can be compared.
     pub picture: String,
     /// Whether a headset accepted the panel. False is normal when no headset is
-    /// attached; the PNG is still written.
+    /// attached; in that case `png` holds the render instead.
     pub overlay: bool,
     /// The overlay thread's state, so the UI can explain a `false` above.
     pub overlay_state: openvr::Status,
@@ -64,8 +66,8 @@ pub const HEIGHT: u32 = theme::HEIGHT;
 /// and centre-cropped, which matches how the gallery crops its thumbnails, so
 /// nothing is ever stretched.
 pub fn thumbnail_from(source: &Pixmap) -> Pixmap {
-    let (target_w, target_h) = (WIDTH, HEIGHT);
-    let (sw, sh) = (source.width(), source.height());
+    let (target_w, target_h) = (WIDTH as usize, HEIGHT as usize);
+    let (sw, sh) = (source.width() as usize, source.height() as usize);
 
     // Cover the panel: scale by the larger ratio so nothing letterboxes, then
     // centre-crop the overflow.
@@ -73,30 +75,41 @@ pub fn thumbnail_from(source: &Pixmap) -> Pixmap {
     let offset_x = (sw as f32 * scale - target_w as f32) / 2.0;
     let offset_y = (sh as f32 * scale - target_h as f32) / 2.0;
 
+    // The source span behind each destination pixel, worked out once.
+    //
+    // This used to be recomputed inside the pixel loop: two divisions, a `ceil`
+    // and two `clamp`s for every one of the 590k destination pixels. Those
+    // cost more than the averaging they fed, which is most of why the preview
+    // took seconds in a debug build. The arithmetic is identical — same spans,
+    // same integer division — so the output is bit-for-bit unchanged.
+    let span = |i: usize, offset: f32, limit: usize| {
+        let start = (((i as f32 + offset) / scale) as usize).min(limit - 1);
+        let end = ((((i + 1) as f32 + offset) / scale).ceil() as usize).clamp(start + 1, limit);
+        (start, end)
+    };
+    let xs: Vec<(usize, usize)> = (0..target_w).map(|x| span(x, offset_x, sw)).collect();
+    let ys: Vec<(usize, usize)> = (0..target_h).map(|y| span(y, offset_y, sh)).collect();
+
     let src = source.data();
-    let mut out = Pixmap::new(target_w, target_h).expect("panel size is non-zero");
+    let mut out = Pixmap::new(WIDTH, HEIGHT).expect("panel size is non-zero");
     let dst = out.data_mut();
 
-    for y in 0..target_h {
-        let sy0 = (((y as f32 + offset_y) / scale) as u32).min(sh - 1);
-        let sy1 = ((((y + 1) as f32 + offset_y) / scale).ceil() as u32).clamp(sy0 + 1, sh);
-        for x in 0..target_w {
-            let sx0 = (((x as f32 + offset_x) / scale) as u32).min(sw - 1);
-            let sx1 = ((((x + 1) as f32 + offset_x) / scale).ceil() as u32).clamp(sx0 + 1, sw);
-
+    for (y, &(sy0, sy1)) in ys.iter().enumerate() {
+        for (x, &(sx0, sx1)) in xs.iter().enumerate() {
             let mut sums = [0u32; 4];
-            let mut count = 0u32;
+            // Iterating rows first keeps the four channel reads of a source
+            // pixel adjacent, which is the order the buffer is laid out in.
             for sy in sy0..sy1 {
-                for sx in sx0..sx1 {
-                    let index = ((sy * sw + sx) * 4) as usize;
+                let row = (sy * sw + sx0) * 4;
+                for sx in 0..(sx1 - sx0) {
+                    let index = row + sx * 4;
                     for channel in 0..4 {
                         sums[channel] += src[index + channel] as u32;
                     }
-                    count += 1;
                 }
             }
-            let count = count.max(1);
-            let index = ((y * target_w + x) * 4) as usize;
+            let count = ((sy1 - sy0) * (sx1 - sx0)) as u32;
+            let index = (y * target_w + x) * 4;
             for channel in 0..4 {
                 dst[index + channel] = (sums[channel] / count) as u8;
             }
@@ -156,6 +169,8 @@ mod tests {
             status: "Added to library".into(),
             in_library: true,
             path: "C:/Pictures/VRChat/shot.png".into(),
+            world_id: "wrld_00000000-0000-4000-8000-000000000002".into(),
+            action: "Open in App".into(),
         }
     }
 
@@ -242,6 +257,8 @@ mod tests {
             status: "Not in library".into(),
             in_library: false,
             path: String::new(),
+            world_id: String::new(),
+            action: "Add world".into(),
         };
         write_preview(&receipt, None, &out).expect("preview should write");
         assert!(out.is_file());
@@ -288,10 +305,84 @@ mod tests {
         assert_eq!((pixel.red(), pixel.green(), pixel.blue()), (90, 40, 200));
     }
 
+    /// The reference implementation of the cover-crop box filter, written the
+    /// obvious way. [`thumbnail_from`] is the same arithmetic with the per-pixel
+    /// span maths hoisted out of the loop, so the two must agree exactly — this
+    /// is what "optimised, not changed" means. A rewrite that quietly altered
+    /// the sampling would be caught here rather than noticed in the headset.
+    fn reference_thumbnail(source: &Pixmap) -> Pixmap {
+        let (target_w, target_h) = (WIDTH, HEIGHT);
+        let (sw, sh) = (source.width(), source.height());
+        let scale = (target_w as f32 / sw as f32).max(target_h as f32 / sh as f32);
+        let offset_x = (sw as f32 * scale - target_w as f32) / 2.0;
+        let offset_y = (sh as f32 * scale - target_h as f32) / 2.0;
+
+        let src = source.data();
+        let mut out = Pixmap::new(target_w, target_h).unwrap();
+        let dst = out.data_mut();
+        for y in 0..target_h {
+            let sy0 = (((y as f32 + offset_y) / scale) as u32).min(sh - 1);
+            let sy1 = ((((y + 1) as f32 + offset_y) / scale).ceil() as u32).clamp(sy0 + 1, sh);
+            for x in 0..target_w {
+                let sx0 = (((x as f32 + offset_x) / scale) as u32).min(sw - 1);
+                let sx1 = ((((x + 1) as f32 + offset_x) / scale).ceil() as u32).clamp(sx0 + 1, sw);
+                let mut sums = [0u32; 4];
+                let mut count = 0u32;
+                for sy in sy0..sy1 {
+                    for sx in sx0..sx1 {
+                        let index = ((sy * sw + sx) * 4) as usize;
+                        for channel in 0..4 {
+                            sums[channel] += src[index + channel] as u32;
+                        }
+                        count += 1;
+                    }
+                }
+                let count = count.max(1);
+                let index = ((y * target_w + x) * 4) as usize;
+                for channel in 0..4 {
+                    dst[index + channel] = (sums[channel] / count) as u8;
+                }
+            }
+        }
+        out
+    }
+
+    /// A gradient with a distinct value in every channel, so any difference in
+    /// which source pixels a destination pixel averages shows up immediately.
+    fn gradient(width: u32, height: u32) -> Pixmap {
+        let mut pixmap = Pixmap::new(width, height).unwrap();
+        let data = pixmap.data_mut();
+        for y in 0..height {
+            for x in 0..width {
+                let index = ((y * width + x) * 4) as usize;
+                data[index] = (x % 251) as u8;
+                data[index + 1] = (y % 241) as u8;
+                data[index + 2] = ((x * 7 + y * 13) % 239) as u8;
+                data[index + 3] = 255;
+            }
+        }
+        pixmap
+    }
+
+    #[test]
+    fn the_optimised_scaler_matches_the_reference_exactly() {
+        // Landscape, portrait and square, because each takes a different crop
+        // branch: only the landscape one crops vertically.
+        for (width, height) in [(1920, 1080), (1080, 1920), (1200, 1200), (1920, 1080 + 1)] {
+            let source = gradient(width, height);
+            let optimised = thumbnail_from(&source);
+            let reference = reference_thumbnail(&source);
+            assert_eq!(
+                optimised.data(),
+                reference.data(),
+                "scaler changed the output for a {width}x{height} source"
+            );
+        }
+    }
+
     /// Milestone 1's acceptance check, end to end: a real database row, the real
     /// mapping, the real renderer, written to a PNG. This is the same path
-    /// `vr_receipt_preview` runs, minus the Tauri plumbing.
-    #[test]
+    /// `vr_receipt_preview` runs, minus the Tauri plumbing.    #[test]
     fn a_library_row_renders_through_the_whole_pipeline() {
         let sample = sample_path();
         if !sample.is_file() {

@@ -50,10 +50,17 @@ use std::time::Duration;
 
 use tiny_skia::Pixmap;
 
+use super::affine::{
+    aim_direction, distance, intersect_panel, inverse, multiply, origin_of, translation, Matrix34,
+    PanelBounds, RayHit, IDENTITY,
+};
+use super::layout::{self, Action, Layout};
+use super::panel::Feedback;
 use super::{load_thumbnail, render, to_overlay_bytes, Receipt};
 
 /// `HmdMatrix34_t`: 3x4 row-major affine transform, rotation then translation.
-type HmdMatrix34 = [[f32; 4]; 3];
+/// The grab maths lives in [`super::affine`], which tests it without a headset.
+type HmdMatrix34 = Matrix34;
 
 const VR_APPLICATION_OVERLAY: i32 = 2;
 
@@ -66,21 +73,178 @@ const VR_INIT_ERROR_HMD_NOT_FOUND: i32 = 108;
 mod overlay_index {
     pub const CREATE_OVERLAY: usize = 1;
     pub const DESTROY_OVERLAY: usize = 2;
+    pub const SET_OVERLAY_COLOR: usize = 13;
+    pub const SET_OVERLAY_ALPHA: usize = 15;
+    pub const SET_OVERLAY_SORT_ORDER: usize = 19;
     pub const SET_OVERLAY_WIDTH_IN_METERS: usize = 21;
+    /// `SetOverlayTransformAbsolute(handle, ETrackingUniverseOrigin, HmdMatrix34_t*)`.
+    ///
+    /// Verified against `openvr_capi.h` alongside every other index here: the
+    /// members of `VR_IVROverlay_FnTable` are enumerated in header order, and
+    /// this is the 32nd entry.
+    pub const SET_OVERLAY_TRANSFORM_ABSOLUTE: usize = 32;
     pub const SET_OVERLAY_TRANSFORM_TRACKED_DEVICE_RELATIVE: usize = 34;
     pub const SHOW_OVERLAY: usize = 41;
     pub const HIDE_OVERLAY: usize = 42;
-    pub const SET_OVERLAY_INPUT_METHOD: usize = 48;
     pub const SET_OVERLAY_RAW: usize = 60;
 }
 
-/// `VR_IVRSystem_FnTable` index, from `openvr_capi.h` (`IVRSystem_022`).
+/// `VR_IVRSystem_FnTable` indices, from `openvr_capi.h` (`IVRSystem_022`).
 mod system_index {
     pub const GET_TRACKED_DEVICE_INDEX_FOR_CONTROLLER_ROLE: usize = 17;
+    pub const GET_DEVICE_TO_ABSOLUTE_TRACKING_POSE: usize = 11;
+    pub const GET_CONTROLLER_STATE: usize = 33;
 }
 
-/// `VROverlayInputMethod::Mouse`
-const OVERLAY_INPUT_METHOD_MOUSE: i32 = 1;
+/// `ETrackingUniverseOrigin::TrackingUniverseStanding`
+const TRACKING_ORIGIN_STANDING: i32 = 1;
+/// `k_unMaxTrackedDeviceCount`
+const MAX_TRACKED_DEVICES: usize = 64;
+/// `EVRButtonId::k_EButton_Grip` as a bit mask.
+///
+/// The enum value is the bit index, so the mask is `1 << 2`. This is the
+/// button people expect to squeeze to hold something, and it is present on
+/// every controller generation.
+const GRIP_BUTTON_MASK: u64 = 1 << 2;
+/// `EVRButtonId::k_EButton_SteamVR_Trigger` as a bit mask.
+///
+/// Clicking is on the trigger and carrying is on the grip, so the two gestures
+/// stay distinct: squeezing to hold the panel can never also press a button.
+/// The enum value is the bit index (33), not the mask.
+const TRIGGER_BUTTON_MASK: u64 = 1 << 33;
+/// How wide the panel is drawn, in metres. Its height follows from the 16:9
+/// panel size, and the grab bounds are derived from both.
+const PANEL_WIDTH_METERS: f32 = 0.5;
+
+/// How wide the pointer decorations are drawn, in metres.
+///
+/// Their textures are 64 px and the panel is 1024 px across at 0.5 m, so
+/// matching that scale keeps the dot and the ring in proportion with the
+/// controls they sit on.
+const CURSOR_WIDTH_METERS: f32 = PANEL_WIDTH_METERS * 64.0 / super::WIDTH as f32;
+const FOCUS_WIDTH_METERS: f32 = PANEL_WIDTH_METERS * 64.0 / super::WIDTH as f32;
+
+/// How far in front of the panel's face the pointer layers sit, in metres.
+///
+/// The visible face is `+Z`, so these are positive. A few millimetres keeps the
+/// layers from z-fighting with the picture without visibly detaching them.
+const CURSOR_OFFSET_Z: f32 = 0.005;
+const FOCUS_OFFSET_Z: f32 = 0.004;
+
+/// The decoration layers' full opacity, before any fade scaling.
+///
+/// Kept as constants because the fade multiplies them rather than replacing
+/// them: `SetOverlayAlpha` is absolute, so a fade that forgot these would make
+/// the cursor permanently dimmer than designed.
+const CURSOR_ALPHA: f32 = 0.95;
+const FOCUS_ALPHA: f32 = 0.9;
+
+/// How long an auto-shown panel stays before it fades away, in seconds.
+///
+/// The receipt is meant to be glanced at and gone. Ten seconds is long enough to
+/// read the world name and decide, short enough that it does not become part of
+/// the scenery. Manually previewed panels are exempt: you asked for those.
+const AUTO_HIDE_SECONDS: f32 = 10.0;
+
+/// How long a fade takes, in seconds.
+///
+/// A hard cut on a panel this large reads as a glitch rather than an appearance.
+/// 350 ms is slow enough to see and fast enough not to delay a glance.
+const FADE_SECONDS: f32 = 0.35;
+
+/// The auto-hide interval as a `Duration`.
+fn auto_hide_span() -> std::time::Duration {
+    std::time::Duration::from_secs_f32(AUTO_HIDE_SECONDS)
+}
+
+/// How far the pointer ray is rotated from the controller's raw `-Z`, in
+/// radians.
+///
+/// SteamVR does not aim its own laser down the pose's `-Z`: it uses a render
+/// model "tip" component, and the gap is worst on non-native controllers (a
+/// Quest through Virtual Desktop). Aiming straight down `-Z` therefore puts the
+/// dot noticeably above the hand. This value is tuned in the headset and is
+/// still overridable at runtime with `VRCCM_AIM_TRIM_DEGREES`.
+///
+/// `-0.469` rad is about **-26.9°**: the first correction that felt close, plus
+/// a further 20° of downward pitch dialled in from the headset.
+const AIM_TRIM_RADIANS: f32 = -0.469;
+
+/// The aim correction for this session, in radians.
+///
+/// Positive lifts the ray. Read once per session rather than per frame: the
+/// variable is for tuning, not for changing behaviour mid-session.
+fn aim_trim() -> f32 {
+    match std::env::var("VRCCM_AIM_TRIM_DEGREES") {
+        Ok(text) => match text.trim().parse::<f32>() {
+            Ok(degrees) if degrees.is_finite() => {
+                let radians = degrees.to_radians();
+                log::info!("pointer aim trimmed by {degrees}° from the controller's -Z");
+                radians
+            }
+            _ => {
+                log::warn!("VRCCM_AIM_TRIM_DEGREES={text:?} is not a number; using the default");
+                AIM_TRIM_RADIANS
+            }
+        },
+        Err(_) => AIM_TRIM_RADIANS,
+    }
+}
+
+/// The panel size in metres, as a matrix-ready height.
+const PANEL_HEIGHT_METERS: f32 =
+    PANEL_WIDTH_METERS * super::HEIGHT as f32 / super::WIDTH as f32;
+
+/// `TrackedDevicePose_t`, as far as the grab needs it.
+///
+/// `#[repr(C)]` because OpenVR writes directly into this memory; the field
+/// order and the padding before `eTrackingResult` must match the header or the
+/// pose values are read from the wrong offsets.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Pose {
+    matrix: Matrix34,
+    velocity: [f32; 3],
+    angular_velocity: [f32; 3],
+    tracking_result: i32,
+    valid: bool,
+    connected: bool,
+}
+
+impl Default for Pose {
+    fn default() -> Self {
+        Self {
+            matrix: IDENTITY,
+            velocity: [0.0; 3],
+            angular_velocity: [0.0; 3],
+            tracking_result: 0,
+            valid: false,
+            connected: false,
+        }
+    }
+}
+
+/// `VRControllerState_t`: 64 bytes, matching the header.
+///
+/// The layout is `u32` then `u64`, so the compiler inserts four bytes of
+/// padding after the packet number — the same padding C does. No explicit
+/// padding field is needed, and adding one makes the struct too large, which
+/// OpenVR will happily write into.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ControllerState {
+    packet_num: u32,
+    buttons_pressed: u64,
+    buttons_touched: u64,
+    axes: [[f32; 2]; 5],
+}
+
+// These sizes are what OpenVR assumes when it writes through a pointer. A
+// mismatch means memory corruption rather than a wrong value, so check it at
+// compile time instead of discovering it in the headset.
+const _: () = assert!(std::mem::size_of::<Pose>() == 80);
+const _: () = assert!(std::mem::size_of::<ControllerState>() == 64);
+
 /// `ETrackedControllerRole::LeftHand`
 const CONTROLLER_ROLE_LEFT: i32 = 1;
 /// `ETrackedControllerRole::RightHand`
@@ -143,14 +307,31 @@ fn set_status(next: Status) {
     }
 }
 
+/// What is currently on the overlay, and everything needed to redraw it.
+///
+/// The receipt and the unscaled pixmap are kept so the grab-state border can be
+/// composited again in place. Re-rendering the whole panel from scratch would
+/// mean re-decoding the screenshot, which is the expensive part.
+#[derive(Clone)]
+struct Shown {
+    width: u32,
+    height: u32,
+    bytes: Vec<u8>,
+    /// Whether this panel times out. Only auto-shown receipts do; a panel the
+    /// user asked for from the desktop stays until it is closed.
+    transient: bool,
+}
+
 /// Work for the VR thread.
 enum Command {
-    /// Show `bytes` as BGRA at `width` x `height`.
-    Show {
-        width: u32,
-        height: u32,
-        bytes: Vec<u8>,
-    },
+    Show(Shown),
+    /// Replace the panel's pixels without touching its size or placement.
+    ///
+    /// Used when the receipt's own content changes — the action pill flipping
+    /// from "Add world" to "Open in App" — while it is already on screen.
+    /// Routing that through `Show` would re-anchor it to the hand and make the
+    /// panel jump, which is the same bug the feedback border used to cause.
+    Update(Shown),
     Hide,
     Shutdown,
 }
@@ -159,6 +340,49 @@ static COMMANDS: OnceLock<Mutex<Option<Sender<Command>>>> = OnceLock::new();
 
 fn command_slot() -> &'static Mutex<Option<Sender<Command>>> {
     COMMANDS.get_or_init(|| Mutex::new(None))
+}
+
+/// The panel that is on screen right now, with what it takes to redraw it.
+///
+/// The app needs this to answer a click on the action pill: which world, which
+/// picture, and whether the world is in the library. It is also what a republish
+/// starts from, so the pixels can be re-rendered without another database read
+/// or another PNG decode.
+#[derive(Clone)]
+pub struct Current {
+    pub receipt: Receipt,
+    /// The screenshot to composite, already a path rather than pixels.
+    pub photo: Option<std::path::PathBuf>,
+}
+static CURRENT: OnceLock<Mutex<Option<Current>>> = OnceLock::new();
+
+fn current_slot() -> &'static Mutex<Option<Current>> {
+    CURRENT.get_or_init(|| Mutex::new(None))
+}
+
+/// What the panel is currently showing, if anything.
+pub fn current() -> Option<Current> {
+    current_slot()
+        .lock()
+        .ok()
+        .and_then(|slot| slot.as_ref().map(Current::clone))
+}
+
+/// Record what was just published, so a click can be resolved later.
+fn remember(receipt: &Receipt, photo: Option<&Path>) {
+    if let Ok(mut slot) = current_slot().lock() {
+        *slot = Some(Current {
+            receipt: receipt.clone(),
+            photo: photo.map(Path::to_path_buf),
+        });
+    }
+}
+
+/// Forget the panel, so a click arriving after it closed resolves to nothing.
+pub fn forget() {
+    if let Ok(mut slot) = current_slot().lock() {
+        *slot = None;
+    }
 }
 
 /// Start the VR thread. Idempotent: a second call is a no-op.
@@ -192,19 +416,38 @@ pub fn spawn() {
 
 /// Ask the overlay to show a rendered panel.
 ///
-/// `bytes` must be BGRA, which is what [`super::to_overlay_bytes`] produces.
-/// Returns `false` when the VR thread is not running, which is not an error:
-/// the caller is a best-effort UI action.
-pub fn show(width: u32, height: u32, bytes: Vec<u8>) -> bool {
-    send(Command::Show {
+/// `bytes` must be RGBA, which is what [`super::to_overlay_bytes`] produces.
+/// `panel` is the pixmap they came from, kept so the thread can redraw the
+/// grab-state border without a round trip. Returns `false` when the VR thread is
+/// not running, which is not an error: the caller is a best-effort UI action.
+pub fn show(width: u32, height: u32, bytes: Vec<u8>, transient: bool) -> bool {
+    send(Command::Show(Shown {
         width,
         height,
         bytes,
-    })
+        transient,
+    }))
 }
 
 pub fn hide() -> bool {
+    forget();
     send(Command::Hide)
+}
+
+/// Replace the pixels of a panel that is already showing.
+///
+/// Distinct from [`show`] because it must not re-anchor: the panel keeps its
+/// size, its parent and its offset, so the user's view does not jump. Returns
+/// `false` when the VR thread is not running.
+pub fn update(width: u32, height: u32, bytes: Vec<u8>) -> bool {
+    send(Command::Update(Shown {
+        width,
+        height,
+        bytes,
+        // Ignored by the `Update` arm: the panel's transient state is a property
+        // of the panel, not of the pixels replacing it.
+        transient: false,
+    }))
 }
 
 /// Stop the VR thread and shut OpenVR down.
@@ -236,11 +479,30 @@ pub fn runtime_available() -> bool {
 /// Rendering happens on the calling thread, not the VR thread, so a slow PNG
 /// decode cannot delay a headset connection. Returns the rendered panel, or
 /// `None` when the VR thread is not running.
-pub fn publish(receipt: &Receipt, photo: Option<&Path>) -> Option<Pixmap> {
+pub fn publish(receipt: &Receipt, photo: Option<&Path>, transient: bool) -> Option<Pixmap> {
     let thumb = photo.and_then(load_thumbnail);
     let pixmap = render(receipt, thumb.as_ref());
     let bytes = to_overlay_bytes(&pixmap);
-    if show(pixmap.width(), pixmap.height(), bytes) {
+    if show(pixmap.width(), pixmap.height(), bytes, transient) {
+        remember(receipt, photo);
+        Some(pixmap)
+    } else {
+        None
+    }
+}
+
+/// Re-render a receipt and replace the panel in place.
+///
+/// Same pipeline as [`publish`] — the render happens on the calling thread, not
+/// the VR thread — but the result replaces the visible pixels rather than
+/// re-anchoring the panel. Used when the receipt changes after the fact, such as
+/// the action pill flipping once a world has been added.
+pub fn republish(receipt: &Receipt, photo: Option<&Path>) -> Option<Pixmap> {
+    let thumb = photo.and_then(load_thumbnail);
+    let pixmap = render(receipt, thumb.as_ref());
+    let bytes = to_overlay_bytes(&pixmap);
+    if update(pixmap.width(), pixmap.height(), bytes) {
+        remember(receipt, photo);
         Some(pixmap)
     } else {
         None
@@ -386,21 +648,82 @@ impl Runtime {
             });
         }
 
-        // Mouse input so the laser can interact with the panel in milestone 3.
-        // SAFETY: slot 48 is SetOverlayInputMethod(handle, VROverlayInputMethod).
-        unsafe {
-            let set_input: unsafe extern "C" fn(u64, i32) -> i32 =
-                slot(overlay, overlay_index::SET_OVERLAY_INPUT_METHOD);
-            set_input(handle, OVERLAY_INPUT_METHOD_MOUSE);
-        }
+        // A second overlay carries the grab-state border. It exists so the
+        // feedback can change without re-uploading the photo: replacing the
+        // panel's texture made the whole picture flash on every state change.
+        // Both overlays share the same transform, and the border sorts above.
+        let border = create_overlay(overlay, "vrccm.receipt.border", "VRCCM Receipt Border")
+            .unwrap_or_else(|| {
+                log::warn!("could not create the feedback overlay; grabs will be silent");
+                0
+            });
+        // The pointer dot and its hover ring. Neither is essential, so a
+        // failure degrades to "clicking still works, you just cannot see where".
+        let cursor = create_overlay(overlay, "vrccm.receipt.cursor", "VRCCM Receipt Cursor")
+            .unwrap_or_else(|| {
+                log::warn!("could not create the pointer overlay");
+                0
+            });
+        let focus = create_overlay(overlay, "vrccm.receipt.focus", "VRCCM Receipt Focus")
+            .unwrap_or_else(|| {
+                log::warn!("could not create the hover overlay");
+                0
+            });
 
         Ok(Session {
             runtime: Arc::clone(self),
             overlay,
             system,
             handle,
+            border,
+            cursor,
+            focus,
+            cursor_shown: false,
+            focus_shown: false,
+            pointer: None,
+            aim_trim: aim_trim(),
+            trigger_down: None,
+            layout: layout::receipt(),
+            parent: None,
+            offset: IDENTITY,
+            home: None,
+            home_offset: IDENTITY,
+            grabbed_by: None,
+            pinned: None,
+            holder_trigger: TriggerEdge::default(),
+            pin_held: None,
+            lifecycle: Lifecycle::default(),
+            feedback_alpha: 0.0,
+            last_feedback: Feedback::None,
         })
     }
+}
+
+/// Create an overlay from a key and a human-readable label.
+///
+/// Returns `None` when OpenVR refuses, or when it reports success but yields a
+/// zero handle — the signature of the arguments landing in the wrong registers,
+/// which is exactly how the old FnTable bug presented itself.
+fn create_overlay(overlay: *mut c_void, key: &str, label: &str) -> Option<u64> {
+    let key_bytes = cstr(key);
+    let label_bytes = cstr(label);
+    let mut handle: u64 = 0;
+    // SAFETY: `overlay` is a live IVROverlay FnTable and slot 1 is
+    // CreateOverlay(char*, char*, VROverlayHandle_t*).
+    let created = unsafe {
+        let create: unsafe extern "C" fn(*const c_char, *const c_char, *mut u64) -> i32 =
+            slot(overlay, overlay_index::CREATE_OVERLAY);
+        create(
+            key_bytes.as_ptr() as *const c_char,
+            label_bytes.as_ptr() as *const c_char,
+            &mut handle,
+        )
+    };
+    if created != 0 {
+        log::warn!("CreateOverlay({key}) failed with error {created}");
+        return None;
+    }
+    (handle != 0).then_some(handle)
 }
 
 /// Read function pointer `index` from the FnTable at `table`.
@@ -488,6 +811,338 @@ fn parse_runtime_from_vrpath(text: &str) -> Option<std::path::PathBuf> {
 // Session
 // ---------------------------------------------------------------------------
 
+/// Whether a controller is allowed to drive the pointer.
+///
+/// The hand the panel is anchored to is excluded, and so is the hand currently
+/// dragging it. That hand's own forward ray runs straight through the card it
+/// is holding — the panel sits barely 10 cm above and 5 cm in front of it — so
+/// leaving it in put the cursor on the panel the instant it appeared and made
+/// aiming with the other hand impossible. The HMD is excluded too: it has no
+/// pointing direction worth casting.
+fn can_point(device: u32, parent: Option<u32>, grabbed_by: Option<u32>) -> bool {
+    device != HMD_DEVICE_INDEX && Some(device) != parent && Some(device) != grabbed_by
+}
+
+/// A rising edge on one hand's trigger.
+///
+/// Pinning has to fire once per press, not once per frame, and it must not fire
+/// on a trigger that was already down when the panel was grabbed — otherwise a
+/// hand that grabs with its trigger held would pin the panel instantly. Keeping
+/// the previous state here means that rule lives in one testable place rather
+/// than in a boolean the grab code has to remember to set correctly.
+#[derive(Debug, Clone, Copy, Default)]
+struct TriggerEdge {
+    down: bool,
+}
+
+impl TriggerEdge {
+    /// Feed this frame's state. Returns `true` on the frame it goes down.
+    fn update(&mut self, pressed: bool) -> bool {
+        let edge = pressed && !self.down;
+        self.down = pressed;
+        edge
+    }
+
+    /// Adopt a state without reporting an edge.
+    ///
+    /// Used when a hand starts carrying the panel: whatever its trigger is
+    /// doing right now is not a press for pinning purposes.
+    fn sync(&mut self, pressed: bool) {
+        self.down = pressed;
+    }
+}
+
+/// What a pinned panel's hands are doing this frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PinPick {
+    /// A hand is inside the grab rectangle but is not gripping yet.
+    InRange,
+    /// This hand is gripping inside the rectangle and takes the panel.
+    Grab(u32),
+}
+
+/// Decide whether a hand picks up a panel that is fixed in the play space.
+///
+/// Unlike a hand-held panel there is no anchor device to exclude, so both hands
+/// are candidates. The nearest gripping hand wins when both reach for it, and a
+/// hand that is only in range reports the hover hint without taking the panel.
+///
+/// `blocked` is the hand that pinned the panel, while it is still gripping. It
+/// is ignored until it lets go, because pinning is a trigger press on a hand
+/// that is already holding on: without this the next frame would see a gripping
+/// hand inside the rectangle and pick the panel straight back up, undoing the
+/// pin instantly.
+///
+/// `hands` yields `(device, world_matrix, grip_pressed)` for each tracked
+/// controller. Pure so the precedence is testable without a headset.
+fn pick_from_pinned(
+    bounds: &PanelBounds,
+    world: &Matrix34,
+    blocked: Option<u32>,
+    hands: impl Iterator<Item = (u32, Matrix34, bool)>,
+) -> Option<PinPick> {
+    let mut grab: Option<(u32, f32)> = None;
+    let mut hovering = false;
+    for (device, matrix, gripping) in hands {
+        let hand = origin_of(&matrix);
+        if !bounds.contains(world, hand) {
+            continue;
+        }
+        if !gripping {
+            hovering = true;
+            continue;
+        }
+        if Some(device) == blocked {
+            continue;
+        }
+        let reach = distance(hand, origin_of(world));
+        if grab.map(|(_, best)| reach < best).unwrap_or(true) {
+            grab = Some((device, reach));
+        }
+    }
+    match grab {
+        Some((device, _)) => Some(PinPick::Grab(device)),
+        None if hovering => Some(PinPick::InRange),
+        None => None,
+    }
+}
+
+/// Where the pointer is, and what it is over.
+///
+/// Held in UV, the same space [`Layout::hit`] tests, so the hover ring and the
+/// click can never disagree about which control is under the dot. Pixels are
+/// derived only where a texture position is needed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Pointer {
+    /// The controller doing the pointing, so its trigger can be read.
+    device: u32,
+    u: f32,
+    v: f32,
+}
+
+impl Pointer {
+    /// The hit in panel pixels, for placing the cursor layer.
+    fn pixels(&self) -> (f32, f32) {
+        (self.u * super::WIDTH as f32, self.v * super::HEIGHT as f32)
+    }
+}
+
+/// A decoration overlay, so the show/hide bookkeeping can be shared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Layer {
+    Cursor,
+    Focus,
+}
+
+/// What the VR thread should do after a frame beyond redrawing the border.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Frame {
+    #[default]
+    Idle,
+    /// The panel should go away: the close button was clicked, or it faded out
+    /// on its own. Either way the run loop hides it and stops polling.
+    Dismiss,
+    /// The action pill was clicked. What it means is decided by the caller, from
+    /// the receipt's library state, so the VR thread does not have to know.
+    Primary,
+}
+
+/// Where the panel is in its appearance cycle.
+///
+/// The panel is a large surface, so appearing or vanishing as a hard cut reads as
+/// a glitch. A short alpha ramp makes it feel like it arrived rather than
+/// flickered into existence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fade {
+    /// Appearing: alpha climbs towards 1.
+    In,
+    /// Fully visible and holding.
+    Shown,
+    /// Leaving: alpha falls towards 0, after which the panel hides.
+    Out,
+}
+
+/// The panel's appearance lifecycle: fade progress, and when it should expire.
+///
+/// Deliberately free of any OpenVR state. Every decision here — how opaque the
+/// panel is this frame, whether a fade has finished, whether the timeout has
+/// expired — is pure arithmetic over a clock and a few flags, so it is all
+/// testable without a headset. [`Session`] owns one of these and asks it.
+#[derive(Debug, Clone, Copy)]
+struct Lifecycle {
+    fade: Fade,
+    /// When the current fade began, or `None` when nothing is fading.
+    fade_started: Option<std::time::Instant>,
+    fade_from: f32,
+    fade_to: f32,
+    /// Whether this panel is an auto-shown receipt, which is the only kind that
+    /// times out. A panel the user asked for from the desktop stays.
+    transient: bool,
+    /// Set once the panel has been clicked, which cancels the timeout for good:
+    /// a panel you are interacting with should not vanish under your hand.
+    engaged: bool,
+    /// When a transient panel should start leaving. Pushed back while the user
+    /// is pointing at it or holding it, so reading it does not race the timer.
+    deadline: Option<std::time::Instant>,
+}
+
+impl Default for Lifecycle {
+    fn default() -> Self {
+        Self {
+            fade: Fade::In,
+            fade_started: None,
+            fade_from: 0.0,
+            fade_to: 1.0,
+            transient: false,
+            engaged: false,
+            deadline: None,
+        }
+    }
+}
+
+impl Lifecycle {
+    /// Begin appearing. Called once per new panel.
+    fn begin_fade_in(&mut self) {
+        self.fade = Fade::In;
+        self.fade_started = Some(std::time::Instant::now());
+        self.fade_from = 0.0;
+        self.fade_to = 1.0;
+    }
+
+    /// Begin leaving, unless already on the way out.
+    fn begin_fade_out(&mut self) {
+        if self.fade == Fade::Out {
+            return;
+        }
+        // Ramp from wherever it currently is, so a fade-out caught mid-fade-in
+        // does not jump to full opacity first. The current alpha has to be read
+        // *before* the clock is reset, or it evaluates against the new ramp.
+        let current = self.alpha();
+        self.fade = Fade::Out;
+        self.fade_started = Some(std::time::Instant::now());
+        self.fade_from = current;
+        self.fade_to = 0.0;
+    }
+
+    /// The opacity the panel should have right now.
+    fn alpha(&self) -> f32 {
+        let Some(started) = self.fade_started else {
+            return 1.0;
+        };
+        let progress = (started.elapsed().as_secs_f32() / FADE_SECONDS).clamp(0.0, 1.0);
+        self.fade_from + (self.fade_to - self.fade_from) * progress
+    }
+
+    /// Advance the fade one frame. Returns `true` when a fade-out has finished
+    /// and the panel should be hidden.
+    fn tick_fade(&mut self) -> bool {
+        if self.fade_started.is_none() {
+            return false;
+        }
+        let finished = self
+            .fade_started
+            .is_some_and(|started| started.elapsed().as_secs_f32() >= FADE_SECONDS);
+        if !finished {
+            return false;
+        }
+
+        self.fade_started = None;
+        match self.fade {
+            Fade::In => {
+                self.fade = Fade::Shown;
+                // The timeout starts when the panel is fully visible, not when
+                // the command arrived, so the visible time is the full ten
+                // seconds rather than ten seconds minus the fade.
+                if self.transient && !self.engaged {
+                    self.deadline = Some(std::time::Instant::now() + auto_hide_span());
+                }
+                false
+            }
+            Fade::Out => true,
+            Fade::Shown => false,
+        }
+    }
+
+    /// One tick of the auto-hide timer. Returns `true` when the panel should
+    /// begin leaving.
+    ///
+    /// Only auto-shown panels time out, and only until they have been clicked:
+    /// once you have interacted with a panel it is yours to close.
+    fn tick_timeout(&mut self, attended: bool) -> bool {
+        if !self.transient || self.engaged || self.fade != Fade::Shown {
+            return false;
+        }
+        // Reading the panel is not the same as ignoring it, so attention pushes
+        // the deadline out rather than letting it expire under a hovering hand.
+        if attended {
+            self.deadline = Some(std::time::Instant::now() + auto_hide_span());
+            return false;
+        }
+        match self.deadline {
+            Some(deadline) if std::time::Instant::now() >= deadline => {
+                self.deadline = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Any click means the panel is being used, so it stops being transient.
+    fn engage(&mut self) {
+        self.engaged = true;
+        self.deadline = None;
+    }
+
+    /// Forget the previous panel, so the next one starts clean.
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// Something the panel asked for that only the app can carry out.
+///
+/// The VR thread deliberately owns no database and no filesystem, so a click
+/// that needs either is reported out and handled on the app side. `Dismiss` is
+/// the exception: it needs nothing, so the thread handles it itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Intent {
+    /// The action pill was clicked: open the picture, or add the world.
+    Primary,
+}
+
+/// Where the VR thread reports intents. Set once at startup.
+static INTENTS: OnceLock<Mutex<Option<Sender<Intent>>>> = OnceLock::new();
+
+fn intent_slot() -> &'static Mutex<Option<Sender<Intent>>> {
+    INTENTS.get_or_init(|| Mutex::new(None))
+}
+
+/// Route panel clicks to `handler`.
+///
+/// Called from the app with a channel the app drains on its own runtime, so a
+/// click that triggers a network fetch can never block the overlay thread. A
+/// second call replaces the first, which keeps a rebuilt window from leaving a
+/// stale receiver behind.
+pub fn set_intent_sender(sender: Sender<Intent>) {
+    if let Ok(mut slot) = intent_slot().lock() {
+        *slot = Some(sender);
+    }
+}
+
+fn report(intent: Intent) {
+    let Ok(slot) = intent_slot().lock() else {
+        return;
+    };
+    match slot.as_ref() {
+        Some(sender) => {
+            if sender.send(intent).is_err() {
+                log::warn!("a panel click could not be delivered to the app");
+            }
+        }
+        None => log::warn!("a panel click happened with no handler installed"),
+    }
+}
+
 /// An initialised OpenVR session with a live overlay.
 struct Session {
     /// Keeps the runtime (and therefore the DLL) alive for as long as any
@@ -497,6 +1152,69 @@ struct Session {
     /// May be null if `IVRSystem` could not be fetched; callers must check.
     system: *mut c_void,
     handle: u64,
+    /// Handle of the border overlay, or 0 when it could not be created.
+    border: u64,
+    /// Handle of the pointer dot, or 0 when it could not be created.
+    cursor: u64,
+    /// Handle of the hover ring, or 0 when it could not be created.
+    focus: u64,
+    /// Whether each decoration is currently on screen, so `ShowOverlay` and
+    /// `HideOverlay` are only called when the answer changes.
+    cursor_shown: bool,
+    focus_shown: bool,
+    /// Where the pointer is on the panel, if a controller is aimed at it.
+    pointer: Option<Pointer>,
+    /// The elevation correction applied to the pointing ray, in radians.
+    aim_trim: f32,
+    /// Which controller had its trigger down on the last frame, so a click is
+    /// the rising edge rather than one click per frame while it is held.
+    ///
+    /// Tracked per device rather than as a single bool: with one flag, aiming
+    /// with the left hand while the right trigger is held would read as a
+    /// fresh press the moment the pointer switched hands.
+    trigger_down: Option<u32>,
+    /// The panel's hit regions. Static, so it is resolved once.
+    layout: Layout,
+    /// The device the panel is currently parented to, and its offset from that
+    /// device. Kept so a drag can update the offset without losing the anchor.
+    parent: Option<u32>,
+    offset: Matrix34,
+    /// The device the panel belongs to when it is not being carried, and the
+    /// offset that puts it back where it started. Release returns the panel
+    /// here rather than leaving it glued to the grabbing hand.
+    home: Option<u32>,
+    home_offset: Matrix34,
+    /// Where the panel is fixed in the play space, when it is pinned.
+    ///
+    /// While this is set the panel has no parent device: it is placed with an
+    /// absolute transform, so it stays put regardless of where the wearer or
+    /// their hands go. Grabbing it clears this and re-parents it to the hand.
+    pinned: Option<Matrix34>,
+    /// The trigger edge on the hand carrying the panel.
+    ///
+    /// The pointer's `trigger_down` tracks the *pointing* hand, which is
+    /// deliberately the free one, so it cannot report a trigger on the hand
+    /// that is carrying the panel. Pinning needs its own edge on its own hand.
+    holder_trigger: TriggerEdge,
+    /// A hand that must let go of its grip before it can take the panel again.
+    ///
+    /// The hand that pins is still gripping — pinning is a trigger press on a
+    /// hand that is holding on — so without this the very next frame would see
+    /// a gripping hand inside the rectangle and pick the panel straight back up,
+    /// undoing the pin instantly. The grip has to be released once, which is
+    /// also what makes "grab it again to pick it back up" deliberate.
+    pin_held: Option<u32>,
+    /// The device holding the panel, once grabbed.
+    grabbed_by: Option<u32>,
+    /// Fade progress and the auto-hide timer. Kept as its own value so the
+    /// whole appearance state machine is testable without a headset.
+    lifecycle: Lifecycle,
+    /// The border's own opacity at rest, so a fade can scale it rather than
+    /// overwrite the state-driven value.
+    feedback_alpha: f32,
+    /// The last feedback state reported, so a fade-out can keep showing it
+    /// without recomputing it from input it is no longer reading.
+    last_feedback: Feedback,
 }
 
 // The raw interface pointers are only ever touched on the VR thread that created
@@ -505,6 +1223,11 @@ unsafe impl Send for Session {}
 
 impl Session {
     /// Upload a BGRA panel and show it.
+    /// Upload a panel and show it, without touching size or placement.
+    ///
+    /// Kept deliberately separate from [`Self::prepare`]: re-uploading to change
+    /// the feedback border must not move the panel, and re-anchoring here is
+    /// exactly what made the picture jump every time the border changed.
     fn upload(&mut self, width: u32, height: u32, bytes: &[u8]) -> Result<(), String> {
         log::debug!("overlay upload {width}x{height} ({} bytes)", bytes.len());
         // SAFETY: `overlay` is a live FnTable; slot 60 is
@@ -525,8 +1248,6 @@ impl Session {
             return Err(format!("SetOverlayRaw failed with error {result}."));
         }
 
-        self.place()?;
-
         // SAFETY: slot 41 is ShowOverlay(handle).
         let shown = unsafe {
             let show: unsafe extern "C" fn(u64) -> i32 =
@@ -539,8 +1260,303 @@ impl Session {
         Ok(())
     }
 
-    /// Size and position the panel.
-    fn place(&self) -> Result<(), String> {
+    /// Upload a texture and show it, without touching size or placement.
+    ///
+    /// Used by the small decoration layers: they are created once and never
+    /// resized, so this only replaces their pixels.
+    fn upload_layer(&self, handle: u64, pixmap: &Pixmap) -> Result<(), String> {
+        if handle == 0 {
+            return Ok(());
+        }
+        let bytes = to_overlay_bytes(pixmap);
+        // SAFETY: slot 60 is SetOverlayRaw(handle, void*, uint32, uint32, uint32).
+        let uploaded = unsafe {
+            let set_raw: unsafe extern "C" fn(u64, *const c_void, u32, u32, u32) -> i32 =
+                slot(self.overlay, overlay_index::SET_OVERLAY_RAW);
+            set_raw(
+                handle,
+                bytes.as_ptr() as *const c_void,
+                pixmap.width(),
+                pixmap.height(),
+                4,
+            )
+        };
+        if uploaded != 0 {
+            return Err(format!("SetOverlayRaw failed with error {uploaded}."));
+        }
+        Ok(())
+    }
+
+    /// Give a decoration layer its physical size and stacking order.
+    fn size_layer(&self, handle: u64, width_meters: f32, order: u32) {
+        if handle == 0 {
+            return;
+        }
+        // SAFETY: slots 21 and 19 are SetOverlayWidthInMeters and SortOrder.
+        unsafe {
+            let set_width: unsafe extern "C" fn(u64, f32) -> i32 =
+                slot(self.overlay, overlay_index::SET_OVERLAY_WIDTH_IN_METERS);
+            set_width(handle, width_meters);
+            let set_order: unsafe extern "C" fn(u64, u32) -> i32 =
+                slot(self.overlay, overlay_index::SET_OVERLAY_SORT_ORDER);
+            set_order(handle, order);
+        }
+    }
+
+    /// Upload the pointer decorations once, and size them.
+    ///
+    /// Both are plain white shapes tinted at runtime, so a moving pointer costs
+    /// a transform change rather than a texture upload. That matters: the panel
+    /// texture is 2.3 MB and re-uploading it is what made the picture flash
+    /// when the border used to be drawn into the photo.
+    fn prepare_pointer(&mut self) -> Result<(), String> {
+        if self.cursor != 0 {
+            self.upload_layer(self.cursor, &super::panel::cursor_layer())?;
+            self.size_layer(self.cursor, CURSOR_WIDTH_METERS, 3);
+            // SAFETY: slot 15 is SetOverlayAlpha(handle, float).
+            unsafe {
+                let set_alpha: unsafe extern "C" fn(u64, f32) -> i32 =
+                    slot(self.overlay, overlay_index::SET_OVERLAY_ALPHA);
+                set_alpha(self.cursor, CURSOR_ALPHA);
+            }
+            self.set_visible(self.cursor, false);
+        }
+        if self.focus != 0 {
+            self.upload_layer(self.focus, &super::panel::focus_layer())?;
+            self.size_layer(self.focus, FOCUS_WIDTH_METERS, 2);
+            // A cool tint, matching the "a grip will take this" border, so the
+            // two cues read as the same kind of thing.
+            // SAFETY: slots 13 and 15 are SetOverlayColor and SetOverlayAlpha.
+            unsafe {
+                let set_color: unsafe extern "C" fn(u64, f32, f32, f32) -> i32 =
+                    slot(self.overlay, overlay_index::SET_OVERLAY_COLOR);
+                set_color(self.focus, 0.24, 0.78, 1.0);
+                let set_alpha: unsafe extern "C" fn(u64, f32) -> i32 =
+                    slot(self.overlay, overlay_index::SET_OVERLAY_ALPHA);
+                set_alpha(self.focus, FOCUS_ALPHA);
+            }
+            self.set_visible(self.focus, false);
+        }
+        Ok(())
+    }
+
+    /// Put the pointer layers where the pointer currently is, or hide them.
+    ///
+    /// Called every frame while the panel is visible. Each decoration is
+    /// parented to the same device as the panel, with its offset composed from
+    /// the panel's own, so it follows a grab without any extra bookkeeping.
+    fn refresh_pointer(&mut self) {
+        let Some(pointer) = self.pointer else {
+            self.set_layer_visible(Layer::Cursor, false);
+            self.set_layer_visible(Layer::Focus, false);
+            return;
+        };
+
+        let (x, y) = pointer.pixels();
+        let local = self.panel_local(x, y, CURSOR_OFFSET_Z);
+        self.place_local(self.cursor, &translation(local[0], local[1], local[2]));
+        self.set_layer_visible(Layer::Cursor, true);
+
+        // The ring sits on the button rather than on the pointer, so it stays
+        // put while the hand moves within the target.
+        let over = self.layout.hit(pointer.u, pointer.v) == Some(Action::Dismiss);
+        self.set_layer_visible(Layer::Focus, over);
+        if over {
+            let rect = self.layout.close;
+            let centre = self.panel_local(
+                rect.x + rect.w / 2.0,
+                rect.y + rect.h / 2.0,
+                FOCUS_OFFSET_Z,
+            );
+            self.place_local(
+                self.focus,
+                &translation(centre[0], centre[1], centre[2]),
+            );
+        }
+    }
+
+    /// Place a decoration relative to the panel, however the panel is anchored.
+    ///
+    /// Pinned panels are in absolute play-space coordinates and hand-held ones
+    /// are relative to a device, so decorations need one of two different
+    /// OpenVR calls. Funnelling it through here means the pointer and focus
+    /// ring work in both states without duplicating the maths.
+    fn place_local(&mut self, handle: u64, local: &Matrix34) {
+        if handle == 0 {
+            return;
+        }
+        if let Some(world) = self.pinned {
+            let _ = self.place_absolute(handle, &multiply(&world, local));
+        } else if let Some(parent) = self.parent {
+            let _ = self.place(handle, parent, &multiply(&self.offset, local));
+        }
+    }
+
+    /// A pixel position on the panel as an offset from its centre, in metres.
+    fn panel_local(&self, x: f32, y: f32, z: f32) -> [f32; 3] {
+        let mut local = super::affine::pixels_to_local(
+            x,
+            y,
+            super::WIDTH as f32,
+            super::HEIGHT as f32,
+            PANEL_WIDTH_METERS,
+        );
+        local[2] = z;
+        local
+    }
+
+    /// Show or hide a decoration layer, skipping the call when it is already in
+    /// that state.
+    ///
+    /// Re-showing a visible overlay every frame is wasted work at 90 Hz, and it
+    /// is the kind of churn that makes the compositor redraw.
+    fn set_layer_visible(&mut self, layer: Layer, visible: bool) {
+        let (handle, shown) = match layer {
+            Layer::Cursor => (self.cursor, &mut self.cursor_shown),
+            Layer::Focus => (self.focus, &mut self.focus_shown),
+        };
+        if handle == 0 || *shown == visible {
+            return;
+        }
+        *shown = visible;
+        self.set_visible(handle, visible);
+    }
+
+    /// Work out where each controller is pointing, and what that means.
+    ///
+    /// The panel has no laser: SteamVR only draws its pointer while the
+    /// dashboard is open, and this panel is for normal play. So the ray is cast
+    /// here, from each controller's own pose, and the overlay draws the dot
+    /// itself. That also means the pointer and the hit test are the same code,
+    /// so the dot can never appear somewhere a click would not land.
+    ///
+    /// The nearest hit wins when both hands are aimed at the panel.
+    fn tick_pointer(&mut self, poses: &[Pose; MAX_TRACKED_DEVICES]) -> Frame {
+        if self.system.is_null() {
+            return Frame::Idle;
+        }
+        if self.parent.is_none() && self.pinned.is_none() {
+            return Frame::Idle;
+        }
+        // A pinned panel accepts pointing from both hands: nothing is holding
+        // it, so no hand is excluded. `carrying` therefore stays `None`.
+        let world = self.world_matrix(poses);
+        let carrying = self.parent;
+        self.tick_pointer_at(poses, world, carrying)
+    }
+
+    /// The pointing half of [`Self::tick_pointer`], with the panel's world pose
+    /// already resolved.
+    ///
+    /// `carrying` is the device the panel hangs off, if any, so the hand that
+    /// holds it can be excluded from pointing at it.
+    fn tick_pointer_at(
+        &mut self,
+        poses: &[Pose; MAX_TRACKED_DEVICES],
+        panel_world: Matrix34,
+        carrying: Option<u32>,
+    ) -> Frame {
+        let bounds = self.bounds();
+
+        let mut best: Option<(u32, RayHit)> = None;
+        for role in [CONTROLLER_ROLE_LEFT, CONTROLLER_ROLE_RIGHT] {
+            let Some(device) = self.controller_index_for(role) else {
+                continue;
+            };
+            // The hand carrying the panel cannot also point at it.
+            if !can_point(device, carrying, self.grabbed_by) {
+                continue;
+            }
+            let Some(pose) = poses.get(device as usize).filter(|pose| pose.valid) else {
+                continue;
+            };
+            let Some(hit) = intersect_panel(
+                &panel_world,
+                origin_of(&pose.matrix),
+                aim_direction(&pose.matrix, self.aim_trim),
+                bounds.half_width,
+                bounds.half_height,
+            ) else {
+                continue;
+            };
+            if best
+                .as_ref()
+                .map(|(_, nearest)| hit.distance < nearest.distance)
+                .unwrap_or(true)
+            {
+                best = Some((device, hit));
+            }
+        }
+
+        let Some((device, hit)) = best else {
+            self.pointer = None;
+            self.trigger_down = None;
+            self.refresh_pointer();
+            return Frame::Idle;
+        };
+
+        let pointer = Pointer {
+            device,
+            u: hit.u,
+            v: hit.v,
+        };
+        let action = self.layout.hit(pointer.u, pointer.v);
+        self.pointer = Some(pointer);
+        self.refresh_pointer();
+
+        // A click is the trigger's rising edge on the hand that is pointing, so
+        // holding it is one click and not a click per frame. A press that began
+        // on the other hand is not this hand's click.
+        let pressed = self.trigger_pressed(device);
+        let clicked = pressed && self.trigger_down != Some(device);
+        self.trigger_down = pressed.then_some(device);
+        if !clicked {
+            return Frame::Idle;
+        }
+
+        let (x, y) = pointer.pixels();
+        log::debug!("panel click at ({x:.0}, {y:.0}) px resolved to {action:?}");
+
+        // Any click means the user is engaging with this panel, so it stops
+        // being transient. Clicking the picture itself is a no-op action, but it
+        // is still attention: the panel should not vanish from under them.
+        self.lifecycle.engage();
+
+        match action {
+            Some(Action::Dismiss) => Frame::Dismiss,
+            Some(Action::Primary) => Frame::Primary,
+            None => Frame::Idle,
+        }
+    }
+
+    /// Whether `device` has its trigger down.
+    fn trigger_pressed(&self, device: u32) -> bool {
+        if self.system.is_null() {
+            return false;
+        }
+        let mut state = ControllerState::default();
+        // SAFETY: slot 33 is
+        // GetControllerState(device, VRControllerState_t*, uint32 size). The
+        // size argument is not optional: without it the runtime reads a garbage
+        // length and writes past the struct.
+        let ok = unsafe {
+            let get_state: unsafe extern "C" fn(u32, *mut ControllerState, u32) -> bool =
+                slot(self.system, system_index::GET_CONTROLLER_STATE);
+            get_state(
+                device,
+                &mut state,
+                std::mem::size_of::<ControllerState>() as u32,
+            )
+        };
+        ok && state.buttons_pressed & TRIGGER_BUTTON_MASK != 0
+    }
+
+    /// Size the overlay and choose its starting anchor.
+    ///
+    /// Separate from [`Self::upload`] because a feedback redraw must not move
+    /// the panel: calling this again would reset the anchor to the default hand
+    /// position, which is what made the picture jump on every border change.
+    fn prepare(&mut self) -> Result<(), String> {
         // 0.5 m wide makes a 16:9 panel about 0.28 m tall: roughly the size of
         // a postcard held at arm's length, which is the scale a receipt wants.
         // SAFETY: slot 21 is SetOverlayWidthInMeters(handle, float).
@@ -560,46 +1576,675 @@ impl Session {
         // panel is anchored to the HMD instead: leaving the transform unset
         // would drop it at the world origin, which is the bug that made the
         // first working upload appear to do nothing.
-        let anchor = self
-            .controller_index()
-            .map(|index| (index, self.hand_transform()))
-            .unwrap_or_else(|| (HMD_DEVICE_INDEX, self.head_transform()));
+        //
+        // The remembered home wins over that default. A panel that was moved by
+        // hand, or that was left anchored to the HMD because no controller was
+        // tracked at the time, keeps that placement: a new screenshot should
+        // appear where the last one was, not snap back to the starting pose.
+        // `hide` deliberately does not clear this, so the placement survives the
+        // panel fading out and the next one fading in.
+        let (parent, offset) = Self::next_home(
+            self.home.map(|home| (home, self.home_offset)),
+            self.controller_index(),
+            self.hand_transform(),
+            self.head_transform(),
+        );
+        // Remember where the panel belongs, so a release can put it back.
+        self.home = Some(parent);
+        self.home_offset = offset;
 
-        // SAFETY: slot 34 is
-        // SetOverlayTransformTrackedDeviceRelative(handle, device, HmdMatrix34_t*).
-        let placed = unsafe {
-            let set_transform: unsafe extern "C" fn(u64, u32, *const HmdMatrix34) -> i32 =
-                slot(
-                    self.overlay,
-                    overlay_index::SET_OVERLAY_TRANSFORM_TRACKED_DEVICE_RELATIVE,
-                );
-            set_transform(self.handle, anchor.0, &anchor.1)
-        };
+        // A pinned panel stays pinned for the next screenshot too, at the same
+        // spot in the room. Re-pinning is cheaper than anchoring and then
+        // immediately overriding it, and it keeps the panel from flickering
+        // through the hand pose on its way to the wall.
+        if let Some(world) = self.pinned {
+            // Keep the pin, and keep any "release your grip first" requirement:
+            // a new image arriving while a hand is still clamped on the old one
+            // must not read that held grip as a fresh grab.
+            let held = self.pin_held;
+            return self.pin_at(world, held);
+        }
+        self.anchor(parent, offset)
+    }
+
+    /// Parent the panel to `device` at `offset` and push the transform.
+    fn anchor(&mut self, device: u32, offset: Matrix34) -> Result<(), String> {
+        self.parent = Some(device);
+        self.offset = offset;
+        let placed = self.place(self.handle, device, &offset);
         if placed != 0 {
             return Err(format!(
                 "SetOverlayTransformTrackedDeviceRelative failed with error {placed}."
             ));
         }
+        // The border must follow the panel exactly, so it gets the same anchor.
+        if self.border != 0 {
+            self.place(self.border, device, &offset);
+        }
+        // The pointer layers are positioned per frame from the pointer's own
+        // hit, so they are only moved off their old parent here.
+        for layer in [self.cursor, self.focus] {
+            if layer != 0 {
+                self.place(layer, device, &offset);
+            }
+        }
         Ok(())
+    }
+
+    /// Fix the panel at `world`, in the play space rather than to any device.
+    ///
+    /// The panel stops following a controller entirely: it is placed with an
+    /// absolute transform, so walking away and coming back finds it where it was
+    /// left. `parent` is cleared because there no longer is one; the pointer and
+    /// grab code both branch on [`Self::pinned`] first.
+    ///
+    /// `pinned_by` is the hand that did it, which is still gripping and so must
+    /// release before it can pick the panel up again.
+    fn pin_at(&mut self, world: Matrix34, pinned_by: Option<u32>) -> Result<(), String> {
+        // Place first, commit second. Committing the state before the call means
+        // a runtime that refuses the transform leaves the logic believing the
+        // panel is pinned while the compositor still has it on the hand, which is
+        // worse than a failed pin: the panel would freeze wherever it last was.
+        let placed = self.place_absolute(self.handle, &world);
+        if placed != 0 {
+            return Err(format!(
+                "SetOverlayTransformAbsolute failed with error {placed}."
+            ));
+        }
+
+        self.pinned = Some(world);
+        self.parent = None;
+        self.grabbed_by = None;
+        self.pointer = None;
+        self.pin_held = pinned_by;
+        // Pinning means "keep this here", so it opts out of the auto-hide for
+        // good: a panel that faded away ten seconds after being deliberately
+        // placed would undo the pin.
+        self.lifecycle.engage();
+
+        for layer in [self.border, self.cursor, self.focus] {
+            if layer != 0 {
+                self.place_absolute(layer, &world);
+            }
+        }
+        // The decorations were placed per frame from the pointer's own hit; now
+        // that nothing is pointed at, they must be hidden. Their cached state
+        // has to agree or they would never come back.
+        self.set_layer_visible(Layer::Cursor, false);
+        self.set_layer_visible(Layer::Focus, false);
+        // The hand that pinned is still holding its trigger, but the pointer
+        // belongs to the free hand, so clearing it is enough: no stale click is
+        // carried into the pinned state.
+        self.trigger_down = None;
+        Ok(())
+    }
+
+    /// Place one overlay at a fixed play-space transform.
+    ///
+    /// Returns OpenVR's error code, or 0 on success.
+    fn place_absolute(&self, handle: u64, world: &Matrix34) -> i32 {
+        // SAFETY: slot 32 is
+        // SetOverlayTransformAbsolute(handle, ETrackingUniverseOrigin, HmdMatrix34_t*).
+        unsafe {
+            let set_transform: unsafe extern "C" fn(u64, i32, *const Matrix34) -> i32 =
+                slot(
+                    self.overlay,
+                    overlay_index::SET_OVERLAY_TRANSFORM_ABSOLUTE,
+                );
+            set_transform(handle, TRACKING_ORIGIN_STANDING, world)
+        }
+    }
+
+    /// Decide where a new panel should be anchored.
+///
+/// Three cases, in priority order:
+///
+/// 1. **A remembered controller home wins.** If the user dragged the panel
+///    somewhere, or it was released onto a hand, that placement is theirs and a
+///    new screenshot must appear in the same spot rather than snapping back to
+///    the default pose.
+/// 2. **A tracked controller beats a remembered HMD fallback.** An HMD anchor is
+///    often not a choice: the first panel of a session can appear before SteamVR
+///    reports a controller. Pinning the receipt to the wearer's face forever
+///    because of that would be worse than the snap-back this fixes.
+/// 3. **Otherwise fall back**, preferring a controller and using the HMD only
+///    when nothing else is available.
+///
+/// Pure so the precedence can be tested without a headset: getting this wrong
+/// produces a panel that teleports on every screenshot, which is exactly the
+/// bug it exists to prevent.
+fn next_home(
+    remembered: Option<(u32, Matrix34)>,
+    controller: Option<u32>,
+    hand: Matrix34,
+    head: Matrix34,
+) -> (u32, Matrix34) {
+    match remembered {
+        Some((home, offset)) if home != HMD_DEVICE_INDEX => (home, offset),
+        Some((home, offset)) => match controller {
+            Some(index) => (index, hand),
+            None => (home, offset),
+        },
+        None => match controller {
+            Some(index) => (index, hand),
+            None => (HMD_DEVICE_INDEX, head),
+        },
+    }
+}
+
+/// Parent one overlay handle to a tracked device.
+    ///
+    /// Returns OpenVR's error code, or 0 on success.
+    fn place(&self, handle: u64, device: u32, offset: &Matrix34) -> i32 {
+        // SAFETY: slot 34 is
+        // SetOverlayTransformTrackedDeviceRelative(handle, device, HmdMatrix34_t*).
+        unsafe {
+            let set_transform: unsafe extern "C" fn(u64, u32, *const Matrix34) -> i32 =
+                slot(
+                    self.overlay,
+                    overlay_index::SET_OVERLAY_TRANSFORM_TRACKED_DEVICE_RELATIVE,
+                );
+            set_transform(handle, device, offset)
+        }
+    }
+
+    /// Show or hide one overlay.
+    fn set_visible(&self, handle: u64, visible: bool) {
+        // SAFETY: slots 41 and 42 are ShowOverlay and HideOverlay.
+        unsafe {
+            let set: unsafe extern "C" fn(u64) -> i32 = slot(
+                self.overlay,
+                if visible {
+                    overlay_index::SHOW_OVERLAY
+                } else {
+                    overlay_index::HIDE_OVERLAY
+                },
+            );
+            set(handle);
+        }
+    }
+
+    /// Apply one alpha to every overlay the panel is made of.
+    ///
+    /// The panel and its decorations share a single opacity so a fade moves them
+    /// together. The pointer's own alphas are scaled rather than replaced, so a
+    /// fully faded-in cursor is exactly as bright as it was designed to be.
+    fn set_alpha(&self, alpha: f32) {
+        let alpha = alpha.clamp(0.0, 1.0);
+        // SAFETY: slot 15 is SetOverlayAlpha(handle, float).
+        unsafe {
+            let set: unsafe extern "C" fn(u64, f32) -> i32 =
+                slot(self.overlay, overlay_index::SET_OVERLAY_ALPHA);
+            set(self.handle, alpha);
+            if self.border != 0 {
+                // The border has its own state-driven opacity, so a fade scales
+                // it rather than taking it over.
+                set(self.border, alpha * self.feedback_alpha);
+            }            if self.cursor != 0 {
+                set(self.cursor, alpha * CURSOR_ALPHA);
+            }
+            if self.focus != 0 {
+                set(self.focus, alpha * FOCUS_ALPHA);
+            }
+        }
+    }
+
+    /// Begin appearing. Called once per new panel.
+    fn begin_fade_in(&mut self) {
+        self.lifecycle.begin_fade_in();
+        // A pinned panel never expires, and that has to be reasserted here
+        // because the caller resets the lifecycle before every new panel. Without
+        // this, a screenshot arriving while the panel is pinned would silently
+        // re-arm the auto-hide and then fade out a panel the user had placed.
+        if self.pinned.is_some() {
+            self.lifecycle.engage();
+        }
+        self.set_alpha(0.0);
+    }
+
+    /// Begin leaving, unless already on the way out.
+    fn begin_fade_out(&mut self) {
+        self.lifecycle.begin_fade_out();
+    }
+
+    /// Advance the fade one frame. Returns `true` when a fade-out has finished
+    /// and the panel should be hidden.
+    fn tick_fade(&mut self) -> bool {
+        let done = self.lifecycle.tick_fade();
+        // On the final frame the lifecycle has already cleared its clock, so
+        // `alpha()` reads 1.0; the panel is about to be hidden, and setting full
+        // opacity first would show a bright flash.
+        self.set_alpha(if done { 0.0 } else { self.lifecycle.alpha() });
+        done
+    }
+
+    /// Whether the panel is being pointed at or held, which keeps it alive.
+    fn attended(&self) -> bool {
+        self.pointer.is_some() || self.grabbed_by.is_some()
+    }
+
+    /// One tick of the auto-hide timer. Returns `true` when the panel should
+    /// begin leaving.
+    fn tick_timeout(&mut self) -> bool {
+        self.lifecycle.tick_timeout(self.attended())
+    }
+
+    /// Show, hide or recolour the feedback border.
+    ///
+    /// Only the border overlay is touched, so the picture's texture is never
+    /// re-uploaded and cannot flash. The border texture is white and the colour
+    /// is applied as a tint, so switching states is one cheap call.
+    fn set_feedback(&mut self, feedback: Feedback) -> Result<(), String> {
+        if self.border == 0 {
+            return Ok(());
+        }
+        self.feedback_alpha = feedback
+            .color()
+            .map(|(_, _, _, alpha)| alpha)
+            .unwrap_or(0.0);
+        let Some((red, green, blue, alpha)) = feedback.color() else {
+            // Nothing to show: hide the border overlay entirely.
+            // SAFETY: slot 42 is HideOverlay(handle).
+            unsafe {
+                let hide: unsafe extern "C" fn(u64) -> i32 =
+                    slot(self.overlay, overlay_index::HIDE_OVERLAY);
+                hide(self.border);
+            }
+            return Ok(());
+        };
+
+        // SAFETY: slot 13 is SetOverlayColor(handle, r, g, b).
+        let tinted = unsafe {
+            let set_color: unsafe extern "C" fn(u64, f32, f32, f32) -> i32 =
+                slot(self.overlay, overlay_index::SET_OVERLAY_COLOR);
+            set_color(self.border, red, green, blue)
+        };
+        if tinted != 0 {
+            return Err(format!("SetOverlayColor failed with error {tinted}."));
+        }
+        // SAFETY: slot 15 is SetOverlayAlpha(handle, float).
+        unsafe {
+            let set_alpha: unsafe extern "C" fn(u64, f32) -> i32 =
+                slot(self.overlay, overlay_index::SET_OVERLAY_ALPHA);
+            // Scaled by the fade, so a border that appears mid-fade does not pop
+            // to full opacity while the rest of the panel is still ramping in.
+            set_alpha(self.border, alpha * self.lifecycle.alpha());
+        }
+        // SAFETY: slot 41 is ShowOverlay(handle).
+        let shown = unsafe {
+            let show: unsafe extern "C" fn(u64) -> i32 =
+                slot(self.overlay, overlay_index::SHOW_OVERLAY);
+            show(self.border)
+        };
+        if shown != 0 {
+            return Err(format!("ShowOverlay failed for the border with {shown}."));
+        }
+        Ok(())
+    }
+
+    /// Upload the border texture once, sized and sorted above the panel.
+    fn prepare_border(&mut self) -> Result<(), String> {
+        if self.border == 0 {
+            return Ok(());
+        }
+        let layer = super::panel::border_layer();
+        let bytes = to_overlay_bytes(&layer);
+        // SAFETY: slot 60 is SetOverlayRaw on the border handle.
+        let uploaded = unsafe {
+            let set_raw: unsafe extern "C" fn(u64, *const c_void, u32, u32, u32) -> i32 =
+                slot(self.overlay, overlay_index::SET_OVERLAY_RAW);
+            set_raw(
+                self.border,
+                bytes.as_ptr() as *const c_void,
+                layer.width(),
+                layer.height(),
+                4,
+            )
+        };
+        if uploaded != 0 {
+            return Err(format!("SetOverlayRaw failed for the border with {uploaded}."));
+        }
+        // Match the panel's size, and sort above it so the border is not hidden
+        // behind the picture.
+        // SAFETY: slots 21 and 19 are SetOverlayWidthInMeters and SortOrder.
+        unsafe {
+            let set_width: unsafe extern "C" fn(u64, f32) -> i32 =
+                slot(self.overlay, overlay_index::SET_OVERLAY_WIDTH_IN_METERS);
+            set_width(self.border, PANEL_WIDTH_METERS);
+            let set_order: unsafe extern "C" fn(u64, u32) -> i32 =
+                slot(self.overlay, overlay_index::SET_OVERLAY_SORT_ORDER);
+            set_order(self.border, 1);
+        }
+        // Hidden until a hand comes near.
+        // SAFETY: slot 42 is HideOverlay(handle).
+        unsafe {
+            let hide: unsafe extern "C" fn(u64) -> i32 =
+                slot(self.overlay, overlay_index::HIDE_OVERLAY);
+            hide(self.border);
+        }
+        Ok(())
+    }
+
+    /// Poses for every tracked device, in standing space.
+    ///
+    /// Called once per frame and shared by the grab and the pointer, so a single
+    /// pose snapshot drives both and they cannot disagree about where a hand is.
+    fn poses(&self) -> [Pose; MAX_TRACKED_DEVICES] {
+        let mut poses = [Pose::default(); MAX_TRACKED_DEVICES];
+        if self.system.is_null() {
+            return poses;
+        }
+        // SAFETY: slot 11 is
+        // GetDeviceToAbsoluteTrackingPose(origin, predictedSeconds, poses, count).
+        unsafe {
+            let get_poses: unsafe extern "C" fn(
+                i32,
+                f32,
+                *mut Pose,
+                u32,
+            ) -> () = slot(
+                self.system,
+                system_index::GET_DEVICE_TO_ABSOLUTE_TRACKING_POSE,
+            );
+            get_poses(
+                TRACKING_ORIGIN_STANDING,
+                0.0,
+                poses.as_mut_ptr(),
+                MAX_TRACKED_DEVICES as u32,
+            );
+        }
+        poses
+    }
+
+    /// One frame: grab handling, then the pointer.
+    ///
+    /// Returns the feedback border state and, when the close button was
+    /// clicked, a request to dismiss the panel.
+    fn tick(&mut self) -> (Feedback, Frame) {
+        if self.system.is_null() {
+            return (Feedback::None, Frame::Idle);
+        }
+        // The fade first, so a panel that is still ramping in is already at its
+        // correct opacity for this frame's pointer work.
+        let faded_out = self.tick_fade();
+        if faded_out {
+            return (Feedback::None, Frame::Dismiss);
+        }
+
+        // Once the panel is leaving it is going away whatever the hands do, so
+        // input is ignored and the last feedback is repeated. Repeating it
+        // rather than clearing it keeps the border from vanishing a third of a
+        // second before the panel it belongs to.
+        if self.lifecycle.fade == Fade::Out {
+            return (self.last_feedback, Frame::Idle);
+        }
+
+        let poses = self.poses();
+        let feedback = self.tick_grab(&poses);
+        self.last_feedback = feedback;
+        let frame = self.tick_pointer(&poses);
+
+        // The close button starts the fade rather than cutting the panel away,
+        // so dismissing is the same soft exit as the timeout.
+        if frame == Frame::Dismiss {
+            // An explicit dismissal also releases the pin: the user asked for
+            // this panel to go away, so the next screenshot must not silently
+            // reappear fixed to the same spot in the room.
+            self.pinned = None;
+            self.pin_held = None;
+            self.begin_fade_out();
+            return (feedback, Frame::Idle);
+        }
+
+        // The timeout is checked after input so that pointing at the panel this
+        // frame counts as attention for this frame.
+        if frame == Frame::Idle && self.tick_timeout() {
+            self.begin_fade_out();
+            return (feedback, Frame::Idle);
+        }
+        (feedback, frame)
+    }
+
+    /// One frame of grab handling. Returns the feedback state to display.
+    ///
+    /// Called while the panel is visible. The other hand grabs by pressing grip
+    /// while inside the panel's rectangle; while held, the panel follows that
+    /// hand by re-deriving its offset from the hand's current pose. Releasing
+    /// returns it to the hand it belongs to, at the place it was let go.
+    fn tick_grab(&mut self, poses: &[Pose; MAX_TRACKED_DEVICES]) -> Feedback {
+        // A pinned panel has no parent device, so it is handled before the
+        // parenting logic below, which assumes one exists.
+        if self.pinned.is_some() {
+            return self.tick_pinned(poses);
+        }
+        let Some(parent) = self.parent else {
+            return Feedback::None;
+        };
+
+        // The hand that can grab is whichever tracked controller is not holding
+        // the panel.
+        let grabber = [CONTROLLER_ROLE_LEFT, CONTROLLER_ROLE_RIGHT]
+            .into_iter()
+            .filter_map(|role| self.controller_index_for(role))
+            .find(|index| *index != parent && *index != HMD_DEVICE_INDEX);
+
+        // Already holding: keep the panel with that hand.
+        if let Some(held_by) = self.grabbed_by {
+            // A trigger press on the carrying hand pins the panel where it is.
+            // This is its own edge, tracked separately from the pointer's
+            // trigger: the pointer deliberately belongs to the *free* hand, so
+            // it can never report the carrying hand's trigger.
+            let pressed = self.trigger_pressed(held_by);
+            if self.holder_trigger.update(pressed) {
+                let world = self.world_matrix(poses);
+                if let Err(detail) = self.pin_at(world, Some(held_by)) {
+                    log::warn!("could not pin the panel: {detail}");
+                } else {
+                    log::info!("panel pinned in place by device {held_by}");
+                }
+                return Feedback::Pinned;
+            }
+
+            if !self.grip_pressed(held_by) {
+                // Released: the panel stops following the grabbing hand and
+                // goes back to being rooted to the device it belongs to, at the
+                // world position it was let go at. Without this it would stay
+                // parented to the grabbing hand for good.
+                self.grabbed_by = None;
+                self.holder_trigger.sync(false);
+                let world = self.world_matrix(poses);
+                if let Some(home) = self.home {
+                    if let Some(home_pose) = poses.get(home as usize).filter(|pose| pose.valid) {
+                        let offset = multiply(&inverse(&home_pose.matrix), &world);
+                        self.home_offset = offset;
+                        let _ = self.anchor(home, offset);
+                        log::debug!("panel released back onto device {home}");
+                    }
+                }
+                return Feedback::None;
+            }
+            let Some(pose) = poses.get(held_by as usize).filter(|pose| pose.valid) else {
+                return Feedback::Grabbed;
+            };
+            // Re-parent to the grabbing hand, preserving the panel's world pose
+            // only at the moment of the grab; while dragging, the panel simply
+            // keeps its hand-relative offset, so it tracks the hand.
+            if parent != held_by {
+                let world = multiply(&self.parent_matrix(poses, parent), &self.offset);
+                let offset = multiply(&inverse(&pose.matrix), &world);
+                self.offset = offset;
+                let _ = self.anchor(held_by, offset);
+            }
+            return Feedback::Grabbed;
+        }
+
+        // Not holding: a grip press while the hand is inside the panel's
+        // rectangle grabs it. The same test decides the "in range" hint, so the
+        // border and the grab agree by construction.
+        let Some(grabber) = grabber else {
+            return Feedback::None;
+        };
+        let Some(hand_pose) = poses.get(grabber as usize).filter(|pose| pose.valid) else {
+            return Feedback::None;
+        };
+
+        // Where is the panel's centre in the world right now?
+        let panel_world = multiply(&self.parent_matrix(poses, parent), &self.offset);
+        let hand_position = [
+            hand_pose.matrix[0][3],
+            hand_pose.matrix[1][3],
+            hand_pose.matrix[2][3],
+        ];
+        if !self.bounds().contains(&panel_world, hand_position) {
+            return Feedback::None;
+        }
+        if !self.grip_pressed(grabber) {
+            return Feedback::InRange;
+        }
+
+        self.grabbed_by = Some(grabber);
+        // The trigger may still be held from whatever the hand was doing
+        // before, so adopt its current state: pinning is the *next* press, not
+        // this one.
+        self.holder_trigger.sync(self.trigger_pressed(grabber));
+        let offset = multiply(&inverse(&hand_pose.matrix), &panel_world);
+        let _ = self.anchor(grabber, offset);
+        log::debug!("panel grabbed by device {grabber}");
+        Feedback::Grabbed
+    }
+
+    /// One frame of grab handling for a panel that is fixed in the play space.
+    ///
+    /// A pinned panel is its own case because nothing is holding it: both hands
+    /// can point at it and click it, and either hand can grab it. Grabbing
+    /// re-parents it to that hand and clears the pin, so letting go puts it back
+    /// on the hand it belongs to, exactly like a panel that was never pinned.
+    fn tick_pinned(&mut self, poses: &[Pose; MAX_TRACKED_DEVICES]) -> Feedback {
+        let Some(world) = self.pinned else {
+            return Feedback::None;
+        };
+
+        // The hand that pinned is still gripping. Wait for it to let go before it
+        // can take the panel again, or the pin would be undone on the very next
+        // frame.
+        let blocked = self.pin_held;
+        if let Some(device) = blocked {
+            if !self.grip_pressed(device) {
+                self.pin_held = None;
+            }
+        }
+
+        let hands = [CONTROLLER_ROLE_LEFT, CONTROLLER_ROLE_RIGHT]
+            .into_iter()
+            .filter_map(|role| self.controller_index_for(role))
+            .filter_map(|device| {
+                let pose = poses.get(device as usize).filter(|pose| pose.valid)?;
+                Some((device, pose.matrix, self.grip_pressed(device)))
+            });
+        let pick = pick_from_pinned(&self.bounds(), &world, blocked, hands);
+
+        let device = match pick {
+            Some(PinPick::Grab(device)) => device,
+            Some(PinPick::InRange) => return Feedback::InRange,
+            None => return Feedback::Pinned,
+        };
+
+        let Some(pose) = poses.get(device as usize).filter(|pose| pose.valid) else {
+            return Feedback::Pinned;
+        };
+        // Unpin and latch onto the hand, preserving where the panel currently
+        // is: it should not jump into the hand, it should come with it.
+        self.pinned = None;
+        self.grabbed_by = Some(device);
+        self.pin_held = None;
+        // Grabbing with the trigger already held must not count as the pin
+        // press, or the panel would be re-pinned on the same frame it was
+        // picked up.
+        self.holder_trigger.sync(self.trigger_pressed(device));
+        let offset = multiply(&inverse(&pose.matrix), &world);
+        let _ = self.anchor(device, offset);
+        log::info!("pinned panel picked up by device {device}");
+        Feedback::Grabbed
+    }
+
+    /// The rectangle a hand must be inside to grab the panel.
+    ///
+    /// Derived from the panel's real size rather than a radius: it is 0.5 m
+    /// wide and 16:9, so half of each, plus a margin so the edges are easy to
+    /// catch. The depth tolerance is deliberately generous — the panel is drawn
+    /// *over* the hand, so depth cannot be judged by eye, and a tight slab
+    /// leaves the user probing back and forth to find the surface. Anything
+    /// within a hand's span of the plane counts, and the visible border tells
+    /// them when they are in range.
+    fn bounds(&self) -> PanelBounds {
+        PanelBounds {
+            half_width: PANEL_WIDTH_METERS / 2.0,
+            half_height: PANEL_HEIGHT_METERS / 2.0,
+            margin: 0.04,
+            depth: 0.15,
+        }
+    }
+
+    /// The world matrix of the device the panel is parented to.
+    fn parent_matrix(&self, poses: &[Pose; MAX_TRACKED_DEVICES], device: u32) -> Matrix34 {
+        poses
+            .get(device as usize)
+            .filter(|pose| pose.valid)
+            .map(|pose| pose.matrix)
+            .unwrap_or(IDENTITY)
+    }
+
+    /// Where the panel is in the world right now.
+    fn world_matrix(&self, poses: &[Pose; MAX_TRACKED_DEVICES]) -> Matrix34 {
+        if let Some(world) = self.pinned {
+            return world;
+        }
+        match self.parent {
+            Some(parent) => multiply(&self.parent_matrix(poses, parent), &self.offset),
+            None => IDENTITY,
+        }
+    }
+
+    /// Whether `device` currently has its grip button down.
+    fn grip_pressed(&self, device: u32) -> bool {
+        if self.system.is_null() {
+            return false;
+        }
+        let mut state = ControllerState::default();
+        // SAFETY: slot 33 is
+        // GetControllerState(device, VRControllerState_t*, uint32 size). The
+        // size argument is not optional: without it the runtime reads a garbage
+        // length and writes past the struct.
+        let ok = unsafe {
+            let get_state: unsafe extern "C" fn(u32, *mut ControllerState, u32) -> bool =
+                slot(self.system, system_index::GET_CONTROLLER_STATE);
+            get_state(
+                device,
+                &mut state,
+                std::mem::size_of::<ControllerState>() as u32,
+            )
+        };
+        ok && state.buttons_pressed & GRIP_BUTTON_MASK != 0
+    }
+
+    /// The tracked index for `role`, or `None` when untracked.
+    fn controller_index_for(&self, role: i32) -> Option<u32> {
+        if self.system.is_null() {
+            return None;
+        }
+        // SAFETY: slot 17 is GetTrackedDeviceIndexForControllerRole(role).
+        let index = unsafe {
+            let lookup: unsafe extern "C" fn(i32) -> u32 =
+                slot(self.system, system_index::GET_TRACKED_DEVICE_INDEX_FOR_CONTROLLER_ROLE);
+            lookup(role)
+        };
+        (index != TRACKED_DEVICE_INDEX_INVALID).then_some(index)
     }
 
     /// The tracked index of a held controller, left first.
     fn controller_index(&self) -> Option<u32> {
-        if self.system.is_null() {
-            return None;
-        }
-        for role in [CONTROLLER_ROLE_LEFT, CONTROLLER_ROLE_RIGHT] {
-            // SAFETY: slot 17 is GetTrackedDeviceIndexForControllerRole(role).
-            let index = unsafe {
-                let lookup: unsafe extern "C" fn(i32) -> u32 =
-                    slot(self.system, system_index::GET_TRACKED_DEVICE_INDEX_FOR_CONTROLLER_ROLE);
-                lookup(role)
-            };
-            if index != TRACKED_DEVICE_INDEX_INVALID {
-                return Some(index);
-            }
-        }
-        None
+        self.controller_index_for(CONTROLLER_ROLE_LEFT)
+            .or_else(|| self.controller_index_for(CONTROLLER_ROLE_RIGHT))
     }
 
     /// Where the panel sits relative to a controller: above the hand, tipped up
@@ -632,13 +2277,34 @@ impl Session {
         ]
     }
 
-    fn hide(&self) {
+    fn hide(&mut self) {
         // SAFETY: slot 42 is HideOverlay(handle).
         unsafe {
             let hide: unsafe extern "C" fn(u64) -> i32 =
                 slot(self.overlay, overlay_index::HIDE_OVERLAY);
             hide(self.handle);
+            for layer in [self.border, self.cursor, self.focus] {
+                if layer != 0 {
+                    hide(layer);
+                }
+            }
         }
+        // Everything is now off screen, so the decorations' cached state has to
+        // say so: otherwise the next panel would never show them again.
+        //
+        // `home`, `home_offset`, `parent`, `offset` and `pinned` are
+        // deliberately left alone: where the panel was placed is the user's
+        // decision, and it has to survive the fade-out so the next screenshot
+        // appears in the same spot rather than snapping back to the default
+        // hand pose. A pinned panel stays pinned across screenshots.
+        self.cursor_shown = false;
+        self.focus_shown = false;
+        self.pointer = None;
+        self.trigger_down = None;
+        self.holder_trigger = TriggerEdge::default();
+        self.pin_held = None;
+        self.last_feedback = Feedback::None;
+        self.lifecycle.reset();
     }
 }
 
@@ -650,6 +2316,11 @@ impl Drop for Session {
             let destroy: unsafe extern "C" fn(u64) -> i32 =
                 slot(self.overlay, overlay_index::DESTROY_OVERLAY);
             destroy(self.handle);
+            for layer in [self.border, self.cursor, self.focus] {
+                if layer != 0 {
+                    destroy(layer);
+                }
+            }
         }
         // SAFETY: init succeeded for this session, and this is the same thread
         // that called it. `runtime` outlives this call because it is only
@@ -670,30 +2341,78 @@ impl Drop for Session {
 /// machine is not spinning.
 const RETRY_INTERVAL: Duration = Duration::from_secs(2);
 
+/// How often the overlay thread wakes while a panel is visible, so a grab is
+/// picked up without a noticeable lag. Only used while something is showing:
+/// with no panel the thread blocks on the channel and costs nothing.
+const FRAME_INTERVAL: Duration = Duration::from_millis(11);
+
 fn run(receiver: Receiver<Command>) {
     // Loaded once and reused across retries, so a headset that is not streaming
     // does not cost a DLL load every two seconds.
     let mut runtime: Option<Arc<Runtime>> = None;
     // The last panel, kept so a session that becomes available later can show
-    // something immediately rather than waiting for the next screenshot.
-    let mut pending: Option<(u32, u32, Vec<u8>)> = None;
+    // something immediately rather than waiting for the next screenshot. The
+    // pixmap is retained so the grab-state border can be redrawn in place.
+    let mut pending: Option<Shown> = None;
     let mut session: Option<Session> = None;
+    // What the panel is currently drawn with, so the border is only re-uploaded
+    // when the state actually changes rather than every frame.
+    let mut feedback = Feedback::None;
 
     loop {
-        // Without a session, poll with a timeout so a headset that appears
-        // between screenshots is picked up promptly.
-        let command = if session.is_some() {
-            match receiver.recv() {
+        // With a session and a visible panel, poll for grabs at frame rate.
+        // Otherwise block on the channel, so an idle app costs nothing.
+        let mut dismissed = false;
+        let mut primary = false;
+        let command = match (session.as_mut(), pending.as_ref()) {
+            (Some(active), Some(_shown)) => {
+                let (now, frame) = active.tick();
+                if now != feedback {
+                    feedback = now;
+                    // Only the border overlay changes, so the picture's texture
+                    // is never re-uploaded and cannot flash.
+                    if let Err(detail) = active.set_feedback(now) {
+                        set_status(Status::Failed { detail });
+                    }
+                }
+                dismissed = frame == Frame::Dismiss;
+                primary = frame == Frame::Primary;
+                match receiver.recv_timeout(FRAME_INTERVAL) {
+                    Ok(command) => Some(command),
+                    Err(mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            (Some(_), None) => match receiver.recv() {
                 Ok(command) => Some(command),
                 Err(_) => break,
-            }
-        } else {
-            match receiver.recv_timeout(RETRY_INTERVAL) {
+            },
+            (None, _) => match receiver.recv_timeout(RETRY_INTERVAL) {
                 Ok(command) => Some(command),
                 Err(mpsc::RecvTimeoutError::Timeout) => None,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            }
+            },
         };
+
+        // A click on the panel's close button is the same as the UI hiding it:
+        // the panel goes away and the thread stops polling.
+        if dismissed {
+            if let Some(active) = session.as_mut() {
+                active.hide();
+            }
+            pending = None;
+            feedback = Feedback::None;
+            forget();
+            log::debug!("panel dismissed from the headset");
+        }
+
+        // The action pill needs the database or the filesystem, neither of which
+        // this thread may touch, so the click is handed to the app and the panel
+        // stays up until the app says what to do with it.
+        if primary {
+            log::debug!("panel action pill clicked");
+            report(Intent::Primary);
+        }
 
         if session.is_none() {
             if runtime.is_none() {
@@ -720,10 +2439,28 @@ fn run(receiver: Receiver<Command>) {
                         set_status(Status::Ready);
                         // Anything requested before the headset appeared is
                         // still wanted.
-                        if let Some((width, height, bytes)) = pending.clone() {
+                        if let Some(shown) = pending.clone() {
                             if let Some(active) = session.as_mut() {
-                                if let Err(detail) = active.upload(width, height, &bytes) {
+                                if let Err(detail) = active.prepare() {
                                     set_status(Status::Failed { detail });
+                                } else if let Err(detail) = active.prepare_border() {
+                                    log::warn!("feedback border unavailable: {detail}");
+                                } else if let Err(detail) = active.prepare_pointer() {
+                                    log::warn!("pointer decorations unavailable: {detail}");
+                                } else {
+                                    // Reconnecting mid-life shows the panel again
+                                    // as if it had just arrived, from zero alpha
+                                    // so it does not pop into view.
+                                    active.lifecycle.reset();
+                                    active.lifecycle.transient = shown.transient;
+                                    active.set_alpha(0.0);
+                                    if let Err(detail) =
+                                        active.upload(shown.width, shown.height, &shown.bytes)
+                                    {
+                                        set_status(Status::Failed { detail });
+                                    } else {
+                                        active.begin_fade_in();
+                                    }
                                 }
                             }
                         }
@@ -742,24 +2479,60 @@ fn run(receiver: Receiver<Command>) {
         }
 
         match command {
-            Some(Command::Show {
-                width,
-                height,
-                bytes,
-            }) => {
-                pending = Some((width, height, bytes));
-                if let Some((width, height, bytes)) = pending.clone() {
-                    if let Some(active) = session.as_mut() {
+            Some(Command::Show(shown)) => {
+                // Reset the border state: a new panel starts with no feedback,
+                // so the first tick's comparison cannot be stale.
+                feedback = Feedback::None;
+                let (width, height, bytes) = (shown.width, shown.height, shown.bytes.clone());
+                let transient = shown.transient;
+                pending = Some(shown);
+                if let Some(active) = session.as_mut() {
+                    // Size and anchor once, here, and never again for this
+                    // panel: a feedback redraw only replaces pixels.
+                    if let Err(detail) = active.prepare() {
+                        set_status(Status::Failed { detail });
+                    } else if let Err(detail) = active.prepare_border() {
+                        log::warn!("feedback border unavailable: {detail}");
+                    } else if let Err(detail) = active.prepare_pointer() {
+                        log::warn!("pointer decorations unavailable: {detail}");
+                    } else {
+                        // Start at zero opacity *before* the upload shows the
+                        // panel, so it cannot flash at full alpha for one frame
+                        // before the fade-in takes hold.
+                        active.lifecycle.reset();
+                        active.lifecycle.transient = transient;
+                        active.set_alpha(0.0);
                         if let Err(detail) = active.upload(width, height, &bytes) {
                             set_status(Status::Failed { detail });
+                        } else {
+                            // A new panel always arrives by fading in, and only
+                            // an auto-shown one carries a timeout.
+                            active.begin_fade_in();
                         }
                     }
                 }
             }
             Some(Command::Hide) => {
-                if let Some(active) = session.as_ref() {
+                if let Some(active) = session.as_mut() {
                     active.hide();
                 }
+                // Clearing `pending` is what stops the frame-rate polling: with
+                // nothing showing there is nothing to grab, and the thread goes
+                // back to blocking on the channel.
+                pending = None;
+            }
+            Some(Command::Update(shown)) => {
+                // Deliberately does not call `prepare`: size and anchor stay as
+                // they are, so the panel does not jump when only its contents
+                // changed. `pending` is replaced so a reconnect replays the new
+                // pixels rather than the old ones.
+                let (width, height) = (shown.width, shown.height);
+                if let Some(active) = session.as_mut() {
+                    if let Err(detail) = active.upload(width, height, &shown.bytes) {
+                        set_status(Status::Failed { detail });
+                    }
+                }
+                pending = Some(shown);
             }
             Some(Command::Shutdown) => break,
             // Only a timeout tick produces `None`, and that tick's job was to
@@ -832,8 +2605,148 @@ mod tests {
     #[test]
     fn sending_without_a_thread_is_not_a_panic() {
         // No `spawn` in this test, so the slot is empty.
-        assert!(!show(1, 1, vec![0, 0, 0, 0]));
+        assert!(!show(1, 1, vec![0, 0, 0, 0], false));
         assert!(!hide());
+    }
+
+    /// The pointer must be handed to `Layout::hit` in UV, not pixels. This is
+    /// the bug that made the close button inert: `hit` multiplies by the panel
+    /// width itself, so a pixel value lands hundreds of pixels off-panel and
+    /// every click resolves to `None`.
+    #[test]
+    fn the_pointer_reaches_the_layout_in_uv() {
+        let pointer = Pointer {
+            device: 3,
+            u: 0.5,
+            v: 0.5,
+        };
+        let (x, y) = pointer.pixels();
+        assert!((x - super::super::WIDTH as f32 / 2.0).abs() < 1e-3);
+        assert!((y - super::super::HEIGHT as f32 / 2.0).abs() < 1e-3);
+
+        // The centre of the close button, as UV, must resolve to Dismiss. Doing
+        // this in pixels is what silently failed.
+        let layout = layout::receipt();
+        let rect = layout.close;
+        let (u, v) = (
+            (rect.x + rect.w / 2.0) / super::super::WIDTH as f32,
+            (rect.y + rect.h / 2.0) / super::super::HEIGHT as f32,
+        );
+        assert_eq!(layout.hit(u, v), Some(Action::Dismiss));
+        assert_eq!(
+            layout.hit(u * super::super::WIDTH as f32, v * super::super::HEIGHT as f32),
+            None,
+            "pixel coordinates must not be passed to Layout::hit"
+        );
+    }
+
+    /// Pinning fires once per trigger press, and never on a trigger that was
+    /// already down when the panel was grabbed: a hand that grabs with its
+    /// trigger held would otherwise pin the panel on the same frame.
+    #[test]
+    fn pinning_needs_a_fresh_trigger_press() {
+        let mut edge = TriggerEdge::default();
+
+        // Held on the frame the panel is picked up: not a press.
+        edge.sync(true);
+        assert!(!edge.update(true), "a held trigger must not pin");
+
+        // Released, then pressed: that is the pin.
+        assert!(!edge.update(false));
+        assert!(edge.update(true), "a fresh press should pin");
+        assert!(!edge.update(true), "holding it must not pin again");
+        assert!(!edge.update(false), "releasing is not a press");
+
+        // A trigger already down before any sync still produces one edge.
+        let mut fresh = TriggerEdge::default();
+        assert!(fresh.update(true));
+        assert!(!fresh.update(true));
+    }
+
+    /// Both hands can take a pinned panel; the nearest gripping hand wins, and a
+    /// hand that is merely inside the rectangle only shows the hover hint.
+    #[test]
+    fn a_pinned_panel_is_picked_up_by_the_nearest_gripping_hand() {
+        let bounds = PanelBounds {
+            half_width: PANEL_WIDTH_METERS / 2.0,
+            half_height: PANEL_HEIGHT_METERS / 2.0,
+            margin: 0.04,
+            depth: 0.15,
+        };
+        let panel = translation(0.0, 1.4, -0.6);
+        let near = translation(0.05, 1.4, -0.6);
+        let far = translation(0.0, 1.45, -0.55);
+
+        // Nothing in reach: no pick, and no hint.
+        assert_eq!(
+            pick_from_pinned(&bounds, &panel, None, [(3, translation(0.0, 0.0, 3.0), true)].into_iter()),
+            None
+        );
+
+        // In reach without gripping: the hint, but the panel stays put.
+        assert_eq!(
+            pick_from_pinned(&bounds, &panel, None, [(3, near, false)].into_iter()),
+            Some(PinPick::InRange)
+        );
+
+        // Both gripping: the closer hand takes it.
+        assert_eq!(
+            pick_from_pinned(&bounds, &panel, None, [(3, far, true), (4, near, true)].into_iter()),
+            Some(PinPick::Grab(4))
+        );
+
+        // A gripping hand beats a merely hovering one.
+        assert_eq!(
+            pick_from_pinned(&bounds, &panel, None, [(3, near, false), (4, far, true)].into_iter()),
+            Some(PinPick::Grab(4))
+        );
+
+        // The hand that pinned is ignored until it lets go, so a held grip does
+        // not immediately undo the pin.
+        assert_eq!(
+            pick_from_pinned(&bounds, &panel, Some(4), [(4, near, true)].into_iter()),
+            None,
+            "the pinning hand must release before it can re-take the panel"
+        );
+        assert_eq!(
+            pick_from_pinned(&bounds, &panel, Some(4), [(3, near, true), (4, near, true)].into_iter()),
+            Some(PinPick::Grab(3)),
+            "the other hand can still take it"
+        );
+    }
+
+    /// A pinned panel outranks the auto-hide: it was deliberately placed, so it
+    /// must not fade away ten seconds later.
+    #[test]
+    fn pinning_cancels_the_auto_hide() {
+        let mut lifecycle = Lifecycle {
+            fade: Fade::Shown,
+            transient: true,
+            ..Lifecycle::default()
+        };
+        lifecycle.deadline =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        assert!(lifecycle.tick_timeout(false), "unpinned it would expire");
+
+        lifecycle.engage();
+        lifecycle.deadline =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        assert!(!lifecycle.tick_timeout(false), "a pinned panel stays");
+    }
+
+    /// The hand the panel is anchored to must never drive the pointer: its own
+    /// forward ray passes through the card it is holding, so it would pin the
+    /// cursor to the panel and leave no way to aim with the other hand.
+    #[test]
+    fn the_hand_holding_the_panel_cannot_point() {
+        let parent = Some(4);
+        assert!(!can_point(4, parent, None), "anchor hand must not point");
+        assert!(can_point(5, parent, None), "the free hand must point");
+        assert!(
+            !can_point(5, parent, Some(5)),
+            "a hand dragging the panel must not point"
+        );
+        assert!(!can_point(HMD_DEVICE_INDEX, None, None), "the HMD must not point");
     }
 
     /// The hand transform must keep the panel's visible face towards the
@@ -859,6 +2772,170 @@ mod tests {
         assert!(
             normal[1] > 0.05,
             "panel should be tilted up towards the eye, got {normal:?}"
+        );
+    }
+
+    /// A fade is a straight alpha ramp over exactly `FADE_SECONDS`, and it must
+    /// interpolate rather than jump: a fade-out caught mid-fade-in has to start
+    /// from the current opacity, not from 1.
+    #[test]
+    fn a_fade_ramps_between_its_endpoints() {
+        let mut lifecycle = Lifecycle::default();
+        lifecycle.begin_fade_in();
+        // Immediately after starting, it is still at the low end.
+        assert!(lifecycle.alpha() < 0.1, "alpha jumped: {}", lifecycle.alpha());
+
+        // The interpolation is linear in progress, so half way through the ramp
+        // the alpha is half way between the endpoints.
+        lifecycle.fade_from = 0.2;
+        lifecycle.fade_to = 0.8;
+        lifecycle.fade_started = Some(
+            std::time::Instant::now() - std::time::Duration::from_secs_f32(FADE_SECONDS / 2.0),
+        );
+        let midway = lifecycle.alpha();
+        assert!((midway - 0.5).abs() < 0.05, "midway alpha was {midway}");
+
+        // A fade-out starts from wherever the panel currently is. The tolerance
+        // is loose because the clock advances between the two reads: at this
+        // ramp's slope, a debug build's few milliseconds of scheduling jitter
+        // moves the alpha by several hundredths.
+        lifecycle.begin_fade_out();
+        assert!(
+            (lifecycle.fade_from - midway).abs() < 0.05,
+            "fade-out should ramp from the current alpha {midway}, got {}",
+            lifecycle.fade_from
+        );
+    }
+
+    /// A fade-in only settles once its full duration has elapsed, and settling
+    /// is what arms the timeout for a transient panel.
+    #[test]
+    fn a_fade_in_finishes_and_arms_the_timeout() {
+        let mut lifecycle = Lifecycle {
+            transient: true,
+            ..Lifecycle::default()
+        };
+        lifecycle.begin_fade_in();
+        assert!(!lifecycle.tick_fade(), "a fade-in must not hide the panel");
+        assert!(lifecycle.deadline.is_none(), "the timer waits for the fade");
+
+        // Pretend the ramp has elapsed.
+        lifecycle.fade_started =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs_f32(FADE_SECONDS));
+        assert!(!lifecycle.tick_fade(), "finishing a fade-in does not hide");
+        assert_eq!(lifecycle.fade, Fade::Shown);
+        assert!(
+            lifecycle.deadline.is_some(),
+            "a settled transient panel should have a deadline"
+        );
+    }
+
+    /// Only auto-shown panels time out, and any click cancels it permanently.
+    #[test]
+    fn only_untouched_transient_panels_time_out() {
+        let mut lifecycle = Lifecycle {
+            fade: Fade::Shown,
+            ..Lifecycle::default()
+        };
+
+        // A panel the user asked for never expires, however long it is up.
+        lifecycle.transient = false;
+        lifecycle.deadline =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(60));
+        assert!(!lifecycle.tick_timeout(false), "a manual panel must not time out");
+
+        // A transient one does, once its deadline passes.
+        lifecycle.transient = true;
+        lifecycle.deadline =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        assert!(
+            lifecycle.tick_timeout(false),
+            "an ignored transient panel should go"
+        );
+
+        // ...but not if it has been clicked.
+        lifecycle.engage();
+        lifecycle.deadline =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        assert!(!lifecycle.tick_timeout(false), "a clicked panel must not time out");
+    }
+
+    /// Pointing at the panel or holding it pushes the deadline out, so it cannot
+    /// expire while the user is reading it.
+    #[test]
+    fn attention_postpones_the_timeout() {
+        let mut lifecycle = Lifecycle {
+            transient: true,
+            fade: Fade::Shown,
+            ..Lifecycle::default()
+        };
+        lifecycle.deadline =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+
+        assert!(
+            !lifecycle.tick_timeout(true),
+            "attention must postpone the timeout"
+        );
+        assert!(
+            lifecycle
+                .deadline
+                .is_some_and(|deadline| deadline > std::time::Instant::now()),
+            "the deadline should have been pushed into the future"
+        );
+    }
+
+    const HAND: Matrix34 = [
+        [1.0, 0.0, 0.0, 0.1],
+        [0.0, 1.0, 0.0, -0.2],
+        [0.0, 0.0, 1.0, -0.4],
+    ];
+    const HEAD: Matrix34 = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, -1.2],
+    ];
+    /// A placement the user dragged the panel to, distinct from both defaults.
+    const MOVED: Matrix34 = [
+        [1.0, 0.0, 0.0, 0.33],
+        [0.0, 1.0, 0.0, 0.11],
+        [0.0, 0.0, 1.0, -0.7],
+    ];
+
+    /// A new panel must appear where the previous one was, not snap back to the
+    /// default hand pose. This is the whole point of remembering the home: the
+    /// placement is the user's decision and outlives the panel.
+    #[test]
+    fn a_remembered_controller_home_survives_a_new_panel() {
+        let (device, offset) = Session::next_home(Some((4, MOVED)), Some(7), HAND, HEAD);
+        assert_eq!(device, 4, "the remembered device should win");
+        assert_eq!(offset, MOVED, "the dragged placement should be kept");
+    }
+
+    /// The first panel of a session can appear before SteamVR reports a
+    /// controller, forcing an HMD anchor. Once a controller exists it should take
+    /// over: a receipt welded to the face is worse than a snap-back.
+    #[test]
+    fn a_controller_takes_over_from_a_head_fallback() {
+        let (device, offset) = Session::next_home(Some((HMD_DEVICE_INDEX, HEAD)), Some(4), HAND, HEAD);
+        assert_eq!(device, 4);
+        assert_eq!(offset, HAND);
+    }
+
+    /// With no controller at all, the HMD fallback is kept rather than recomputed.
+    #[test]
+    fn the_head_fallback_persists_while_no_controller_exists() {
+        let (device, offset) = Session::next_home(Some((HMD_DEVICE_INDEX, HEAD)), None, HAND, HEAD);
+        assert_eq!(device, HMD_DEVICE_INDEX);
+        assert_eq!(offset, HEAD);
+    }
+
+    /// Nothing remembered yet: the default is a hand if one is tracked, else the HMD.
+    #[test]
+    fn a_first_panel_falls_back_to_the_default_pose() {
+        assert_eq!(Session::next_home(None, Some(5), HAND, HEAD), (5, HAND));
+        assert_eq!(
+            Session::next_home(None, None, HAND, HEAD),
+            (HMD_DEVICE_INDEX, HEAD)
         );
     }
 }

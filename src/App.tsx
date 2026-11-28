@@ -1,4 +1,6 @@
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 
 import { PicturesView } from "./views/PicturesView";
 import { SettingsView } from "./views/SettingsView";
@@ -21,6 +23,37 @@ export function App() {
     setPictureWorldFocus(null);
     setView("pictures");
   }, []);
+
+  /**
+   * Open a picture because the headset asked for it.
+   *
+   * The overlay's "Open in App" pill runs entirely on the Rust side, which
+   * cannot know which view the window is on, so it emits the path and this is
+   * the single place that decides what that means. The window may have been
+   * destroyed while headless, in which case this listener is not mounted yet —
+   * hence the focus path being applied on mount rather than only on the event.
+   */
+  useEffect(() => {
+    const unlisten = listen<string>("vr-open-picture", (event) => {
+      if (event.payload) {
+        openPicture(event.payload);
+      }
+    });
+    // A click that arrived while the window did not exist is parked in Rust;
+    // claim it on mount so opening the window later still lands on the picture.
+    void invoke<string | null>("vr_take_pending_open")
+      .then((path) => {
+        if (path) {
+          openPicture(path);
+        }
+      })
+      .catch(() => {
+        // Not in a VR build, or nothing pending: nothing to do.
+      });
+    return () => {
+      void unlisten.then((off) => off());
+    };
+  }, [openPicture]);
   const openPictureWorld = useCallback((worldId: string) => {
     setPictureFocus(null);
     setPictureWorldFocus(worldId);

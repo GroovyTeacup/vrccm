@@ -142,9 +142,12 @@ export function PictureViewer({
       const result = await vrReceiptPreview(summary.path);
       if (result.overlay) {
         setVrState("shown");
-      } else {
+      } else if (result.png) {
+        // No headset took the panel, so the render was written to a file.
         setVrState("rendered");
         await openFile(result.png);
+      } else {
+        setVrState("rendered");
       }
     } catch (reason) {
       setVrState("failed");

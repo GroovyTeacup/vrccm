@@ -248,6 +248,7 @@ async fn index_ready(app: &AppHandle, pending: &mut Vec<PendingShot>) {
             return (
                 ready_for_index.iter().map(|_| IndexOutcome::Later).collect(),
                 Vec::new(),
+                None,
             );
         };
         let outcomes: Vec<IndexOutcome> = ready_for_index
@@ -279,6 +280,10 @@ async fn index_ready(app: &AppHandle, pending: &mut Vec<PendingShot>) {
         // Worlds seen in a freshly indexed shot, for auto-add. Collected while
         // the connection is open, acted on after the locks are released.
         let mut shot_worlds: Vec<(String, String)> = Vec::new();
+        // The newest shot that actually appeared, so the receipt can be shown
+        // for it. Only one panel is ever on screen, so only the last one counts.
+        #[allow(unused_variables, unused_assignments)]
+        let mut shot_path: Option<String> = None;
         for outcome in &outcomes {
             let IndexOutcome::Indexed {
                 path,
@@ -287,6 +292,7 @@ async fn index_ready(app: &AppHandle, pending: &mut Vec<PendingShot>) {
             else {
                 continue;
             };
+            shot_path = Some(path.to_string_lossy().to_string());
             let Ok(Some(detail)) = pictures::get(&connection, &path.to_string_lossy()) else {
                 continue;
             };
@@ -297,10 +303,11 @@ async fn index_ready(app: &AppHandle, pending: &mut Vec<PendingShot>) {
             }
             shot_worlds.push((detail.world_id.clone(), detail.world_name.clone()));
         }
-        (outcomes, shot_worlds)
+        (outcomes, shot_worlds, shot_path)
     })
     .await;
-    let Ok((outcomes, shot_worlds)) = indexed else {
+    #[allow(unused_variables)]
+    let Ok((outcomes, shot_worlds, shot_path)) = indexed else {
         drop(guard);
         return;
     };
@@ -330,6 +337,22 @@ async fn index_ready(app: &AppHandle, pending: &mut Vec<PendingShot>) {
         }
     }
     drop(guard);
+
+    // The shot just indexed is the one the receipt should show. Only when a
+    // headset is attached: with none, `publish` would render a 2.3 MB panel for
+    // nobody, and the preview is still available from the desktop.
+    //
+    // This decodes a full-resolution PNG and composites it, which is far too
+    // much work for the async runtime's worker, so it gets a blocking thread.
+    #[cfg(feature = "vr")]
+    if let Some(path) = shot_path {
+        if crate::vr::openvr::status() == crate::vr::openvr::Status::Ready {
+            let handle = app.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                crate::commands::vr_show_receipt(&handle, &path, true);
+            });
+        }
+    }
 
     // The index lock is released; fetching a world can talk to the API, so it
     // runs off this tick instead of delaying the next poll.

@@ -184,6 +184,7 @@ export type MonthCount = {
  * how the overlay's data path is inspected.
  */
 export type ReceiptPreview = {
+  /** Where the render was written, or empty when a headset took the panel. */
   png: string;
   worldName: string;
   subtitle: string;

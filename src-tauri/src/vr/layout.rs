@@ -44,8 +44,11 @@ impl Rect {
 /// anything.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
-    /// Open the picture in the desktop window.
-    Open,
+    /// The one action pill. What it *means* depends on the receipt: "Open in
+    /// App" when the world is in the library, "Add world" when it is not. The
+    /// geometry is the same either way, so the hit test stays state-free and
+    /// the caller decides from `Receipt::in_library`.
+    Primary,
     /// Close the panel.
     Dismiss,
 }
@@ -78,7 +81,7 @@ impl Layout {
             return Some(Action::Dismiss);
         }
         if self.open.contains_uv(u, v, width, height) {
-            return Some(Action::Open);
+            return Some(Action::Primary);
         }
         None
     }
@@ -204,7 +207,7 @@ mod tests {
         let (width, height) = (super::super::WIDTH as f32, super::super::HEIGHT as f32);
 
         let (u, v) = uv(layout.open, width, height);
-        assert_eq!(layout.hit(u, v), Some(Action::Open));
+        assert_eq!(layout.hit(u, v), Some(Action::Primary));
 
         let (u, v) = uv(layout.close, width, height);
         assert_eq!(layout.hit(u, v), Some(Action::Dismiss));
