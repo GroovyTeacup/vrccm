@@ -7,7 +7,8 @@ use crate::api::{self, Cookies};
 use crate::db::{self, SearchQuery, WorldDto};
 use crate::logging;
 use crate::pictures;
-use crate::settings::{self, Config, TagMap};use crate::worlds::{self, MappedWorld};
+use crate::settings::{self, Config, TagMap};
+use crate::worlds::{self, MappedWorld};
 use crate::AppState;
 
 #[cfg(feature = "vr")]
@@ -435,6 +436,128 @@ pub fn world_set_tags(
     }
     db::set_user_tags(&connection, &id, &tags)?;
     db::load_world(&connection, &id)?.ok_or_else(|| "That world is not in the library.".to_string())
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RefreshFailure {
+    pub id: String,
+    pub name: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RefreshReport {
+    pub refreshed: u32,
+    pub failed: Vec<RefreshFailure>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RefreshProgress {
+    index: u32,
+    total: u32,
+    id: String,
+    name: String,
+    ok: bool,
+    message: String,
+}
+
+/// Add and remove tags across a selection in one transaction.
+#[tauri::command]
+pub fn worlds_set_tags(
+    state: State<AppState>,
+    ids: Vec<String>,
+    add: Vec<String>,
+    remove: Vec<String>,
+) -> Result<usize, String> {
+    let connection = lock_db(&state)?;
+    db::set_user_tags_many(&connection, &ids, &add, &remove)
+}
+
+/// Remove many worlds in one transaction, then their thumbnail files.
+#[tauri::command]
+pub fn worlds_delete(state: State<AppState>, ids: Vec<String>) -> Result<usize, String> {
+    let thumbs = state.thumbs_dir.clone();
+    let deleted = {
+        let connection = lock_db(&state)?;
+        db::delete_worlds(&connection, &ids)?
+    };
+    for id in &ids {
+        for extension in ["jpg", "png", "webp", "bin"] {
+            let _ = std::fs::remove_file(thumbs.join(format!("{id}.{extension}")));
+        }
+    }
+    Ok(deleted)
+}
+
+/// Refresh many worlds from the VRChat API, continuing past individual failures.
+///
+/// Missing credentials fail the whole call up front, rather than producing one
+/// identical error per world.
+#[tauri::command]
+pub async fn worlds_refresh(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    ids: Vec<String>,
+) -> Result<RefreshReport, String> {
+    let (cookies, tag_maps) = {
+        let config = lock_config(&state)?;
+        (cookies_from(&config), config.tag_maps.clone())
+    };
+    if cookies.auth.is_empty() {
+        return Err(missing_cookie_message());
+    }
+
+    let total = ids.len() as u32;
+    let mut refreshed = 0u32;
+    let mut failed: Vec<RefreshFailure> = Vec::new();
+
+    for (offset, id) in ids.iter().enumerate() {
+        let name = {
+            let connection = lock_db(&state)?;
+            db::load_world(&connection, id)?
+                .map(|world| world.name)
+                .unwrap_or_else(|| id.clone())
+        };
+
+        let outcome = match fetch_world_and_thumb(&state, id, &cookies).await {
+            Ok((world, thumbnail)) => {
+                store_fetched(&state, id, &world, thumbnail.as_deref(), &tag_maps).map(|_| ())
+            }
+            Err(error) => Err(error.message()),
+        };
+
+        let message = match outcome {
+            Ok(()) => {
+                refreshed += 1;
+                String::new()
+            }
+            Err(message) => {
+                failed.push(RefreshFailure {
+                    id: id.clone(),
+                    name: name.clone(),
+                    message: message.clone(),
+                });
+                message
+            }
+        };
+
+        let _ = app.emit(
+            "worlds-refresh",
+            RefreshProgress {
+                index: offset as u32 + 1,
+                total,
+                id: id.clone(),
+                name,
+                ok: message.is_empty(),
+                message,
+            },
+        );
+    }
+
+    Ok(RefreshReport { refreshed, failed })
 }
 
 #[tauri::command]
@@ -1176,5 +1299,26 @@ fn allow_picture_folders(app: &AppHandle, folders: &[String]) {
     let scope = app.asset_protocol_scope();
     for folder in folders {
         let _ = scope.allow_directory(folder, true);
+    }
+}
+
+#[cfg(test)]
+mod bulk_tests {
+    use super::*;
+
+    #[test]
+    fn refresh_report_serializes_in_camel_case() {
+        let report = RefreshReport {
+            refreshed: 2,
+            failed: vec![RefreshFailure {
+                id: "wrld_x".into(),
+                name: "X".into(),
+                message: "network down".into(),
+            }],
+        };
+        let value = serde_json::to_value(&report).unwrap();
+        assert_eq!(value["refreshed"], 2);
+        assert_eq!(value["failed"][0]["id"], "wrld_x");
+        assert_eq!(value["failed"][0]["message"], "network down");
     }
 }
