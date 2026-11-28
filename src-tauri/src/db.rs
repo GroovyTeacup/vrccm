@@ -356,7 +356,7 @@ pub fn replace_api_tags(connection: &Connection, id: &str, tags: &[String]) -> R
     Ok(())
 }
 
-pub fn set_user_tags(connection: &Connection, id: &str, tags: &[String]) -> Result<(), String> {
+fn normalize_tags(tags: &[String]) -> Vec<String> {
     let mut unique: Vec<String> = Vec::new();
     for tag in tags {
         let Some(name) = normalize_user_tag(tag.trim()) else {
@@ -370,26 +370,93 @@ pub fn set_user_tags(connection: &Connection, id: &str, tags: &[String]) -> Resu
         }
         unique.push(name);
     }
-    let transaction = connection
-        .unchecked_transaction()
-        .map_err(|error| error.to_string())?;
-    transaction
+    unique
+}
+
+/// Replace a world's user tags without opening a transaction, so a caller that
+/// already holds one can batch several worlds.
+fn write_user_tags(connection: &Connection, id: &str, tags: &[String]) -> Result<(), String> {
+    let unique = normalize_tags(tags);
+    connection
         .execute(
             "DELETE FROM world_tags WHERE world_id = ?1 AND source = 'user'",
             params![id],
         )
         .map_err(|error| error.to_string())?;
     for name in &unique {
-        let tag_id = ensure_tag(&transaction, name)?;
-        transaction
+        let tag_id = ensure_tag(connection, name)?;
+        connection
             .execute(
                 "INSERT OR IGNORE INTO world_tags (world_id, tag_id, source) VALUES (?1, ?2, 'user')",
                 params![id, tag_id],
             )
             .map_err(|error| error.to_string())?;
     }
+    Ok(())
+}
+
+pub fn set_user_tags(connection: &Connection, id: &str, tags: &[String]) -> Result<(), String> {
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(|error| error.to_string())?;
+    write_user_tags(&transaction, id, tags)?;
     transaction.commit().map_err(|error| error.to_string())?;
     Ok(())
+}
+
+/// A world's current user tags, in name order.
+pub fn user_tags_of(connection: &Connection, id: &str) -> Result<Vec<String>, String> {
+    let mut statement = connection
+        .prepare(
+            "SELECT t.name FROM world_tags wt
+             JOIN tags t ON t.id = wt.tag_id
+             WHERE wt.world_id = ?1 AND wt.source = 'user'
+             ORDER BY t.name COLLATE NOCASE",
+        )
+        .map_err(|error| error.to_string())?;
+    let rows = statement
+        .query_map(params![id], |row| row.get::<_, String>(0))
+        .map_err(|error| error.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())
+}
+
+/// Add and remove tags across many worlds in one transaction.
+///
+/// This is a read-modify-write per world, not a bulk insert: the worlds in a
+/// selection start with different tag sets, so `INSERT OR IGNORE` would add
+/// correctly but could not remove only the tags that are actually present.
+/// Worlds not in the library are skipped. Returns how many worlds were written.
+pub fn set_user_tags_many(
+    connection: &Connection,
+    ids: &[String],
+    add: &[String],
+    remove: &[String],
+) -> Result<usize, String> {
+    let add = normalize_tags(add);
+    let remove = normalize_tags(remove);
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(|error| error.to_string())?;
+    let mut changed = 0usize;
+    for id in ids {
+        if !world_exists(&transaction, id)? {
+            continue;
+        }
+        let mut next: Vec<String> = user_tags_of(&transaction, id)?
+            .into_iter()
+            .filter(|tag| !remove.iter().any(|gone| gone.eq_ignore_ascii_case(tag)))
+            .collect();
+        for tag in &add {
+            if !next.iter().any(|existing| existing.eq_ignore_ascii_case(tag)) {
+                next.push(tag.clone());
+            }
+        }
+        write_user_tags(&transaction, id, &next)?;
+        changed += 1;
+    }
+    transaction.commit().map_err(|error| error.to_string())?;
+    Ok(changed)
 }
 
 fn ensure_tag(connection: &Connection, name: &str) -> Result<i64, String> {
@@ -1680,5 +1747,44 @@ mod tests {
         assert_eq!(by_mine[0].id, mine);
         assert_eq!(by_mine[0].visit_count, 2);
         assert_eq!(by_mine[1].visit_count, 0);
+    }
+
+    #[test]
+    fn set_user_tags_many_adds_and_removes_per_world() {
+        let connection = open_memory().unwrap();
+        ensure_stub(&connection, "wrld_a", "A", "2026-11-26T00:00:00Z").unwrap();
+        ensure_stub(&connection, "wrld_b", "B", "2026-11-26T00:00:00Z").unwrap();
+        set_user_tags(&connection, "wrld_a", &["keep".into(), "drop".into()]).unwrap();
+        set_user_tags(&connection, "wrld_b", &["drop".into()]).unwrap();
+
+        let changed = set_user_tags_many(
+            &connection,
+            &["wrld_a".into(), "wrld_b".into()],
+            &["added".into()],
+            &["drop".into()],
+        )
+        .unwrap();
+        assert_eq!(changed, 2);
+
+        let a = user_tags_of(&connection, "wrld_a").unwrap();
+        assert_eq!(a, vec!["added".to_string(), "keep".to_string()]);
+        let b = user_tags_of(&connection, "wrld_b").unwrap();
+        assert_eq!(b, vec!["added".to_string()]);
+    }
+
+    #[test]
+    fn set_user_tags_many_skips_worlds_not_in_the_library() {
+        let connection = open_memory().unwrap();
+        ensure_stub(&connection, "wrld_a", "A", "2026-11-26T00:00:00Z").unwrap();
+
+        let changed = set_user_tags_many(
+            &connection,
+            &["wrld_a".into(), "wrld_missing".into()],
+            &["added".into()],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(changed, 1);
+        assert!(user_tags_of(&connection, "wrld_missing").unwrap().is_empty());
     }
 }
