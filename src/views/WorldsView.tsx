@@ -1,6 +1,6 @@
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 
 import {
@@ -16,17 +16,22 @@ import {
   worldSetFavorite,
   worldSetTags,
   worldThumbnail,
+  worldsDelete,
+  worldsRefresh,
   worldsSearch,
+  worldsSetTags,
   presenceGet,
 } from "../api";
 import { instanceLaunchUrl, platformLabel, PLATFORM_FILTERS, RELEASE_FILTERS } from "../format";
-import type { Presence, SavedFilter, SortKey, TagCount, World } from "../types";
+import type { Presence, RefreshProgress, SavedFilter, SortKey, TagCount, World } from "../types";
 import { isSortKey, SavedMenu } from "../components/FilterMenus";
 import { pageScrollKey } from "../keyboardScroll";
+import { SelectionBar } from "../components/SelectionBar";
 import { TagRail } from "../components/TagRail";
 import { TagName } from "../components/TagName";
 import { Thumb } from "../components/Thumb";
 import { WorldDrawer } from "../components/WorldDrawer";
+import { useWorldSelection } from "../useWorldSelection";
 
 type Layout = "list" | "gallery";
 
@@ -101,6 +106,9 @@ export function WorldsView({
   const [presenceWorld, setPresenceWorld] = useState<World | null>(null);
   const [presenceThumb, setPresenceThumb] = useState<string | null>(null);
   const [visitTick, setVisitTick] = useState(0);
+  const selection = useWorldSelection(worlds);
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const [refreshProgress, setRefreshProgress] = useState<RefreshProgress | null>(null);
   const parentRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const addingRef = useRef(false);
@@ -411,6 +419,11 @@ export function WorldsView({
       if (target instanceof HTMLElement && target.closest("input, textarea, select")) {
         return;
       }
+      // The selection clears first; the drawer closes only on a second press.
+      if (selection.active) {
+        selection.clear();
+        return;
+      }
       setSelectedId(null);
     }
     function onPointer(event: PointerEvent) {
@@ -418,9 +431,12 @@ export function WorldsView({
       if (!(target instanceof Element)) {
         return;
       }
-      if (target.closest(".rail, .drawer, .card, .row, .presence-card")) {
+      // `.selection-bar` must be here: without it, pressing any button in the bar
+      // clears the selection on pointerdown, before that button's click runs.
+      if (target.closest(".rail, .drawer, .card, .row, .presence-card, .selection-bar")) {
         return;
       }
+      selection.clear();
       setSelectedId(null);
     }
     window.addEventListener("keydown", onKey);
@@ -429,7 +445,7 @@ export function WorldsView({
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("pointerdown", onPointer);
     };
-  }, [active, selectedId]);
+  }, [active, selectedId, selection]);
 
   const virtualizer = useVirtualizer({
     count: layout === "list" ? worlds.length : 0,
@@ -443,7 +459,21 @@ export function WorldsView({
     return `${worlds.length} ${noun}`;
   }, [worlds.length]);
 
-  function selectWorld(id: string) {
+  function selectWorld(id: string, event?: MouseEvent) {
+    if (event && (event.ctrlKey || event.metaKey)) {
+      selection.toggle(id);
+      return;
+    }
+    if (event && event.shiftKey) {
+      selection.selectRange(id);
+      return;
+    }
+    // With a selection open a plain click extends it rather than replacing the
+    // drawer, so the selection survives while the user builds it up.
+    if (selection.active) {
+      selection.toggle(id);
+      return;
+    }
     setSelectedId((current) => (current === id ? null : id));
   }
 
@@ -697,6 +727,120 @@ export function WorldsView({
     }
   }
 
+  /** Union of user tags across the selection, and whether every world has each. */
+  const selectionTags = useMemo(() => {
+    if (selection.selected.size === 0) {
+      return [];
+    }
+    const counts = new Map<string, { name: string; seen: number }>();
+    for (const world of worlds) {
+      if (!selection.selected.has(world.id)) {
+        continue;
+      }
+      for (const tag of world.userTags) {
+        const key = tag.toLowerCase();
+        const entry = counts.get(key);
+        if (entry) {
+          entry.seen += 1;
+        } else {
+          counts.set(key, { name: tag, seen: 1 });
+        }
+      }
+    }
+    return [...counts.values()]
+      .map((entry) => ({ name: entry.name, all: entry.seen === selection.selected.size }))
+      .sort((left, right) => left.name.localeCompare(right.name));
+  }, [worlds, selection.selected]);
+
+  async function bulkSetTags(add: string[], remove: string[]) {
+    if (selection.selected.size === 0 || bulkBusy) {
+      return;
+    }
+    setBulkBusy(true);
+    setError(null);
+    try {
+      await worldsSetTags([...selection.selected], add, remove);
+      setWorlds(
+        await worldsSearch({ query, tags, platforms, releaseStatuses, favoritedOnly, authorId, authorName, sort }),
+      );
+      await refreshMeta();
+    } catch (reason) {
+      setError(messageOf(reason));
+    } finally {
+      setBulkBusy(false);
+    }
+  }
+
+  async function bulkRefresh() {
+    if (selection.selected.size === 0 || bulkBusy) {
+      return;
+    }
+    setBulkBusy(true);
+    setError(null);
+    setNotice(null);
+    setRefreshProgress(null);
+    const stop = await listen<RefreshProgress>("worlds-refresh", (event) => {
+      setRefreshProgress(event.payload);
+    });
+    try {
+      const report = await worldsRefresh([...selection.selected]);
+      setRefreshProgress(null);
+      if (report.failed.length === 0) {
+        setNotice(`Refreshed ${report.refreshed} ${report.refreshed === 1 ? "world" : "worlds"}`);
+      } else {
+        const names = report.failed
+          .slice(0, 3)
+          .map((item) => item.name || item.id)
+          .join(", ");
+        setNotice(
+          `Refreshed ${report.refreshed}, ${report.failed.length} failed: ${names}${report.failed.length > 3 ? ", …" : ""}`,
+        );
+      }
+      setWorlds(
+        await worldsSearch({ query, tags, platforms, releaseStatuses, favoritedOnly, authorId, authorName, sort }),
+      );
+      await refreshMeta();
+    } catch (reason) {
+      setError(messageOf(reason));
+    } finally {
+      stop();
+      setRefreshProgress(null);
+      setBulkBusy(false);
+    }
+  }
+
+  async function bulkCopyIds() {
+    try {
+      await navigator.clipboard.writeText([...selection.selected].join("\n"));
+      const count = selection.selected.size;
+      setNotice(`Copied ${count} ${count === 1 ? "id" : "ids"}`);
+    } catch {
+      setError("Could not write to the clipboard.");
+    }
+  }
+
+  async function bulkRemove() {
+    if (selection.selected.size === 0 || bulkBusy) {
+      return;
+    }
+    setBulkBusy(true);
+    setError(null);
+    try {
+      const removed = await worldsDelete([...selection.selected]);
+      selection.clear();
+      setSelectedId(null);
+      setNotice(`Removed ${removed} ${removed === 1 ? "world" : "worlds"}`);
+      setWorlds(
+        await worldsSearch({ query, tags, platforms, releaseStatuses, favoritedOnly, authorId, authorName, sort }),
+      );
+      await refreshMeta();
+    } catch (reason) {
+      setError(messageOf(reason));
+    } finally {
+      setBulkBusy(false);
+    }
+  }
+
   async function removeWorld(id: string) {
     if (!claimWorld(id)) {
       return;
@@ -750,6 +894,14 @@ export function WorldsView({
         searchRef.current?.select();
         return;
       }
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a") {
+        if (typing || document.querySelector(".menu-panel")) {
+          return;
+        }
+        event.preventDefault();
+        selection.selectAll();
+        return;
+      }
       if (typing || event.altKey || event.ctrlKey || event.metaKey || document.querySelector(".menu-panel")) {
         return;
       }
@@ -772,7 +924,7 @@ export function WorldsView({
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [active, layout, selectedId, worlds, virtualizer]);
+  }, [active, layout, selectedId, worlds, virtualizer, selection]);
 
   return (
     <div className="workspace">
@@ -898,7 +1050,22 @@ export function WorldsView({
           </div>
         ) : null}
         <div className="list-meta">
-          <span>{loadedOnce ? countLabel : "Loading library…"}</span>
+          {selection.active ? (
+            <SelectionBar
+              count={selection.selected.size}
+              tags={selectionTags}
+              busy={bulkBusy}
+              progress={refreshProgress}
+              onAddTag={(tag) => void bulkSetTags([tag], [])}
+              onRemoveTag={(tag) => void bulkSetTags([], [tag])}
+              onRefresh={() => void bulkRefresh()}
+              onCopyIds={() => void bulkCopyIds()}
+              onRemove={() => void bulkRemove()}
+              onClear={() => selection.clear()}
+            />
+          ) : (
+            <span>{loadedOnce ? countLabel : "Loading library…"}</span>
+          )}
           <div className="meta-side">
             {notice ? <span className="notice">{notice}</span> : null}
             <label className="sort">
@@ -965,10 +1132,10 @@ export function WorldsView({
               {worlds.map((world) => (
                 <div
                   key={world.id}
-                  className={`card${world.id === selectedId ? " selected" : ""}${world.id === lastSelectedId ? " last" : ""}`}
+                  className={`card${world.id === selectedId ? " selected" : ""}${selection.selected.has(world.id) ? " picked" : ""}${world.id === lastSelectedId ? " last" : ""}`}
                   data-world-id={world.id}
                 >
-                  <button type="button" className="card-open" onClick={() => selectWorld(world.id)}>
+                  <button type="button" className="card-open" onClick={(event) => selectWorld(world.id, event)}>
                     <Thumb world={world} fill />
                     <span className="card-caption">
                       <span className="card-name">{world.name || world.id}</span>
@@ -1008,10 +1175,10 @@ export function WorldsView({
                     key={world.id}
                     data-index={item.index}
                     ref={virtualizer.measureElement}
-                    className={`row${world.id === selectedId ? " selected" : ""}${world.id === lastSelectedId ? " last" : ""}`}
+                    className={`row${world.id === selectedId ? " selected" : ""}${selection.selected.has(world.id) ? " picked" : ""}${world.id === lastSelectedId ? " last" : ""}`}
                     data-world-id={world.id}
                     style={{ transform: `translateY(${item.start}px)` }}
-                    onClick={() => selectWorld(world.id)}
+                    onClick={(event) => selectWorld(world.id, event)}
                   >
                     <Thumb world={world} />
                     <div className="row-text">
