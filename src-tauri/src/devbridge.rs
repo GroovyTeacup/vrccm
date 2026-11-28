@@ -328,6 +328,16 @@ fn dispatch(app: &AppHandle, cmd: &str, args: &Value) -> Result<Value, String> {
             arg!(args, "id"),
             arg!(args, "tags"),
         )?),
+        "worlds_set_tags" => to_value(commands::worlds_set_tags(
+            state,
+            arg!(args, "ids"),
+            arg!(args, "add"),
+            arg!(args, "remove"),
+        )?),
+        "worlds_delete" => to_value(commands::worlds_delete(state, arg!(args, "ids"))?),
+        "worlds_refresh" => to_value(tauri::async_runtime::block_on(
+            commands::worlds_refresh(app.clone(), state, arg!(args, "ids")),
+        )?),
         "tags_list" => to_value(commands::tags_list(state)?),
         "tags_summary" => to_value(commands::tags_summary(state)?),
         "saved_filters_list" => to_value(commands::saved_filters_list(state)?),
