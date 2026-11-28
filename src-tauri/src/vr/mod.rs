@@ -114,17 +114,13 @@ pub fn load_thumbnail(path: &std::path::Path) -> Option<Pixmap> {
 
 /// Convert a rendered panel to the byte order OpenVR expects.
 ///
-/// `tiny-skia` renders RGBA. `SetOverlayRaw` takes no format flag and OpenVR is
-/// documented to expect BGRA on Windows, so this swaps the red and blue
-/// channels. It is a single function on purpose: if the assumption turns out to
-/// be wrong in the headset, this is the only place to change, and the renderer
-/// and its tests stay untouched.
+/// `tiny-skia` renders RGBA and that is what this runtime wants: sending
+/// swapped BGRA produced a heavy blue cast in the headset, because the panel's
+/// warm tones (red ~120, blue ~45) landed in the opposite channels. The
+/// function is kept as the single place to change if a future runtime differs,
+/// and it exists so the conversion is named rather than implied.
 pub fn to_overlay_bytes(pixmap: &Pixmap) -> Vec<u8> {
-    let mut bytes = pixmap.data().to_vec();
-    for pixel in bytes.chunks_exact_mut(4) {
-        pixel.swap(0, 2);
-    }
-    bytes
+    pixmap.data().to_vec()
 }
 
 /// Milestone 1's acceptance artefact: draw the panel and write it to a PNG so
@@ -212,11 +208,12 @@ mod tests {
     }
 
     #[test]
-    fn overlay_bytes_swap_red_and_blue() {
+    fn overlay_bytes_preserve_channel_order() {
         let source = sample(2, 2, Color::from_rgba8(10, 20, 30, 255));
         let bytes = to_overlay_bytes(&source);
-        // BGRA order: blue first, then green, red, alpha.
-        assert_eq!(&bytes[0..4], &[30, 20, 10, 255]);
+        // RGBA straight through: the runtime reads red first. Swapping these
+        // into BGRA is what produced a blue cast in the headset.
+        assert_eq!(&bytes[0..4], &[10, 20, 30, 255]);
     }
 
     #[test]

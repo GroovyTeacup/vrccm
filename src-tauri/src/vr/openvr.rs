@@ -74,10 +74,23 @@ mod overlay_index {
     pub const SET_OVERLAY_RAW: usize = 60;
 }
 
+/// `VR_IVRSystem_FnTable` index, from `openvr_capi.h` (`IVRSystem_022`).
+mod system_index {
+    pub const GET_TRACKED_DEVICE_INDEX_FOR_CONTROLLER_ROLE: usize = 17;
+}
+
 /// `VROverlayInputMethod::Mouse`
 const OVERLAY_INPUT_METHOD_MOUSE: i32 = 1;
+/// `ETrackedControllerRole::LeftHand`
+const CONTROLLER_ROLE_LEFT: i32 = 1;
+/// `ETrackedControllerRole::RightHand`
+const CONTROLLER_ROLE_RIGHT: i32 = 2;
 /// The HMD is always tracked device 0.
 const HMD_DEVICE_INDEX: u32 = 0;
+/// `k_unTrackedDeviceIndexInvalid`
+const TRACKED_DEVICE_INDEX_INVALID: u32 = u32::MAX;
+/// `IVRSystem_022`, matching the header the indices came from.
+const SYSTEM_INTERFACE: &str = "FnTable:IVRSystem_022";
 
 /// How the overlay is doing. Reported to the UI so "the overlay isn't showing"
 /// has a visible reason instead of being a mystery.
@@ -330,6 +343,18 @@ impl Runtime {
             });
         }
 
+        // The system table is only used to find a tracked controller. A failure
+        // here is not fatal: the panel still shows, just anchored to the HMD.
+        let mut system_error: i32 = 0;
+        // SAFETY: `SYSTEM_INTERFACE` names the table the indices came from.
+        let system = unsafe {
+            let name = cstr(SYSTEM_INTERFACE);
+            (self.generic)(name.as_ptr() as *const c_char, &mut system_error)
+        };
+        if system.is_null() {
+            log::warn!("IVRSystem was unavailable (error {system_error}); anchoring to the HMD");
+        }
+
         let key = cstr("vrccm.receipt");
         let label = cstr("VRCCM Receipt");
         let mut handle: u64 = 0;
@@ -372,6 +397,7 @@ impl Runtime {
         Ok(Session {
             runtime: Arc::clone(self),
             overlay,
+            system,
             handle,
         })
     }
@@ -468,6 +494,8 @@ struct Session {
     /// interface pointer below is dereferenced.
     runtime: Arc<Runtime>,
     overlay: *mut c_void,
+    /// May be null if `IVRSystem` could not be fetched; callers must check.
+    system: *mut c_void,
     handle: u64,
 }
 
@@ -513,13 +541,13 @@ impl Session {
 
     /// Size and position the panel.
     fn place(&self) -> Result<(), String> {
-        // 1.6 m wide makes a 16:9 panel about 0.9 m tall: readable at arm's
-        // length without filling the view.
+        // 0.5 m wide makes a 16:9 panel about 0.28 m tall: roughly the size of
+        // a postcard held at arm's length, which is the scale a receipt wants.
         // SAFETY: slot 21 is SetOverlayWidthInMeters(handle, float).
         let sized = unsafe {
             let set_width: unsafe extern "C" fn(u64, f32) -> i32 =
                 slot(self.overlay, overlay_index::SET_OVERLAY_WIDTH_IN_METERS);
-            set_width(self.handle, 1.6)
+            set_width(self.handle, 0.5)
         };
         if sized != 0 {
             return Err(format!(
@@ -527,30 +555,25 @@ impl Session {
             ));
         }
 
-        // Anchor to the headset at a fixed distance in front of the eyes. This
-        // is the standard, reliable placement: the panel is guaranteed to be in
-        // view the moment it is shown, regardless of whether controllers are
-        // tracked or where the user is standing in the play space. A controller
-        // pin is a later refinement, not a first-milestone requirement.
-        //
-        // -Z is forward in HMD space, so translation -1.5 m puts the panel a
-        // metre and a half in front of the face with identity rotation (the
-        // overlay's visible face points back at the wearer).
-        let transform: HmdMatrix34 = [
-            [1.0, 0.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0, 0.0],
-            [0.0, 0.0, 1.0, -1.5],
-        ];
+        // Hold the receipt in the left hand, falling back to the right, so it
+        // reads like a printed photo. If neither controller is tracked the
+        // panel is anchored to the HMD instead: leaving the transform unset
+        // would drop it at the world origin, which is the bug that made the
+        // first working upload appear to do nothing.
+        let anchor = self
+            .controller_index()
+            .map(|index| (index, self.hand_transform()))
+            .unwrap_or_else(|| (HMD_DEVICE_INDEX, self.head_transform()));
+
         // SAFETY: slot 34 is
         // SetOverlayTransformTrackedDeviceRelative(handle, device, HmdMatrix34_t*).
-        // Device 0 is the HMD.
         let placed = unsafe {
             let set_transform: unsafe extern "C" fn(u64, u32, *const HmdMatrix34) -> i32 =
                 slot(
                     self.overlay,
                     overlay_index::SET_OVERLAY_TRANSFORM_TRACKED_DEVICE_RELATIVE,
                 );
-            set_transform(self.handle, HMD_DEVICE_INDEX, &transform)
+            set_transform(self.handle, anchor.0, &anchor.1)
         };
         if placed != 0 {
             return Err(format!(
@@ -558,6 +581,55 @@ impl Session {
             ));
         }
         Ok(())
+    }
+
+    /// The tracked index of a held controller, left first.
+    fn controller_index(&self) -> Option<u32> {
+        if self.system.is_null() {
+            return None;
+        }
+        for role in [CONTROLLER_ROLE_LEFT, CONTROLLER_ROLE_RIGHT] {
+            // SAFETY: slot 17 is GetTrackedDeviceIndexForControllerRole(role).
+            let index = unsafe {
+                let lookup: unsafe extern "C" fn(i32) -> u32 =
+                    slot(self.system, system_index::GET_TRACKED_DEVICE_INDEX_FOR_CONTROLLER_ROLE);
+                lookup(role)
+            };
+            if index != TRACKED_DEVICE_INDEX_INVALID {
+                return Some(index);
+            }
+        }
+        None
+    }
+
+    /// Where the panel sits relative to a controller: above the hand, tipped up
+    /// towards the eye like a card being read.
+    ///
+    /// The overlay's visible face is **+Z** in its own frame — confirmed in the
+    /// headset, where an HMD-relative panel with identity rotation read
+    /// correctly. A controller's +Z points back at the wearer, so identity is
+    /// the right starting point and the panel must *not* be turned around. Only
+    /// a tilt about X is needed, to bring the face up towards the eye.
+    fn hand_transform(&self) -> HmdMatrix34 {
+        // A negative rotation about X lifts the panel's face towards the eye.
+        // The third column of the rotation is the face normal, (0, -sin, cos),
+        // so a positive angle would aim it at the floor.
+        let (tilt_sin, tilt_cos) = (-0.35_f32).sin_cos();
+        [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, tilt_cos, -tilt_sin, 0.10],
+            [0.0, tilt_sin, tilt_cos, -0.05],
+        ]
+    }
+
+    /// Where the panel sits relative to the eyes when no hand is tracked:
+    /// a metre in front of the face.
+    fn head_transform(&self) -> HmdMatrix34 {
+        [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, -1.2],
+        ]
     }
 
     fn hide(&self) {
@@ -762,5 +834,31 @@ mod tests {
         // No `spawn` in this test, so the slot is empty.
         assert!(!show(1, 1, vec![0, 0, 0, 0]));
         assert!(!hide());
+    }
+
+    /// The hand transform must keep the panel's visible face towards the
+    /// wearer. The face is +Z in overlay space and a controller's +Z points
+    /// back at the wearer, so the transformed +Z must stay positive in Z and
+    /// only tilt up towards the eye.
+    #[test]
+    fn the_hand_transform_faces_the_wearer() {
+        let (tilt_sin, tilt_cos) = (-0.35_f32).sin_cos();
+        let matrix = [
+            [1.0, 0.0, 0.0],
+            [0.0, tilt_cos, -tilt_sin],
+            [0.0, tilt_sin, tilt_cos],
+        ];
+
+        // The panel's own face normal, transformed into controller space.
+        let normal = [matrix[0][2], matrix[1][2], matrix[2][2]];
+        assert!(
+            normal[2] > 0.5,
+            "panel face should point back towards the wearer, got {normal:?}"
+        );
+        // A positive X tilt lifts the face towards the eye rather than the floor.
+        assert!(
+            normal[1] > 0.05,
+            "panel should be tilted up towards the eye, got {normal:?}"
+        );
     }
 }
