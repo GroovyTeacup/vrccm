@@ -225,3 +225,26 @@ export type IndexReport = {
   failed: number;
   messages: string[];
 };
+
+/** One world that failed during a bulk refresh. */
+export type RefreshFailure = {
+  id: string;
+  name: string;
+  message: string;
+};
+
+/** The result of a bulk refresh: how many worked, and what did not. */
+export type RefreshReport = {
+  refreshed: number;
+  failed: RefreshFailure[];
+};
+
+/** Progress for one world during a bulk refresh. */
+export type RefreshProgress = {
+  index: number;
+  total: number;
+  id: string;
+  name: string;
+  ok: boolean;
+  message: string;
+};

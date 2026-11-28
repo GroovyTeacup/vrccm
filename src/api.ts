@@ -23,6 +23,7 @@ import type {
   ReceiptPreview,
   OverlayStatus,
   Capabilities,
+  RefreshReport,
 } from "./types";
 
 export function worldsSearch(query: SearchArgs): Promise<World[]> {
@@ -63,6 +64,18 @@ export function worldDelete(id: string): Promise<void> {
 
 export function worldSetTags(id: string, tags: string[]): Promise<World> {
   return invoke("world_set_tags", { id, tags });
+}
+
+export function worldsSetTags(ids: string[], add: string[], remove: string[]): Promise<number> {
+  return invoke("worlds_set_tags", { ids, add, remove });
+}
+
+export function worldsDelete(ids: string[]): Promise<number> {
+  return invoke("worlds_delete", { ids });
+}
+
+export function worldsRefresh(ids: string[]): Promise<RefreshReport> {
+  return invoke("worlds_refresh", { ids });
 }
 
 export function tagsList(): Promise<string[]> {
