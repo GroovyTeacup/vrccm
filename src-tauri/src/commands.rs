@@ -1,0 +1,852 @@
+use std::sync::atomic::Ordering;
+
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager, State};
+
+use crate::api::{self, Cookies};
+use crate::db::{self, SearchQuery, WorldDto};
+use crate::pictures;
+use crate::settings::{self, Config, TagMap};
+use crate::worlds::{self, MappedWorld};
+use crate::AppState;
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddOutcome {
+    pub world: WorldDto,
+    pub ok: bool,
+    pub code: String,
+    pub message: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TestResult {
+    pub ok: bool,
+    pub code: String,
+    pub message: String,
+    pub name: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsUpdate {
+    pub auth_cookie: String,
+    pub two_factor_cookie: String,
+    #[serde(default)]
+    pub tag_maps: Vec<TagMap>,
+    #[serde(default)]
+    pub picture_folders: Vec<String>,
+    #[serde(default)]
+    pub auto_add_worlds: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsDto {
+    pub auth_cookie: String,
+    pub two_factor_cookie: String,
+    pub tag_maps: Vec<TagMap>,
+    pub picture_folders: Vec<String>,
+    pub auto_add_worlds: bool,
+    pub load_error: Option<String>,
+}
+
+fn lock_db(state: &AppState) -> Result<std::sync::MutexGuard<'_, rusqlite::Connection>, String> {
+    state
+        .db
+        .lock()
+        .map_err(|_| "The database lock was poisoned.".to_string())
+}
+
+fn lock_config(state: &AppState) -> Result<std::sync::MutexGuard<'_, Config>, String> {
+    state
+        .config
+        .lock()
+        .map_err(|_| "The settings lock was poisoned.".to_string())
+}
+
+fn cookies_from(config: &Config) -> Cookies {
+    Cookies {
+        auth: config.auth_cookie.clone(),
+        two_factor: config.two_factor_cookie.clone(),
+    }
+}
+
+fn missing_cookie_message() -> String {
+    "No auth cookie saved. Add one in Settings, then refresh.".into()
+}
+
+#[tauri::command]
+pub fn worlds_search(state: State<AppState>, query: SearchQuery) -> Result<Vec<WorldDto>, String> {
+    let connection = lock_db(&state)?;
+    db::search(&connection, &query)
+}
+
+#[tauri::command]
+pub fn world_get(state: State<AppState>, id: String) -> Result<WorldDto, String> {
+    let connection = lock_db(&state)?;
+    db::load_world(&connection, &id)?.ok_or_else(|| "That world is not in the library.".to_string())
+}
+
+#[tauri::command]
+pub async fn world_thumbnail(state: State<'_, AppState>, id: String) -> Result<Option<String>, String> {
+    let id = worlds::parse_world_id(&id)?;
+    if let Some(cached) = cached_world_thumb(&state.thumbs_dir, &id) {
+        return Ok(Some(cached));
+    }
+    let cookies = {
+        let config = lock_config(&state)?;
+        cookies_from(&config)
+    };
+    if cookies.auth.is_empty() {
+        return Ok(None);
+    }
+    let world = match state.client.fetch_world(&id, &cookies).await {
+        Ok(world) => world,
+        Err(_) => return Ok(None),
+    };
+    let url = if !world.thumbnail_image_url.is_empty() {
+        world.thumbnail_image_url.as_str()
+    } else if !world.image_url.is_empty() {
+        world.image_url.as_str()
+    } else {
+        return Ok(None);
+    };
+    match state
+        .client
+        .download_thumbnail(url, &state.thumbs_dir, &id, &cookies)
+        .await
+    {
+        Ok(path) => Ok(Some(path.to_string_lossy().to_string())),
+        Err(_) => Ok(None),
+    }
+}
+
+fn cached_world_thumb(dir: &std::path::Path, id: &str) -> Option<String> {
+    for extension in ["jpg", "png", "webp", "bin"] {
+        let path = dir.join(format!("{id}.{extension}"));
+        if path.is_file() {
+            return Some(path.to_string_lossy().to_string());
+        }
+    }
+    None
+}
+
+#[tauri::command]
+pub async fn world_add(state: State<'_, AppState>, input: String) -> Result<AddOutcome, String> {
+    let id = worlds::parse_world_id(&input)?;
+    let exists = {
+        let connection = lock_db(&state)?;
+        db::world_exists(&connection, &id)?
+    };
+    if exists {
+        return refresh_existing(&state, &id).await;
+    }
+
+    let (cookies, tag_maps) = {
+        let config = lock_config(&state)?;
+        (cookies_from(&config), config.tag_maps.clone())
+    };
+    if cookies.auth.is_empty() {
+        return Err(missing_cookie_message());
+    }
+    let (world, thumbnail) = fetch_world_and_thumb(&state, &id, &cookies)
+        .await
+        .map_err(|error| error.message())?;
+    store_fetched(&state, &id, &world, thumbnail.as_deref(), &tag_maps)
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportFailure {
+    pub input: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportReport {
+    pub added: u32,
+    pub updated: u32,
+    pub duplicates: u32,
+    pub cancelled: bool,
+    pub failed: Vec<ImportFailure>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportProgress {
+    index: u32,
+    total: u32,
+    added: u32,
+    updated: u32,
+    id: String,
+    name: String,
+    code: String,
+    ok: bool,
+    message: String,
+}
+
+#[tauri::command]
+pub async fn worlds_import(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    text: String,
+    tags: Vec<String>,
+) -> Result<ImportReport, String> {
+    let parsed = crate::import::parse_import(&text);
+    if parsed.ids.is_empty() {
+        return Err(if parsed.rejected.is_empty() {
+            "Paste world ids, links, or a VRCX export.".into()
+        } else {
+            format!("No world ids found. {}", parsed.rejected[0])
+        });
+    }
+    let (cookies, tag_maps) = {
+        let config = lock_config(&state)?;
+        (cookies_from(&config), config.tag_maps.clone())
+    };
+    if cookies.auth.is_empty() {
+        return Err(missing_cookie_message());
+    }
+    let import_tags = tags
+        .into_iter()
+        .map(|tag| tag.trim().to_string())
+        .filter(|tag| !tag.is_empty())
+        .collect::<Vec<_>>();
+    state.import_cancel.store(false, Ordering::Relaxed);
+    let total = parsed.ids.len() as u32;
+    let mut added = 0u32;
+    let mut updated = 0u32;
+    let mut cancelled = false;
+    let mut failed: Vec<ImportFailure> = parsed
+        .rejected
+        .into_iter()
+        .map(|line| ImportFailure {
+            input: line,
+            message: "Could not read a world id from that line.".into(),
+        })
+        .collect();
+
+    for line in &failed {
+        emit_import(
+            &app,
+            ImportProgress {
+                index: 0,
+                total,
+                added,
+                updated,
+                id: line.input.clone(),
+                name: String::new(),
+                code: "failed".into(),
+                ok: false,
+                message: line.message.clone(),
+            },
+        );
+    }
+
+    for (offset, id) in parsed.ids.iter().enumerate() {
+        if state.import_cancel.load(Ordering::Relaxed) {
+            cancelled = true;
+            break;
+        }
+        let cached = {
+            let connection = lock_db(&state)?;
+            db::load_world(&connection, id)?
+        };
+        let fresh = cached.as_ref().is_some_and(|world| {
+            world.fetch_error.is_none() && world.last_refreshed_at.is_some()
+        });
+        let existed = cached.is_some();
+        let known_name = cached
+            .as_ref()
+            .map(|world| world.name.clone())
+            .unwrap_or_default();
+        if !fresh {
+            emit_import(
+                &app,
+                ImportProgress {
+                    index: offset as u32 + 1,
+                    total,
+                    added,
+                    updated,
+                    id: id.clone(),
+                    name: known_name,
+                    code: "working".into(),
+                    ok: true,
+                    message: String::new(),
+                },
+            );
+        }
+        let outcome = if let Some(world) = cached.filter(|_| fresh) {
+            Ok(AddOutcome {
+                world,
+                ok: true,
+                code: "cached".into(),
+                message: String::new(),
+            })
+        } else if existed {
+            refresh_existing(&state, id).await
+        } else {
+            match fetch_world_and_thumb(&state, id, &cookies).await {
+                Ok((world, thumbnail)) => {
+                    store_fetched(&state, id, &world, thumbnail.as_deref(), &tag_maps)
+                }
+                Err(error) => Err(error.message()),
+            }
+        };
+        let (ok, message, name, code) = match outcome {
+            Ok(mut outcome) if outcome.ok => {
+                let name = outcome.world.name.clone();
+                if let Err(message) = attach_import_tags(&state, &mut outcome.world, &import_tags) {
+                    let message = format!("Saved, but the tags were not applied. {message}");
+                    failed.push(ImportFailure {
+                        input: id.clone(),
+                        message: message.clone(),
+                    });
+                    (false, message, name, "failed")
+                } else if outcome.code == "cached" {
+                    updated += 1;
+                    (true, String::new(), name, "cached")
+                } else if existed {
+                    updated += 1;
+                    (true, String::new(), name, "updated")
+                } else {
+                    added += 1;
+                    (true, String::new(), name, "added")
+                }
+            }
+            Ok(outcome) => {
+                failed.push(ImportFailure {
+                    input: id.clone(),
+                    message: outcome.message.clone(),
+                });
+                (false, outcome.message, outcome.world.name, "failed")
+            }
+            Err(message) => {
+                failed.push(ImportFailure {
+                    input: id.clone(),
+                    message: message.clone(),
+                });
+                (false, message, String::new(), "failed")
+            }
+        };
+        emit_import(
+            &app,
+            ImportProgress {
+                index: offset as u32 + 1,
+                total,
+                added,
+                updated,
+                id: id.clone(),
+                name,
+                code: code.into(),
+                ok,
+                message,
+            },
+        );
+    }
+
+    state.import_cancel.store(false, Ordering::Relaxed);
+    Ok(ImportReport {
+        added,
+        updated,
+        duplicates: parsed.duplicates,
+        cancelled,
+        failed,
+    })
+}
+
+fn emit_import(app: &AppHandle, progress: ImportProgress) {
+    let _ = app.emit("worlds-import", progress);
+}
+
+#[tauri::command]
+pub fn worlds_import_cancel(state: State<'_, AppState>) {
+    state.import_cancel.store(true, Ordering::Relaxed);
+}
+
+fn attach_import_tags(
+    state: &State<'_, AppState>,
+    world: &mut WorldDto,
+    tags: &[String],
+) -> Result<(), String> {
+    if tags.is_empty() {
+        return Ok(());
+    }
+    let connection = lock_db(state)?;
+    let mut next = world.user_tags.clone();
+    next.extend(tags.iter().cloned());
+    db::set_user_tags(&connection, &world.id, &next)?;
+    *world = db::load_world(&connection, &world.id)?
+        .ok_or_else(|| "Saved world is missing from the library.".to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn world_refresh(state: State<'_, AppState>, id: String) -> Result<AddOutcome, String> {
+    let id = worlds::parse_world_id(&id)?;
+    {
+        let connection = lock_db(&state)?;
+        if !db::world_exists(&connection, &id)? {
+            return Err("That world is not in the library.".into());
+        }
+    }
+    refresh_existing(&state, &id).await
+}
+
+#[tauri::command]
+pub fn world_set_favorite(
+    state: State<AppState>,
+    id: String,
+    favorited: bool,
+) -> Result<WorldDto, String> {
+    let connection = lock_db(&state)?;
+    db::set_favorite(&connection, &id, favorited)?;
+    db::load_world(&connection, &id)?.ok_or_else(|| "That world is not in the library.".to_string())
+}
+
+#[tauri::command]
+pub fn world_delete(state: State<AppState>, id: String) -> Result<(), String> {
+    let thumbs = state.thumbs_dir.clone();
+    {
+        let connection = lock_db(&state)?;
+        db::delete_world(&connection, &id)?;
+    }
+    for extension in ["jpg", "png", "webp", "bin"] {
+        let _ = std::fs::remove_file(thumbs.join(format!("{id}.{extension}")));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn world_set_tags(
+    state: State<AppState>,
+    id: String,
+    tags: Vec<String>,
+) -> Result<WorldDto, String> {
+    let connection = lock_db(&state)?;
+    if !db::world_exists(&connection, &id)? {
+        return Err("That world is not in the library.".into());
+    }
+    db::set_user_tags(&connection, &id, &tags)?;
+    db::load_world(&connection, &id)?.ok_or_else(|| "That world is not in the library.".to_string())
+}
+
+#[tauri::command]
+pub fn tags_list(state: State<AppState>) -> Result<Vec<String>, String> {
+    let connection = lock_db(&state)?;
+    db::list_user_tags(&connection)
+}
+
+#[tauri::command]
+pub fn tags_summary(state: State<AppState>) -> Result<Vec<db::TagCount>, String> {
+    let connection = lock_db(&state)?;
+    db::tag_summary(&connection)
+}
+
+#[tauri::command]
+pub fn saved_filters_list(state: State<AppState>) -> Result<Vec<db::SavedFilter>, String> {
+    let connection = lock_db(&state)?;
+    db::list_saved_filters(&connection)
+}
+
+#[tauri::command]
+pub fn saved_filters_save(
+    state: State<AppState>,
+    filter: db::SavedFilter,
+) -> Result<db::SavedFilter, String> {
+    let connection = lock_db(&state)?;
+    db::save_filter(&connection, &filter)
+}
+
+#[tauri::command]
+pub fn saved_filters_delete(state: State<AppState>, id: i64) -> Result<(), String> {
+    let connection = lock_db(&state)?;
+    db::delete_saved_filter(&connection, id)
+}
+
+#[tauri::command]
+pub fn settings_get(state: State<AppState>) -> Result<SettingsDto, String> {
+    let config = lock_config(&state)?;
+    let load_error = state
+        .config_load_error
+        .lock()
+        .map_err(|_| "The settings lock was poisoned.".to_string())?
+        .clone();
+    Ok(SettingsDto {
+        auth_cookie: config.auth_cookie.clone(),
+        two_factor_cookie: config.two_factor_cookie.clone(),
+        tag_maps: config.tag_maps.clone(),
+        picture_folders: config.picture_folders.clone(),
+        auto_add_worlds: config.auto_add_worlds,
+        load_error,
+    })
+}
+
+#[tauri::command]
+pub fn settings_set(
+    app: AppHandle,
+    state: State<AppState>,
+    update: SettingsUpdate,
+) -> Result<SettingsDto, String> {
+    let (auth_cookie, two_factor_cookie) =
+        settings::normalize_cookies(&update.auth_cookie, &update.two_factor_cookie);
+    let tag_maps = settings::normalize_tag_maps(update.tag_maps)?;
+    let picture_folders = settings::normalize_picture_folders(update.picture_folders);
+    let config = Config {
+        auth_cookie,
+        two_factor_cookie,
+        tag_maps,
+        picture_folders,
+        auto_add_worlds: update.auto_add_worlds,
+    };
+    settings::save(&state.config_path, &config)?;
+    allow_picture_folders(&app, &config.picture_folders);
+    *lock_config(&state)? = config.clone();
+    if let Ok(mut error) = state.config_load_error.lock() {
+        *error = None;
+    }
+    Ok(SettingsDto {
+        auth_cookie: config.auth_cookie,
+        two_factor_cookie: config.two_factor_cookie,
+        tag_maps: config.tag_maps,
+        picture_folders: config.picture_folders,
+        auto_add_worlds: config.auto_add_worlds,
+        load_error: None,
+    })
+}
+
+#[tauri::command]
+pub async fn settings_test(
+    state: State<'_, AppState>,
+    world_id: String,
+) -> Result<TestResult, String> {
+    let id = worlds::parse_world_id(&world_id)?;
+    let cookies = {
+        let config = lock_config(&state)?;
+        cookies_from(&config)
+    };
+    if cookies.auth.is_empty() {
+        return Ok(TestResult {
+            ok: false,
+            code: "unauthorized".into(),
+            message: missing_cookie_message(),
+            name: None,
+        });
+    }
+    match state.client.fetch_world(&id, &cookies).await {
+        Ok(world) => Ok(TestResult {
+            ok: true,
+            code: "ok".into(),
+            message: "Cookie can fetch this world.".into(),
+            name: Some(world.name),
+        }),
+        Err(error) => Ok(TestResult {
+            ok: false,
+            code: error.code().into(),
+            message: error.message(),
+            name: None,
+        }),
+    }
+}
+
+async fn refresh_existing(state: &State<'_, AppState>, id: &str) -> Result<AddOutcome, String> {
+    let (cookies, tag_maps) = {
+        let config = lock_config(state)?;
+        (cookies_from(&config), config.tag_maps.clone())
+    };
+    if cookies.auth.is_empty() {
+        return finish_with_error(state, id, "unauthorized", &missing_cookie_message());
+    }
+
+    match fetch_world_and_thumb(state, id, &cookies).await {
+        Ok((world, thumbnail)) => store_fetched(state, id, &world, thumbnail.as_deref(), &tag_maps),
+        Err(error) => finish_with_error(state, id, error.code(), &error.message()),
+    }
+}
+
+/// World data and its thumbnail. Retries and 429 waits live on the shared client.
+async fn fetch_world_and_thumb(
+    state: &State<'_, AppState>,
+    id: &str,
+    cookies: &Cookies,
+) -> Result<(MappedWorld, Option<String>), api::FetchError> {
+    let world = state.client.fetch_world(id, cookies).await?;
+    if world.thumbnail_image_url.is_empty() {
+        return Ok((world, None));
+    }
+    let thumbnail = match state
+        .client
+        .download_thumbnail(
+            &world.thumbnail_image_url,
+            &state.thumbs_dir,
+            &world.id,
+            cookies,
+        )
+        .await
+    {
+        Ok(path) => Some(path.to_string_lossy().to_string()),
+        Err(_) => None,
+    };
+    Ok((world, thumbnail))
+}
+
+fn store_fetched(
+    state: &State<'_, AppState>,
+    id: &str,
+    world: &MappedWorld,
+    thumbnail: Option<&str>,
+    tag_maps: &[crate::settings::TagMap],
+) -> Result<AddOutcome, String> {
+    let now = worlds::now_iso();
+    let connection = lock_db(state)?;
+    if world.id != id {
+        db::delete_world(&connection, id)?;
+    }
+    let stored_id = world.id.clone();
+    db::save_mapped(&connection, world, thumbnail, &now)?;
+    db::replace_api_tags(&connection, &stored_id, &world.api_tags)?;
+    let mut loaded = db::load_world(&connection, &stored_id)?
+        .ok_or_else(|| "Saved world is missing from the library.".to_string())?;
+    let mut user_tags = loaded.user_tags.clone();
+    let mut added = false;
+    for tag in settings::mapped_user_tags(tag_maps, &world.api_tags) {
+        if user_tags
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&tag))
+        {
+            continue;
+        }
+        user_tags.push(tag);
+        added = true;
+    }
+    if added {
+        db::set_user_tags(&connection, &stored_id, &user_tags)?;
+        loaded = db::load_world(&connection, &stored_id)?
+            .ok_or_else(|| "Saved world is missing from the library.".to_string())?;
+    }
+    Ok(AddOutcome {
+        world: loaded,
+        ok: true,
+        code: "ok".into(),
+        message: String::new(),
+    })
+}
+
+/// Add a world the user photographed but never added by hand. Only runs when
+/// "auto-add worlds" is enabled in Settings.
+///
+/// With a cookie this is a normal fetch; without one, or when the fetch fails,
+/// a stub row is written so the world shows up in the library and can be
+/// refreshed later. Returns `true` when the library grew.
+pub async fn auto_add_world(app: &AppHandle, id: &str, name: &str) -> bool {
+    let state = app.state::<AppState>();
+    let enabled = state
+        .config
+        .lock()
+        .map(|config| config.auto_add_worlds)
+        .unwrap_or(false);
+    if !enabled || id.is_empty() {
+        return false;
+    }
+    let exists = match lock_db(&state) {
+        Ok(connection) => db::world_exists(&connection, id).unwrap_or(true),
+        Err(_) => return false,
+    };
+    if exists {
+        return false;
+    }
+    let (cookies, tag_maps) = {
+        let Ok(config) = lock_config(&state) else {
+            return false;
+        };
+        (cookies_from(&config), config.tag_maps.clone())
+    };
+    if !cookies.auth.is_empty() {
+        if let Ok((world, thumbnail)) = fetch_world_and_thumb(&state, id, &cookies).await {
+            if store_fetched(&state, id, &world, thumbnail.as_deref(), &tag_maps).is_ok() {
+                let _ = app.emit("world-added", id);
+                return true;
+            }
+        }
+    }
+    let stored = match lock_db(&state) {
+        Ok(connection) => db::ensure_stub(&connection, id, name, &worlds::now_iso()).is_ok(),
+        Err(_) => false,
+    };
+    if stored {
+        let _ = app.emit("world-added", id);
+    }
+    stored
+}
+
+fn finish_with_error(
+    state: &State<'_, AppState>,
+    id: &str,
+    code: &str,
+    message: &str,
+) -> Result<AddOutcome, String> {
+    let connection = lock_db(state)?;
+    db::set_fetch_error(&connection, id, message)?;
+    let world = db::load_world(&connection, id)?
+        .ok_or_else(|| "That world is not in the library.".to_string())?;
+    Ok(AddOutcome {
+        world,
+        ok: false,
+        code: code.into(),
+        message: message.into(),
+    })
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PictureQuery {
+    #[serde(default)]
+    pub query: String,
+    #[serde(default)]
+    pub sort: String,
+    #[serde(default)]
+    pub world_id: String,
+    #[serde(default)]
+    pub months: Vec<String>,
+    #[serde(default)]
+    pub include_without_metadata: bool,
+    #[serde(default)]
+    pub include_stickers: bool,
+}
+
+#[tauri::command]
+pub fn pictures_get(state: State<AppState>, path: String) -> Result<pictures::PictureDetail, String> {
+    let connection = lock_db(&state)?;
+    pictures::get(&connection, &path)?.ok_or_else(|| "That picture is not in the library.".to_string())
+}
+
+#[tauri::command]
+pub fn world_pictures(state: State<AppState>, world_id: String, limit: Option<usize>) -> Result<pictures::WorldPictures, String> {
+    let connection = lock_db(&state)?;
+    pictures::for_world(&connection, &world_id, limit.unwrap_or(12))
+}
+
+#[tauri::command]
+pub fn pictures_search(state: State<AppState>, query: PictureQuery) -> Result<Vec<pictures::Picture>, String> {
+    let connection = lock_db(&state)?;
+    pictures::search(
+        &connection,
+        &query.query,
+        &query.sort,
+        &query.world_id,
+        &query.months,
+        query.include_without_metadata,
+        query.include_stickers,
+    )
+}
+
+#[tauri::command]
+pub fn pictures_months(
+    state: State<AppState>,
+    query: String,
+    world_id: String,
+    include_without_metadata: bool,
+    include_stickers: bool,
+) -> Result<Vec<pictures::MonthCount>, String> {
+    let connection = lock_db(&state)?;
+    pictures::months(
+        &connection,
+        &query,
+        &world_id,
+        include_without_metadata,
+        include_stickers,
+    )
+}
+
+#[tauri::command]
+pub fn pictures_count(state: State<AppState>) -> Result<i64, String> {
+    picture_count(&state)
+}
+
+#[tauri::command]
+pub async fn pictures_reindex(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<pictures::IndexReport, String> {
+    index_pictures(&app, &state, IndexRun::Refresh).await
+}
+
+#[tauri::command]
+pub async fn pictures_reindex_if_empty(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<pictures::IndexReport, String> {
+    index_pictures(&app, &state, IndexRun::IfEmpty).await
+}
+
+#[tauri::command]
+pub fn presence_get(state: State<AppState>) -> Option<crate::watcher::Presence> {
+    state.presence.lock().ok().and_then(|presence| presence.clone())
+}
+
+pub async fn index_pictures_startup(app: &AppHandle, state: &AppState) -> Result<pictures::IndexReport, String> {
+    index_pictures(app, state, IndexRun::Startup).await
+}
+
+async fn index_pictures(app: &AppHandle, state: &AppState, run: IndexRun) -> Result<pictures::IndexReport, String> {
+    let _guard = state.index_lock.lock().await;
+    let skip = match run {
+        IndexRun::Refresh => false,
+        IndexRun::Startup => state.index_done.load(Ordering::Acquire),
+        IndexRun::IfEmpty => state.index_done.load(Ordering::Acquire) || picture_count(state)? > 0,
+    };
+    if skip {
+        return Ok(blank_index_report());
+    }
+    let folders = {
+        let config = lock_config(state)?;
+        config.picture_folders.clone()
+    };
+    allow_picture_folders(app, &folders);
+    let db_path = state.db_path.clone();
+    let app = app.clone();
+    let report = tokio::task::spawn_blocking(move || {
+        let connection = db::open(&db_path)?;
+        pictures::reindex(&connection, &folders, |progress| {
+            let _ = app.emit("pictures-index", progress);
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    state.index_done.store(true, Ordering::Release);
+    Ok(report)
+}
+
+enum IndexRun {
+    Startup,
+    IfEmpty,
+    Refresh,
+}
+
+fn picture_count(state: &AppState) -> Result<i64, String> {
+    let connection = lock_db(state)?;
+    connection
+        .query_row("SELECT COUNT(*) FROM pictures", [], |row| row.get(0))
+        .map_err(|error| error.to_string())
+}
+
+fn blank_index_report() -> pictures::IndexReport {
+    pictures::IndexReport {
+        added: 0,
+        updated: 0,
+        unchanged: 0,
+        removed: 0,
+        failed: 0,
+        messages: Vec::new(),
+    }
+}
+
+fn allow_picture_folders(app: &AppHandle, folders: &[String]) {
+    let scope = app.asset_protocol_scope();
+    for folder in folders {
+        let _ = scope.allow_directory(folder, true);
+    }
+}

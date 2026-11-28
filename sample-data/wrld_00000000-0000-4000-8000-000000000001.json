@@ -1,0 +1,219 @@
+{
+  "id": "wrld_00000000-0000-4000-8000-000000000001",
+  "name": "Sample World",
+  "description": "A sample world description used in tests.",
+  "defaultContentSettings": {},
+  "disabledPropAbilities": [],
+  "authorId": "usr_00000000-0000-4000-8000-0000000000a2",
+  "authorName": "SampleAuthor",
+  "capacity": 48,
+  "recommendedCapacity": 32,
+  "tags": [
+    "author_tag_idle",
+    "author_tag_pixel",
+    "author_tag_player",
+    "author_tag_game",
+    "author_tag_chill",
+    "content_adult",
+    "system_approved",
+    "system_updated_recently"
+  ],
+  "releaseStatus": "public",
+  "imageUrl": "https://api.vrchat.cloud/api/1/file/file_00000000-0000-4000-8000-000000000001/7/file",
+  "thumbnailImageUrl": "https://api.vrchat.cloud/api/1/image/file_00000000-0000-4000-8000-000000000001/7/256",
+  "assetUrl": "",
+  "assetUrlObject": {},
+  "pluginUrl": "",
+  "pluginUrlObject": {},
+  "unityPackageUrl": "",
+  "unityPackageUrlObject": {},
+  "unityPackages": [
+    {
+      "assetUrl": "https://api.vrchat.cloud/api/1/file/file_00000000-0000-4000-8000-000000000002/135/variant/security?v=1795688287",
+      "assetVersion": 4,
+      "created_at": "2026-11-26T10:17:45.788Z",
+      "id": "unp_00000000-0000-4000-8000-000000000001",
+      "platform": "android",
+      "scanStatus": "passed",
+      "unitySortNumber": 20220322000,
+      "unityVersion": "2022.3.22f1",
+      "variant": "security",
+      "worldSignature": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    },
+    {
+      "assetUrl": "https://api.vrchat.cloud/api/1/file/file_00000000-0000-4000-8000-000000000002/135/file",
+      "assetVersion": 4,
+      "created_at": "2026-11-26T10:17:45.788Z",
+      "id": "unp_00000000-0000-4000-8000-000000000001",
+      "platform": "android",
+      "unitySortNumber": 20220322000,
+      "unityVersion": "2022.3.22f1",
+      "worldSignature": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    },
+    {
+      "assetUrl": "https://api.vrchat.cloud/api/1/file/file_00000000-0000-4000-8000-000000000003/100/variant/security?v=1795688496",
+      "assetVersion": 4,
+      "created_at": "2026-11-26T10:21:21.821Z",
+      "id": "unp_00000000-0000-4000-8000-000000000002",
+      "platform": "ios",
+      "scanStatus": "passed",
+      "unitySortNumber": 20220322000,
+      "unityVersion": "2022.3.22f1",
+      "variant": "security",
+      "worldSignature": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    },
+    {
+      "assetUrl": "https://api.vrchat.cloud/api/1/file/file_00000000-0000-4000-8000-000000000003/100/file",
+      "assetVersion": 4,
+      "created_at": "2026-11-26T10:21:21.821Z",
+      "id": "unp_00000000-0000-4000-8000-000000000002",
+      "platform": "ios",
+      "unitySortNumber": 20220322000,
+      "unityVersion": "2022.3.22f1",
+      "worldSignature": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    },
+    {
+      "assetUrl": "https://api.vrchat.cloud/api/1/file/file_00000000-0000-4000-8000-000000000004/180/variant/security?v=1795688041",
+      "assetVersion": 4,
+      "created_at": "2026-11-26T10:13:45.912Z",
+      "id": "unp_00000000-0000-4000-8000-000000000003",
+      "platform": "standalonewindows",
+      "scanStatus": "passed",
+      "unitySortNumber": 20220322000,
+      "unityVersion": "2022.3.22f1",
+      "variant": "security",
+      "worldSignature": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    },
+    {
+      "assetUrl": "https://api.vrchat.cloud/api/1/file/file_00000000-0000-4000-8000-000000000004/180/file",
+      "assetVersion": 4,
+      "created_at": "2026-11-26T10:13:45.912Z",
+      "id": "unp_00000000-0000-4000-8000-000000000003",
+      "platform": "standalonewindows",
+      "unitySortNumber": 20220322000,
+      "unityVersion": "2022.3.22f1",
+      "worldSignature": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    }
+  ],
+  "version": 475,
+  "favorites": 3242,
+  "created_at": "2026-10-24T03:51:07.720Z",
+  "updated_at": "2026-11-26T10:21:21.918Z",
+  "publicationDate": "2026-11-01T02:27:16.479Z",
+  "labsPublicationDate": "2026-10-31T11:59:44.952Z",
+  "visits": 1031605,
+  "popularity": 7,
+  "heat": 7,
+  "publicOccupants": 224,
+  "privateOccupants": 354,
+  "occupants": 578,
+  "instances": [
+    [
+      "11721~group(grp_00000000-0000-4000-8000-000000000001)~groupAccessType(public)~ageGate~region(use)",
+      29,
+      {}
+    ],
+    [
+      "01535~group(grp_00000000-0000-4000-8000-000000000002)~groupAccessType(public)~region(us)",
+      29,
+      {}
+    ],
+    [
+      "61835~group(grp_00000000-0000-4000-8000-000000000002)~groupAccessType(public)~region(jp)",
+      25,
+      {}
+    ],
+    [
+      "66349~group(grp_00000000-0000-4000-8000-000000000003)~groupAccessType(public)~region(use)",
+      2,
+      {}
+    ],
+    [
+      "79505~group(grp_00000000-0000-4000-8000-000000000004)~groupAccessType(public)~ageGate~region(us)",
+      1,
+      {}
+    ],
+    [
+      "72034~region(us)",
+      4,
+      {
+        "zh-CN": 1
+      }
+    ],
+    [
+      "01279~region(jp)",
+      20,
+      {}
+    ],
+    [
+      "11262~region(us)",
+      1,
+      {}
+    ]
+  ],
+  "featured": false,
+  "organization": "vrchat",
+  "previewYoutubeId": null,
+  "$isLabs": false,
+  "authorIconUrl": "https://api.vrchat.cloud/api/1/image/file_00000000-0000-4000-8000-000000000005/1/256",
+  "isHypeTrainEligible": true,
+  "slimInstances": [
+    {
+      "gameServerVersion": null,
+      "instanceId": "11721~group(grp_00000000-0000-4000-8000-000000000001)~groupAccessType(public)~ageGate~region(use)",
+      "languageRatio": {},
+      "n_users": 29
+    },
+    {
+      "gameServerVersion": null,
+      "instanceId": "01535~group(grp_00000000-0000-4000-8000-000000000002)~groupAccessType(public)~region(us)",
+      "languageRatio": {},
+      "n_users": 29
+    },
+    {
+      "gameServerVersion": null,
+      "instanceId": "61835~group(grp_00000000-0000-4000-8000-000000000002)~groupAccessType(public)~region(jp)",
+      "languageRatio": {},
+      "n_users": 25
+    },
+    {
+      "gameServerVersion": null,
+      "instanceId": "66349~group(grp_00000000-0000-4000-8000-000000000003)~groupAccessType(public)~region(use)",
+      "languageRatio": {},
+      "n_users": 2
+    },
+    {
+      "gameServerVersion": null,
+      "instanceId": "79505~group(grp_00000000-0000-4000-8000-000000000004)~groupAccessType(public)~ageGate~region(us)",
+      "languageRatio": {},
+      "n_users": 1
+    },
+    {
+      "instanceId": "72034~region(us)",
+      "languageRatio": {
+        "zh-CN": 1
+      },
+      "n_users": 4
+    },
+    {
+      "gameServerVersion": null,
+      "instanceId": "01279~region(jp)",
+      "languageRatio": {},
+      "n_users": 20
+    },
+    {
+      "gameServerVersion": null,
+      "instanceId": "11262~region(us)",
+      "languageRatio": {},
+      "n_users": 1
+    }
+  ],
+  "storeId": "esto_00000000-0000-4000-8000-000000000001",
+  "supportedPlatforms": [
+    "standalonewindows",
+    "android",
+    "ios"
+  ],
+  "udonProducts": [],
+  "urlList": []
+}

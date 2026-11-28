@@ -1,0 +1,359 @@
+import { convertFileSrc } from "@tauri-apps/api/core";
+import { useEffect, useState } from "react";
+
+import { openExternal, picturesForWorld } from "../api";
+import { formatCount, formatWhen, instanceLaunchUrl, platformLabel, youtubeUrl } from "../format";
+import type { Picture, World, WorldPictures } from "../types";
+import { Thumb } from "./Thumb";
+import { TagField } from "./TagField";
+import { TagName } from "./TagName";
+
+const WORLD_PICTURE_LIMIT = 16;
+
+type Props = {
+  world: World | null;
+  busy: boolean;
+  onFavorite: (id: string, favorited: boolean) => void;
+  onRefresh: (id: string) => void;
+  onDelete: (id: string) => void;
+  onTags: (id: string, tags: string[]) => void;
+  onFilterTag: (tag: string, shift: boolean) => void;
+  onFilterAuthor: () => void;
+  onOpenPicture?: (path: string) => void;
+  onOpenWorldGallery?: (worldId: string) => void;
+  closing?: boolean;
+  onExited?: () => void;
+};
+
+export function WorldDrawer({
+  world,
+  busy,
+  onFavorite,
+  onRefresh,
+  onDelete,
+  onTags,
+  onFilterTag,
+  onFilterAuthor,
+  onOpenPicture,
+  onOpenWorldGallery,
+  closing = false,
+  onExited,
+}: Props) {
+  const [copied, setCopied] = useState(false);
+  const [confirmRemove, setConfirmRemove] = useState(false);
+  const [worldPictures, setWorldPictures] = useState<WorldPictures>({ total: 0, pictures: [] });
+
+  useEffect(() => {
+    setCopied(false);
+    setConfirmRemove(false);
+  }, [world?.id]);
+
+  useEffect(() => {
+    if (!world) {
+      setWorldPictures({ total: 0, pictures: [] });
+      return;
+    }
+    const id = world.id;
+    let cancelled = false;
+    picturesForWorld(id, WORLD_PICTURE_LIMIT)
+      .then((result) => {
+        if (!cancelled) {
+          setWorldPictures(result);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setWorldPictures({ total: 0, pictures: [] });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [world?.id]);
+
+  if (!world) {
+    return (
+      <aside className="drawer empty-drawer">
+        <p>Select a world to see its details.</p>
+      </aside>
+    );
+  }
+
+  const video = youtubeUrl(world.previewYoutubeId);
+  const title = world.name || world.id;
+
+  async function copyId() {
+    try {
+      await navigator.clipboard.writeText(world!.id);
+      setCopied(true);
+    } catch {
+      setCopied(false);
+    }
+  }
+
+  return (
+    <aside
+      className={closing ? "drawer closing" : "drawer"}
+      onAnimationEnd={(event) => {
+        if (event.target !== event.currentTarget || event.animationName !== "drawer-out") {
+          return;
+        }
+        onExited?.();
+      }}
+    >
+      <div className="drawer-hero">
+        <Thumb world={world} large />
+        <h2>{title}</h2>
+        {world.authorName || world.authorId ? (
+          <button type="button" className="muted author-link" onClick={onFilterAuthor}>
+            {world.authorName || world.authorId}
+          </button>
+        ) : (
+          <p className="muted">Unknown author</p>
+        )}
+      </div>
+
+      <div className="action-row">
+        <button
+          type="button"
+          className={world.favorited ? "primary" : "secondary"}
+          aria-pressed={world.favorited}
+          disabled={busy}
+          onClick={() => onFavorite(world.id, !world.favorited)}
+        >
+          {world.favorited ? "Favorited" : "Favorite"}
+        </button>
+        <button type="button" className="secondary" onClick={() => void copyId()}>
+          {copied ? "Copied" : "Copy ID"}
+        </button>
+        <button type="button" className="secondary" disabled={busy} onClick={() => onRefresh(world.id)}>
+          Refresh
+        </button>
+        <button
+          type="button"
+          className="primary"
+          onClick={() => void openExternal(instanceLaunchUrl(world.id))}
+        >
+          Open In-Game
+        </button>
+      </div>
+
+      {world.fetchError ? <p className="banner">{world.fetchError}</p> : null}
+
+      {worldPictures.pictures.length > 0 ? (
+        <WorldPicturesStrip
+          pictures={worldPictures.pictures}
+          total={worldPictures.total}
+          onOpenPicture={onOpenPicture}
+          onOpenWorldGallery={
+            onOpenWorldGallery
+              ? () => onOpenWorldGallery(world.id)
+              : undefined
+          }
+        />
+      ) : null}
+
+      <section className="tag-editor">
+        <h3>Tags</h3>
+        <TagField
+          key={world.id}
+          tags={world.userTags}
+          busy={busy}
+          onChange={(next) => onTags(world.id, next)}
+          onActivate={onFilterTag}
+        />
+      </section>
+
+      <section>
+        <h3>Description</h3>
+        <p className="description">{world.description || "No description cached."}</p>
+      </section>
+
+      <dl className="facts">
+        <div>
+          <dt>Platforms</dt>
+          <dd>{world.platforms.length ? world.platforms.map(platformLabel).join(", ") : "Unknown"}</dd>
+        </div>
+        <div>
+          <dt>Visibility</dt>
+          <dd>{world.releaseStatus || "Unknown"}</dd>
+        </div>
+        <div>
+          <dt>Capacity</dt>
+          <dd>{capacityText(world)}</dd>
+        </div>
+        <div>
+          <dt>Visits</dt>
+          <dd>{formatCount(world.visits)}</dd>
+        </div>
+        <div>
+          <dt>Favorites</dt>
+          <dd>{formatCount(world.apiFavoriteCount)}</dd>
+        </div>
+        <div>
+          <dt>Added</dt>
+          <dd>{formatWhen(world.addedAt)}</dd>
+        </div>
+        <div>
+          <dt>Created</dt>
+          <dd>{formatWhen(world.createdAt)}</dd>
+        </div>
+        <div>
+          <dt>Labs published</dt>
+          <dd>{formatWhen(world.labsPublicationDate)}</dd>
+        </div>
+        <div>
+          <dt>Published</dt>
+          <dd>{formatWhen(world.publicationDate)}</dd>
+        </div>
+        <div>
+          <dt>Updated</dt>
+          <dd>{formatWhen(world.updatedAt)}</dd>
+        </div>
+        <div>
+          <dt>Last refresh</dt>
+          <dd>{formatWhen(world.lastRefreshedAt)}</dd>
+        </div>
+        <div>
+          <dt>World ID</dt>
+          <dd className="mono">{world.id}</dd>
+        </div>
+        <div>
+          <dt>Author ID</dt>
+          <dd className="mono">{world.authorId || "Unknown"}</dd>
+        </div>
+      </dl>
+
+      <section className="api-tags-section">
+        {world.apiTags.length === 0 ? (
+          <p className="muted">None cached.</p>
+        ) : (
+          <div className="tag-pills">
+            {world.apiTags.map((tag) => (
+              <button
+                type="button"
+                className="tag-pill api"
+                key={tag}
+                aria-label={tag}
+                onClick={(event) => onFilterTag(tag, event.shiftKey)}
+              >
+                <TagName name={tag} />
+              </button>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {video ? (
+        <button type="button" className="secondary wide" onClick={() => void openExternal(video)}>
+          YouTube preview
+        </button>
+      ) : null}
+
+      <button
+        type="button"
+        className="danger"
+        disabled={busy}
+        onClick={() => {
+          if (!confirmRemove) {
+            setConfirmRemove(true);
+            return;
+          }
+          onDelete(world.id);
+        }}
+      >
+        {confirmRemove ? "Confirm remove" : "Remove from library"}
+      </button>
+    </aside>
+  );
+}
+
+function WorldPicturesStrip({
+  pictures,
+  total,
+  onOpenPicture,
+  onOpenWorldGallery,
+}: {
+  pictures: Picture[];
+  total: number;
+  onOpenPicture?: (path: string) => void;
+  onOpenWorldGallery?: () => void;
+}) {
+  function open(path: string) {
+    if (onOpenPicture) {
+      onOpenPicture(path);
+    }
+  }
+
+  const count = total.toLocaleString();
+
+  return (
+    <section className="world-pictures">
+      <h3>
+        {onOpenWorldGallery ? (
+          <button
+            type="button"
+            className="world-pictures-link"
+            onClick={onOpenWorldGallery}
+          >
+            Pictures <span className="muted">· {count}</span>
+          </button>
+        ) : (
+          <>
+            Pictures <span className="muted">· {count}</span>
+          </>
+        )}
+      </h3>
+      <div className="world-shot-strip">
+        {pictures.map((picture) => (
+          <WorldShot key={picture.path} picture={picture} onOpen={() => open(picture.path)} />
+        ))}
+      </div>
+    </section>
+  );
+}
+
+function WorldShot({ picture, onOpen }: { picture: Picture; onOpen: () => void }) {
+  const [failed, setFailed] = useState(false);
+  const aspect = `${picture.width || 16} / ${picture.height || 10}`;
+  const title = picture.worldName || picture.fileName;
+  return (
+    <button
+      type="button"
+      className="world-shot"
+      data-picture-path={picture.path}
+      style={{ aspectRatio: aspect }}
+      title={title}
+      aria-label={title}
+      onClick={onOpen}
+    >
+      {failed ? (
+        <span className="thumb fill placeholder" aria-hidden="true">
+          {(title || "?").slice(0, 1).toUpperCase()}
+        </span>
+      ) : (
+        <img
+          className="thumb fill"
+          alt=""
+          src={convertFileSrc(picture.path)}
+          loading="lazy"
+          decoding="async"
+          onError={() => setFailed(true)}
+        />
+      )}
+    </button>
+  );
+}
+
+function capacityText(world: World): string {
+  if (world.capacity == null && world.recommendedCapacity == null) {
+    return "Unknown";
+  }
+  if (world.capacity != null && world.recommendedCapacity != null) {
+    return `${world.capacity} (recommended ${world.recommendedCapacity})`;
+  }
+  if (world.capacity != null) {
+    return String(world.capacity);
+  }
+  return `Recommended ${world.recommendedCapacity}`;
+}

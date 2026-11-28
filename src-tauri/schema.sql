@@ -1,0 +1,109 @@
+CREATE TABLE IF NOT EXISTS worlds (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    author_id TEXT NOT NULL DEFAULT '',
+    author_name TEXT NOT NULL DEFAULT '',
+    capacity INTEGER,
+    recommended_capacity INTEGER,
+    release_status TEXT NOT NULL DEFAULT '',
+    image_url TEXT NOT NULL DEFAULT '',
+    thumbnail_image_url TEXT NOT NULL DEFAULT '',
+    thumbnail_path TEXT,
+    created_at TEXT,
+    updated_at TEXT,
+    publication_date TEXT,
+    labs_publication_date TEXT,
+    visits INTEGER,
+    api_favorite_count INTEGER,
+    preview_youtube_id TEXT,
+    platforms TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(platforms)),
+    added_at TEXT NOT NULL,
+    last_refreshed_at TEXT,
+    favorited INTEGER NOT NULL DEFAULT 0 CHECK (favorited IN (0, 1)),
+    fetch_error TEXT,
+    last_visited_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS tags (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL COLLATE NOCASE UNIQUE
+);
+
+CREATE TABLE IF NOT EXISTS world_tags (
+    world_id TEXT NOT NULL REFERENCES worlds(id) ON DELETE CASCADE,
+    tag_id INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+    source TEXT NOT NULL CHECK (source IN ('user', 'api')),
+    PRIMARY KEY (world_id, tag_id, source)
+);
+
+CREATE INDEX IF NOT EXISTS idx_world_tags_tag ON world_tags(tag_id);
+CREATE INDEX IF NOT EXISTS idx_worlds_added ON worlds(added_at);
+CREATE INDEX IF NOT EXISTS idx_worlds_favorited ON worlds(favorited);
+CREATE INDEX IF NOT EXISTS idx_worlds_visited ON worlds(last_visited_at);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS worlds_fts USING fts5(
+    name,
+    description,
+    author_name,
+    content='worlds',
+    content_rowid='rowid'
+);
+
+CREATE TRIGGER IF NOT EXISTS worlds_ai AFTER INSERT ON worlds BEGIN
+    INSERT INTO worlds_fts(rowid, name, description, author_name)
+    VALUES (new.rowid, new.name, new.description, new.author_name);
+END;
+
+CREATE TRIGGER IF NOT EXISTS worlds_ad AFTER DELETE ON worlds BEGIN
+    INSERT INTO worlds_fts(worlds_fts, rowid, name, description, author_name)
+    VALUES ('delete', old.rowid, old.name, old.description, old.author_name);
+END;
+
+CREATE TRIGGER IF NOT EXISTS worlds_au AFTER UPDATE ON worlds BEGIN
+    INSERT INTO worlds_fts(worlds_fts, rowid, name, description, author_name)
+    VALUES ('delete', old.rowid, old.name, old.description, old.author_name);
+    INSERT INTO worlds_fts(rowid, name, description, author_name)
+    VALUES (new.rowid, new.name, new.description, new.author_name);
+END;
+
+CREATE TABLE IF NOT EXISTS saved_filters (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+    query TEXT NOT NULL DEFAULT '',
+    tags TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(tags)),
+    platforms TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(platforms)),
+    release_statuses TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(release_statuses)),
+    favorited_only INTEGER NOT NULL DEFAULT 0 CHECK (favorited_only IN (0, 1)),
+    sort TEXT NOT NULL DEFAULT 'added',
+    author_id TEXT NOT NULL DEFAULT '',
+    author_name TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS pictures (
+    path TEXT PRIMARY KEY,
+    file_name TEXT NOT NULL,
+    file_size INTEGER NOT NULL,
+    modified_at INTEGER NOT NULL,
+    taken_at TEXT,
+    width INTEGER,
+    height INTEGER,
+    world_id TEXT NOT NULL DEFAULT '',
+    world_name TEXT NOT NULL DEFAULT '',
+    author_id TEXT NOT NULL DEFAULT '',
+    author_name TEXT NOT NULL DEFAULT '',
+    instance_id TEXT NOT NULL DEFAULT '',
+    note TEXT NOT NULL DEFAULT '',
+    players TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(players)),
+    search_text TEXT NOT NULL DEFAULT '',
+    indexed_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_pictures_taken ON pictures(taken_at);
+CREATE INDEX IF NOT EXISTS idx_pictures_world_name ON pictures(world_name);
+
+CREATE TABLE IF NOT EXISTS log_offsets (
+    path TEXT PRIMARY KEY,
+    position INTEGER NOT NULL
+);

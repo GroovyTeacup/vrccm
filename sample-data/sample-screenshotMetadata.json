@@ -1,0 +1,99 @@
+{
+    "application": "VRCX",
+    "version": 1,
+    "author": {
+        "id": "usr_00000000-0000-4000-8000-0000000000a1",
+        "displayName": "SampleUser"
+    },
+    "world": {
+        "name": "Sample World",
+        "id": "wrld_00000000-0000-4000-8000-000000000001",
+        "instanceId": "wrld_00000000-0000-4000-8000-000000000001:71852~group(grp_00000000-0000-4000-8000-000000000001)~groupAccessType(members)~ageGate~region(us)"
+    },
+    "players": [
+        {
+            "id": "usr_00000000-0000-4000-8000-0000000000a3",
+            "displayName": "Player01"
+        },
+        {
+            "id": "usr_00000000-0000-4000-8000-0000000000a4",
+            "displayName": "Player02"
+        },
+        {
+            "id": "usr_00000000-0000-4000-8000-0000000000a5",
+            "displayName": "Player03"
+        },
+        {
+            "id": "usr_00000000-0000-4000-8000-0000000000a6",
+            "displayName": "Player04"
+        },
+        {
+            "id": "usr_00000000-0000-4000-8000-0000000000a7",
+            "displayName": "Player05"
+        },
+        {
+            "id": "usr_00000000-0000-4000-8000-0000000000a8",
+            "displayName": "Player06"
+        },
+        {
+            "id": "usr_00000000-0000-4000-8000-0000000000a9",
+            "displayName": "Player07"
+        },
+        {
+            "id": "usr_00000000-0000-4000-8000-0000000000aa",
+            "displayName": "Player08"
+        },
+        {
+            "id": "usr_00000000-0000-4000-8000-0000000000ab",
+            "displayName": "Player09"
+        },
+        {
+            "id": "usr_00000000-0000-4000-8000-0000000000ac",
+            "displayName": "Player10"
+        },
+        {
+            "id": "usr_00000000-0000-4000-8000-0000000000ad",
+            "displayName": "Player11"
+        },
+        {
+            "id": "usr_00000000-0000-4000-8000-0000000000ae",
+            "displayName": "Player12"
+        },
+        {
+            "id": "usr_00000000-0000-4000-8000-0000000000af",
+            "displayName": "Player13"
+        },
+        {
+            "id": "usr_00000000-0000-4000-8000-0000000000b0",
+            "displayName": "Player14"
+        },
+        {
+            "id": "usr_00000000-0000-4000-8000-0000000000b1",
+            "displayName": "Player15"
+        },
+        {
+            "id": "usr_00000000-0000-4000-8000-0000000000b2",
+            "displayName": "Player16"
+        },
+        {
+            "id": "usr_00000000-0000-4000-8000-0000000000a1",
+            "displayName": "SampleUser"
+        },
+        {
+            "id": "usr_00000000-0000-4000-8000-0000000000b3",
+            "displayName": "Player17"
+        },
+        {
+            "id": "usr_00000000-0000-4000-8000-0000000000b4",
+            "displayName": "Player18"
+        },
+        {
+            "id": "usr_00000000-0000-4000-8000-0000000000b5",
+            "displayName": "Player19"
+        },
+        {
+            "id": "usr_00000000-0000-4000-8000-0000000000b6",
+            "displayName": "Player20"
+        }
+    ]
+}

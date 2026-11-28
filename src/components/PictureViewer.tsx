@@ -1,0 +1,509 @@
+import { convertFileSrc } from "@tauri-apps/api/core";
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
+
+import { worldAdd, worldGet } from "../api";
+import type { Picture, PictureDetail, PicturePlayer, World } from "../types";
+import { Thumb } from "./Thumb";
+
+const PLAYER_FILTER_AT = 12;
+
+type Props = {
+  summary: Picture;
+  pictures: Picture[];
+  detail: PictureDetail | null;
+  error: string | null;
+  onSelect: (path: string) => void;
+  onClose: () => void;
+  onOpenWorld: (id: string) => void;
+  onWorldAdded: () => void;
+  detailsPinned: boolean;
+  onToggleDetails: () => void;
+};
+
+export function PictureViewer({
+  summary,
+  pictures,
+  detail,
+  error,
+  onSelect,
+  onClose,
+  onOpenWorld,
+  onWorldAdded,
+  detailsPinned,
+  onToggleDetails,
+}: Props) {
+  const stageRef = useRef<HTMLDivElement>(null);
+  const columnRef = useRef<HTMLDivElement>(null);
+  const [frameCount, setFrameCount] = useState(5);
+  const [failed, setFailed] = useState(false);
+  const [playerFilter, setPlayerFilter] = useState("");
+  const [copyState, setCopyState] = useState<"idle" | "copying" | "copied" | "failed">("idle");
+  const extra = detail && detail.path === summary.path ? detail : null;
+  const title = summary.worldName || summary.fileName || "Picture";
+  const ratio = summary.width && summary.height ? summary.width / summary.height : 16 / 9;
+  const aspect = summary.width && summary.height ? `${summary.width} / ${summary.height}` : "16 / 9";
+  const players = extra?.players ?? [];
+  const needle = playerFilter.trim().toLowerCase();
+  const shownPlayers = needle
+    ? players.filter(
+        (player) =>
+          player.displayName.toLowerCase().includes(needle) || player.id.toLowerCase().includes(needle),
+      )
+    : players;
+  useEffect(() => {
+    stageRef.current?.focus();
+  }, []);
+
+  useEffect(() => {
+    setFailed(false);
+    setPlayerFilter("");
+    setCopyState("idle");
+  }, [summary.path]);
+
+  const nearby = windowAround(pictures, summary.path, frameCount);
+
+  useLayoutEffect(() => {
+    const node = columnRef.current;
+    if (!node) {
+      return;
+    }
+    const fit = () => {
+      const width = node.clientWidth;
+      if (width <= 0) {
+        return;
+      }
+      const gap = 8;
+      const frame = 128;
+      let count = Math.floor((width + gap) / (frame + gap));
+      if (count % 2 === 0) {
+        count -= 1;
+      }
+      count = Math.min(15, Math.max(1, count));
+      setFrameCount((current) => (current === count ? current : count));
+    };
+    fit();
+    const observer = new ResizeObserver(fit);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, []);
+
+  async function copyImage() {
+    setCopyState("copying");
+    try {
+      const response = await fetch(convertFileSrc(summary.path));
+      if (!response.ok) {
+        throw new Error("copy failed");
+      }
+      const blob = await response.blob();
+      const type = blob.type || "image/png";
+      await navigator.clipboard.write([new ClipboardItem({ [type]: blob })]);
+      setCopyState("copied");
+    } catch {
+      setCopyState("failed");
+    }
+  }
+
+  return (
+    <div
+      className={detailsPinned ? "picture-stage pinned" : "picture-stage"}
+      role="dialog"
+      aria-modal="true"
+      aria-label={title}
+      tabIndex={-1}
+      ref={stageRef}
+    >
+      <button type="button" className="picture-close" aria-label="Close" onClick={onClose}>
+        <span aria-hidden="true">×</span>
+      </button>
+      <div className="picture-main">
+      <div className="picture-column" ref={columnRef}>
+        <div
+          className="picture-stack"
+          style={{ "--picture-ratio": ratio, "--picture-extra": "56px" } as CSSProperties}
+        >
+          <div className="picture-hero-wrap">
+            {failed ? (
+              <div className="picture-fallback picture-hero" style={{ aspectRatio: aspect }}>
+                {(title || "?").slice(0, 1).toUpperCase()}
+              </div>
+            ) : (
+              <img
+                className="picture-hero"
+                alt=""
+                style={{ aspectRatio: aspect }}
+                src={convertFileSrc(summary.path)}
+                decoding="async"
+                onError={() => setFailed(true)}
+              />
+            )}
+          </div>
+          <PictureCaption summary={summary} extra={extra} title={title} />
+        </div>
+      </div>
+      {nearby.length > 1 ? (
+        <nav className="picture-nearby" aria-label="Nearby pictures" onClick={(event) => event.stopPropagation()}>
+          {nearby.map((picture) => {
+            const current = picture.path === summary.path;
+            const label = picture.worldName || picture.fileName;
+            return (
+              <button
+                key={picture.path}
+                type="button"
+                className={current ? "nearby-frame current" : "nearby-frame"}
+                aria-current={current ? "true" : undefined}
+                aria-label={label}
+                title={label}
+                onClick={() => onSelect(picture.path)}
+              >
+                <NearbyFrame path={picture.path} />
+              </button>
+            );
+          })}
+        </nav>
+      ) : null}
+      </div>
+      <div
+        className={detailsPinned ? "picture-details pinned" : "picture-details"}
+        onClick={(event) => event.stopPropagation()}
+      >
+        <button type="button" className="picture-edge" aria-label="Details" aria-controls="picture-detail-panel">
+          <span className="picture-edge-label">Details</span>
+          <span className="picture-edge-mark" />
+        </button>
+        <aside id="picture-detail-panel" className="drawer picture-drawer">
+        <div className="picture-heading">
+          <div className="picture-heading-copy">
+            <h2>{title}</h2>
+            {summary.authorName ? <p>{summary.authorName}</p> : null}
+          </div>
+          <button
+            type="button"
+            className={detailsPinned ? "secondary picture-dock on" : "secondary picture-dock"}
+            aria-pressed={detailsPinned}
+            onClick={onToggleDetails}
+          >
+            {detailsPinned ? "Unpin" : "Pin"}
+          </button>
+        </div>
+        {error ? <p className="banner">{error}</p> : null}
+        <dl className="facts">
+          {summary.takenAt ? (
+            <div>
+              <dt>Taken</dt>
+              <dd>{formatTaken(summary.takenAt)}</dd>
+            </div>
+          ) : null}
+          {summary.width != null && summary.height != null ? (
+            <div>
+              <dt>Resolution</dt>
+              <dd>
+                {summary.width.toLocaleString()}×{summary.height.toLocaleString()}
+              </dd>
+            </div>
+          ) : null}
+          {extra ? (
+            <div>
+              <dt>Size</dt>
+              <dd>{formatBytes(extra.fileSize)}</dd>
+            </div>
+          ) : null}
+          <div>
+            <dt>File</dt>
+            <dd>{summary.fileName}</dd>
+          </div>
+          {extra?.instanceId ? (
+            <div>
+              <dt>Instance</dt>
+              <dd className="mono">{extra.instanceId}</dd>
+            </div>
+          ) : null}
+          {extra?.note ? (
+            <div>
+              <dt>Note</dt>
+              <dd className="picture-note">{extra.note}</dd>
+            </div>
+          ) : null}
+        </dl>
+        {extra && players.length > 0 ? (
+          <PlayerList
+            players={players}
+            shown={shownPlayers}
+            filter={playerFilter}
+            filtering={needle.length > 0}
+            onFilter={setPlayerFilter}
+          />
+        ) : null}
+        <button
+          type="button"
+          className="secondary wide picture-copy"
+          disabled={copyState === "copying"}
+          onClick={() => void copyImage()}
+        >
+          {copyLabel(copyState)}
+        </button>
+        {summary.worldId ? (
+          <PictureWorld
+            id={summary.worldId}
+            name={summary.worldName}
+            author={summary.authorName}
+            onOpen={onOpenWorld}
+            onAdded={onWorldAdded}
+          />
+        ) : null}
+        </aside>
+      </div>
+    </div>
+  );
+}
+
+function PictureWorld({
+  id,
+  name,
+  author,
+  onOpen,
+  onAdded,
+}: {
+  id: string;
+  name: string;
+  author: string;
+  onOpen: (id: string) => void;
+  onAdded: () => void;
+}) {
+  const [world, setWorld] = useState<World | null>(null);
+  const [missing, setMissing] = useState(false);
+  const [adding, setAdding] = useState(false);
+  const [addError, setAddError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    setWorld(null);
+    setMissing(false);
+    setAdding(false);
+    setAddError(null);
+    worldGet(id).then(
+      (next) => {
+        if (!cancelled) {
+          setWorld(next);
+        }
+      },
+      () => {
+        if (!cancelled) {
+          setMissing(true);
+        }
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [id]);
+
+  async function add() {
+    if (adding) {
+      return;
+    }
+    setAdding(true);
+    setAddError(null);
+    try {
+      const outcome = await worldAdd(id);
+      setWorld(outcome.world);
+      setMissing(false);
+      onAdded();
+      if (!outcome.ok && outcome.message) {
+        setAddError(outcome.message);
+      }
+    } catch (reason) {
+      setAddError(messageOf(reason));
+    } finally {
+      setAdding(false);
+    }
+  }
+
+  const title = world?.name || name || id;
+  const by = world?.authorName || author;
+  const body = (
+    <>
+      {world ? (
+        <Thumb world={world} />
+      ) : (
+        <span className="thumb placeholder">{(title || "?").slice(0, 1).toUpperCase()}</span>
+      )}
+      <span className="picture-world-copy">
+        <span className="picture-meta-name">{title}</span>
+        <span className="picture-meta-sub">{missing ? "Not in the library" : by}</span>
+        {addError ? <span className="picture-world-error">{addError}</span> : null}
+      </span>
+    </>
+  );
+  if (!world) {
+    return (
+      <div className="picture-world-card">
+        {body}
+        {missing ? (
+          <button
+            type="button"
+            className="secondary picture-world-add"
+            disabled={adding}
+            aria-label="Add to library"
+            onClick={() => void add()}
+          >
+            {adding ? "Adding…" : "Add"}
+          </button>
+        ) : null}
+      </div>
+    );
+  }
+  return (
+    <button type="button" className="picture-world-card" onClick={() => onOpen(world.id)}>
+      {body}
+    </button>
+  );
+}
+
+function windowAround(pictures: Picture[], path: string, count: number): Picture[] {
+  if (count < 2) {
+    return [];
+  }
+  const index = pictures.findIndex((picture) => picture.path === path);
+  if (index < 0) {
+    return [];
+  }
+  const size = Math.min(count, pictures.length);
+  const start = Math.max(0, Math.min(index - Math.floor(size / 2), pictures.length - size));
+  return pictures.slice(start, start + size);
+}
+
+function PictureCaption({
+  summary,
+  extra,
+  title,
+}: {
+  summary: Picture;
+  extra: PictureDetail | null;
+  title: string;
+}) {
+  const resolution =
+    summary.width != null && summary.height != null
+      ? `${summary.width.toLocaleString()}×${summary.height.toLocaleString()}`
+      : null;
+  const size = extra ? formatBytes(extra.fileSize) : null;
+  if (!title && !summary.authorName && !resolution && !size) {
+    return null;
+  }
+  return (
+    <div className="picture-meta">
+      <div className="picture-meta-side">
+        <span className="picture-meta-name">{title}</span>
+        {summary.authorName ? <span className="picture-meta-sub">{summary.authorName}</span> : null}
+      </div>
+      {resolution || size ? (
+        <div className="picture-meta-side end">
+          {resolution ? <span className="picture-meta-name">{resolution}</span> : null}
+          {size ? <span className="picture-meta-sub">{size}</span> : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function NearbyFrame({ path }: { path: string }) {
+  const [failed, setFailed] = useState(false);
+  if (failed) {
+    return <span className="nearby-fallback" />;
+  }
+  return <img alt="" src={convertFileSrc(path)} decoding="async" draggable={false} onError={() => setFailed(true)} />;
+}
+
+function PlayerList({
+  players,
+  shown,
+  filter,
+  filtering,
+  onFilter,
+}: {
+  players: PicturePlayer[];
+  shown: PicturePlayer[];
+  filter: string;
+  filtering: boolean;
+  onFilter: (value: string) => void;
+}) {
+  const count = filtering ? `${shown.length} of ${players.length}` : String(players.length);
+  return (
+    <section className="picture-players">
+      <h3>
+        Players <span className="muted">{count}</span>
+      </h3>
+      {players.length > PLAYER_FILTER_AT ? (
+        <input
+          value={filter}
+          placeholder="Filter players"
+          aria-label="Filter players"
+          onChange={(event) => onFilter(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Escape" && filter) {
+              event.preventDefault();
+              event.stopPropagation();
+              onFilter("");
+            }
+          }}
+        />
+      ) : null}
+      {shown.length === 0 ? (
+        <p className="muted">No players match.</p>
+      ) : (
+        <div className="player-pills">
+          {shown.map((player, index) => (
+            <span className="player-pill" key={`${player.id}:${player.displayName}:${index}`}>
+              {player.displayName || player.id}
+            </span>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
+
+function copyLabel(state: "idle" | "copying" | "copied" | "failed"): string {
+  if (state === "copying") {
+    return "Copying…";
+  }
+  if (state === "copied") {
+    return "Copied";
+  }
+  if (state === "failed") {
+    return "Couldn't copy";
+  }
+  return "Copy image";
+}
+
+function formatTaken(value: string): string {
+  const [date, time] = value.split("T");
+  if (!time) {
+    return date;
+  }
+  return `${date} ${time.slice(0, 8)}`;
+}
+
+function formatBytes(size: number): string {
+  if (size < 1024) {
+    return `${size} B`;
+  }
+  const units = ["KB", "MB", "GB"];
+  let value = size / 1024;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  const digits = value >= 100 ? 0 : value >= 10 ? 1 : 2;
+  return `${value.toFixed(digits)} ${units[unit]}`;
+}
+
+function messageOf(reason: unknown): string {
+  if (typeof reason === "string") {
+    return reason;
+  }
+  if (reason instanceof Error) {
+    return reason.message;
+  }
+  return "Couldn't add that world.";
+}
