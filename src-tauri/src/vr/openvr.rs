@@ -16,13 +16,23 @@
 //!
 //! ## The FnTable trap
 //!
-//! `VR_GetGenericInterface("FnTable:IVROverlay_028")` returns a pointer to
+//! `VR_GetGenericInterface("FnTable:IVROverlay_027")` returns a pointer to
 //! `VR_IVROverlay_FnTable`, which is a **plain struct of function pointers** —
-//! not a C++ object. There is no destructor slot and no virtual-base preamble,
-//! so index 0 is `FindOverlay`. Hand-counting these indices produced nine wrong
-//! out of eleven; every constant below was extracted mechanically from
-//! `openvr_capi.h` in the `openvr_sys_bindings` crate. Do not adjust them by
-//! reasoning about vtable layout — regenerate them from the header.
+//! not a C++ object. Two consequences, both of which bit during development:
+//!
+//! 1. There is no destructor slot and no virtual-base preamble, so index 0 is
+//!    `FindOverlay`. Every constant below was extracted mechanically from
+//!    `openvr_capi.h`; regenerate them from the header rather than reasoning
+//!    about vtable layout.
+//! 2. The entries are **free functions, not methods**. The table pointer is
+//!    *not* a `this` argument. Passing it as one shifts every parameter by a
+//!    register: `CreateOverlay` reports success while writing nothing, and
+//!    `SetOverlayRaw` dereferences a null pixel buffer. Call each slot with only
+//!    the method's declared parameters.
+//!
+//! The interface version must match the header the indices came from. The
+//! indices below are `IVROverlay_027`; asking for `_028` returns a table with
+//! methods inserted mid-struct, which silently shifts every later index.
 //!
 //! ## Threading
 //!
@@ -64,17 +74,10 @@ mod overlay_index {
     pub const SET_OVERLAY_RAW: usize = 60;
 }
 
-/// `VR_IVRSystem_FnTable` index, from `openvr_capi.h`.
-mod system_index {
-    pub const GET_TRACKED_DEVICE_INDEX_FOR_CONTROLLER_ROLE: usize = 17;
-}
-
 /// `VROverlayInputMethod::Mouse`
 const OVERLAY_INPUT_METHOD_MOUSE: i32 = 1;
-/// `ETrackedControllerRole::LeftHand`
-const CONTROLLER_ROLE_LEFT: i32 = 1;
-/// `k_unTrackedDeviceIndexInvalid`
-const TRACKED_DEVICE_INDEX_INVALID: u32 = u32::MAX;
+/// The HMD is always tracked device 0.
+const HMD_DEVICE_INDEX: u32 = 0;
 
 /// How the overlay is doing. Reported to the UI so "the overlay isn't showing"
 /// has a visible reason instead of being a mystery.
@@ -312,9 +315,11 @@ impl Runtime {
         }
 
         let mut overlay_error: i32 = 0;
-        // SAFETY: the interface name is the documented v0.2.8 table.
+        // SAFETY: the interface name must match the header the indices were
+        // derived from. Asking for a newer version risks a table with methods
+        // inserted mid-struct, which silently shifts every later index.
         let overlay = unsafe {
-            let name = cstr("FnTable:IVROverlay_028");
+            let name = cstr("FnTable:IVROverlay_027");
             (self.generic)(name.as_ptr() as *const c_char, &mut overlay_error)
         };
         if overlay.is_null() {
@@ -325,23 +330,15 @@ impl Runtime {
             });
         }
 
-        let mut system_error: i32 = 0;
-        // SAFETY: as above, with the documented v0.2.2 table.
-        let system = unsafe {
-            let name = cstr("FnTable:IVRSystem_022");
-            (self.generic)(name.as_ptr() as *const c_char, &mut system_error)
-        };
-
         let key = cstr("vrccm.receipt");
         let label = cstr("VRCCM Receipt");
         let mut handle: u64 = 0;
         // SAFETY: `overlay` is a valid IVROverlay FnTable and slot 1 is
         // CreateOverlay(char*, char*, VROverlayHandle_t*).
         let created = unsafe {
-            let create: unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char, *mut u64) -> i32 =
+            let create: unsafe extern "C" fn(*const c_char, *const c_char, *mut u64) -> i32 =
                 slot(overlay, overlay_index::CREATE_OVERLAY);
             create(
-                overlay,
                 key.as_ptr() as *const c_char,
                 label.as_ptr() as *const c_char,
                 &mut handle,
@@ -354,19 +351,27 @@ impl Runtime {
                 detail: format!("CreateOverlay failed with error {created}."),
             });
         }
+        // A zero handle with a zero error code means the arguments landed in the
+        // wrong registers, which is how the old table-pointer bug showed itself.
+        if handle == 0 {
+            // SAFETY: init succeeded and we own no overlay yet.
+            unsafe { (self.shutdown)() };
+            return Err(Status::Failed {
+                detail: "CreateOverlay returned no handle.".into(),
+            });
+        }
 
         // Mouse input so the laser can interact with the panel in milestone 3.
         // SAFETY: slot 48 is SetOverlayInputMethod(handle, VROverlayInputMethod).
         unsafe {
-            let set_input: unsafe extern "C" fn(*mut c_void, u64, i32) -> i32 =
+            let set_input: unsafe extern "C" fn(u64, i32) -> i32 =
                 slot(overlay, overlay_index::SET_OVERLAY_INPUT_METHOD);
-            set_input(overlay, handle, OVERLAY_INPUT_METHOD_MOUSE);
+            set_input(handle, OVERLAY_INPUT_METHOD_MOUSE);
         }
 
         Ok(Session {
             runtime: Arc::clone(self),
             overlay,
-            system,
             handle,
         })
     }
@@ -378,6 +383,10 @@ impl Runtime {
 ///
 /// `table` must be a valid `FnTable` pointer returned by `VR_GetGenericInterface`,
 /// and `index` must be the documented slot for the signature being transmuted to.
+///
+/// The FnTable is a struct of *free* C functions: the table pointer is not a
+/// `this` argument and must not be passed as one. Every signature below starts
+/// with the method's real first parameter, never the table.
 unsafe fn slot<F>(table: *mut c_void, index: usize) -> F {
     let fields = table as *const *const c_void;
     let address = *fields.add(index);
@@ -459,7 +468,6 @@ struct Session {
     /// interface pointer below is dereferenced.
     runtime: Arc<Runtime>,
     overlay: *mut c_void,
-    system: *mut c_void,
     handle: u64,
 }
 
@@ -470,14 +478,14 @@ unsafe impl Send for Session {}
 impl Session {
     /// Upload a BGRA panel and show it.
     fn upload(&mut self, width: u32, height: u32, bytes: &[u8]) -> Result<(), String> {
+        log::debug!("overlay upload {width}x{height} ({} bytes)", bytes.len());
         // SAFETY: `overlay` is a live FnTable; slot 60 is
         // SetOverlayRaw(handle, void*, uint32, uint32, uint32). The buffer is
         // valid for `width * height * 4` bytes by the caller's contract.
         let result = unsafe {
-            let set_raw: unsafe extern "C" fn(*mut c_void, u64, *const c_void, u32, u32, u32) -> i32 =
+            let set_raw: unsafe extern "C" fn(u64, *const c_void, u32, u32, u32) -> i32 =
                 slot(self.overlay, overlay_index::SET_OVERLAY_RAW);
             set_raw(
-                self.overlay,
                 self.handle,
                 bytes.as_ptr() as *const c_void,
                 width,
@@ -493,9 +501,9 @@ impl Session {
 
         // SAFETY: slot 41 is ShowOverlay(handle).
         let shown = unsafe {
-            let show: unsafe extern "C" fn(*mut c_void, u64) -> i32 =
+            let show: unsafe extern "C" fn(u64) -> i32 =
                 slot(self.overlay, overlay_index::SHOW_OVERLAY);
-            show(self.overlay, self.handle)
+            show(self.handle)
         };
         if shown != 0 {
             return Err(format!("ShowOverlay failed with error {shown}."));
@@ -509,9 +517,9 @@ impl Session {
         // length without filling the view.
         // SAFETY: slot 21 is SetOverlayWidthInMeters(handle, float).
         let sized = unsafe {
-            let set_width: unsafe extern "C" fn(*mut c_void, u64, f32) -> i32 =
+            let set_width: unsafe extern "C" fn(u64, f32) -> i32 =
                 slot(self.overlay, overlay_index::SET_OVERLAY_WIDTH_IN_METERS);
-            set_width(self.overlay, self.handle, 1.6)
+            set_width(self.handle, 1.6)
         };
         if sized != 0 {
             return Err(format!(
@@ -519,38 +527,30 @@ impl Session {
             ));
         }
 
-        // Pin to the left controller so the panel is definitely in view without
-        // guessing at room coordinates. If no controller is tracked, leave the
-        // transform alone rather than failing the whole upload.
-        if self.system.is_null() {
-            return Ok(());
-        }
-        // SAFETY: slot 17 is GetTrackedDeviceIndexForControllerRole(role).
-        let controller = unsafe {
-            let role: unsafe extern "C" fn(*mut c_void, i32) -> u32 =
-                slot(self.system, system_index::GET_TRACKED_DEVICE_INDEX_FOR_CONTROLLER_ROLE);
-            role(self.system, CONTROLLER_ROLE_LEFT)
-        };
-        if controller == TRACKED_DEVICE_INDEX_INVALID {
-            return Ok(());
-        }
-
-        // Identity rotation, offset forward and up from the controller. The last
-        // column of an HmdMatrix34_t is the translation, in metres.
+        // Anchor to the headset at a fixed distance in front of the eyes. This
+        // is the standard, reliable placement: the panel is guaranteed to be in
+        // view the moment it is shown, regardless of whether controllers are
+        // tracked or where the user is standing in the play space. A controller
+        // pin is a later refinement, not a first-milestone requirement.
+        //
+        // -Z is forward in HMD space, so translation -1.5 m puts the panel a
+        // metre and a half in front of the face with identity rotation (the
+        // overlay's visible face points back at the wearer).
         let transform: HmdMatrix34 = [
             [1.0, 0.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0, 0.20],
-            [0.0, 0.0, 1.0, -0.30],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, -1.5],
         ];
         // SAFETY: slot 34 is
         // SetOverlayTransformTrackedDeviceRelative(handle, device, HmdMatrix34_t*).
+        // Device 0 is the HMD.
         let placed = unsafe {
-            let set_transform: unsafe extern "C" fn(*mut c_void, u64, u32, *const HmdMatrix34) -> i32 =
+            let set_transform: unsafe extern "C" fn(u64, u32, *const HmdMatrix34) -> i32 =
                 slot(
                     self.overlay,
                     overlay_index::SET_OVERLAY_TRANSFORM_TRACKED_DEVICE_RELATIVE,
                 );
-            set_transform(self.overlay, self.handle, controller, &transform)
+            set_transform(self.handle, HMD_DEVICE_INDEX, &transform)
         };
         if placed != 0 {
             return Err(format!(
@@ -563,9 +563,9 @@ impl Session {
     fn hide(&self) {
         // SAFETY: slot 42 is HideOverlay(handle).
         unsafe {
-            let hide: unsafe extern "C" fn(*mut c_void, u64) -> i32 =
+            let hide: unsafe extern "C" fn(u64) -> i32 =
                 slot(self.overlay, overlay_index::HIDE_OVERLAY);
-            hide(self.overlay, self.handle);
+            hide(self.handle);
         }
     }
 }
@@ -575,9 +575,9 @@ impl Drop for Session {
         self.hide();
         // SAFETY: slot 2 is DestroyOverlay(handle).
         unsafe {
-            let destroy: unsafe extern "C" fn(*mut c_void, u64) -> i32 =
+            let destroy: unsafe extern "C" fn(u64) -> i32 =
                 slot(self.overlay, overlay_index::DESTROY_OVERLAY);
-            destroy(self.overlay, self.handle);
+            destroy(self.handle);
         }
         // SAFETY: init succeeded for this session, and this is the same thread
         // that called it. `runtime` outlives this call because it is only
@@ -689,7 +689,11 @@ fn run(receiver: Receiver<Command>) {
                     active.hide();
                 }
             }
-            Some(Command::Shutdown) | None => break,
+            Some(Command::Shutdown) => break,
+            // Only a timeout tick produces `None`, and that tick's job was to
+            // retry the session — which just succeeded. Breaking here would
+            // tear down a session the moment it connected, so keep going.
+            None => continue,
         }
     }
 

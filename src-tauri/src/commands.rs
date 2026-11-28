@@ -822,7 +822,23 @@ pub fn vr_receipt_preview(
     state: State<AppState>,
     path: Option<String>,
 ) -> Result<vr::ReceiptPreview, String> {
-    let connection = lock_db(&state)?;
+    // The UI only shows "Couldn't render", so every failure is logged with its
+    // reason here. Without this a bad path, an unreadable PNG and a rejected
+    // overlay all look identical from inside the headset.
+    log::debug!("vr_receipt_preview requested for {path:?}");
+    let result = vr_receipt_preview_inner(&state, path);
+    if let Err(reason) = &result {
+        log::error!("vr_receipt_preview failed: {reason}");
+    }
+    result
+}
+
+#[cfg(feature = "vr")]
+fn vr_receipt_preview_inner(
+    state: &AppState,
+    path: Option<String>,
+) -> Result<vr::ReceiptPreview, String> {
+    let connection = lock_db(state)?;
 
     let detail = match path {
         Some(path) => pictures::get(&connection, &path)?
@@ -852,6 +868,15 @@ pub fn vr_receipt_preview(
     vr::write_preview(&receipt, Some(photo), &out)?;
 
     let overlay = vr::openvr::publish(&receipt, Some(photo)).is_some();
+    if !overlay {
+        log::warn!(
+            "receipt rendered to {} but no headset accepted it: {:?}",
+            out.display(),
+            vr::openvr::status()
+        );
+    } else {
+        log::info!("receipt pushed to the overlay for {:?}", detail.path);
+    }
 
     Ok(vr::ReceiptPreview {
         png: out.to_string_lossy().to_string(),
