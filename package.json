@@ -7,7 +7,14 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "dev:bridge": "node scripts/dev-bridge.mjs",
+    "dev:ui": "node scripts/dev-bridge.mjs --ui-only",
+    "dev:status": "node scripts/dev-bridge.mjs --status",
+    "dev:up": "node scripts/dev-up.mjs",
+    "dev:down": "node scripts/dev-stop.mjs",
+    "check:all": "node scripts/check.mjs",
+    "inspect": "node scripts/inspect.mjs"
   },
   "dependencies": {
     "@tanstack/react-virtual": "^3.13.12",

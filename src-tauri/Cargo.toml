@@ -30,6 +30,10 @@ rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", features = ["protocol-asset", "tray-icon"] }
+# Dev-only: a loopback HTTP bridge so a normal browser can drive the real
+# commands. Optional and never enabled by default, so release builds cannot
+# expose it.
+tiny_http = { version = "0.12", optional = true }
 tauri-plugin-log = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-single-instance = "2"
@@ -40,6 +44,10 @@ url = "2"
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
+# Serves the command surface over loopback HTTP so the frontend can be opened in
+# an ordinary browser (and driven by browser tooling) instead of only inside the
+# WebView2 window. Dev only: off by default, and `devbridge` never implies `vr`.
+devbridge = ["dep:tiny_http"]
 # Renders the SteamVR overlay panel and submits it to OpenVR. The OpenVR runtime
 # is loaded dynamically at runtime, so this feature adds no C++ build step.
 vr = ["dep:fontdue", "dep:tiny-skia", "dep:libloading"]

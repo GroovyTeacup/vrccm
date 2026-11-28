@@ -1,6 +1,8 @@
 mod api;
 mod commands;
 mod db;
+#[cfg(feature = "devbridge")]
+mod devbridge;
 mod import;
 mod logging;
 mod pictures;
@@ -131,6 +133,8 @@ pub fn run() {
                 }
             });
             watcher::spawn(app.handle().clone());
+            #[cfg(feature = "devbridge")]
+            devbridge::spawn(app.handle().clone());
             #[cfg(feature = "vr")]
             {
                 vr::openvr::spawn();

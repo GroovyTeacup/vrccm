@@ -1,0 +1,9 @@
+# Build settings that apply to every build, so they never differ between
+# shells. Setting the linker through `RUSTFLAGS` in the environment works too,
+# but a differing `RUSTFLAGS` invalidates the whole dependency cache, which
+# turns a one-file change into a full rebuild.
+#
+# `rust-lld` ships with the toolchain, so nothing extra is installed. It links
+# this crate in about half the time of the default MSVC linker.
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld.exe"
