@@ -121,6 +121,11 @@ textarea {
 .danger {
   color: var(--danger);
   border-color: #5a3030;
+}
+
+/* The drawer's delete is the full-width action; in the selection bar the same
+   class must stay an inline button, or it eats the whole row. */
+.drawer .danger {
   width: 100%;
 }
 
@@ -1196,11 +1201,12 @@ button.row-author:focus-visible {
   border-color: color-mix(in srgb, var(--accent) 70%, transparent);
 }
 
+/* Own row above the library controls, so the actions never compete with the
+   sort / layout / size cluster for width. */
 .selection-bar {
   display: flex;
   align-items: center;
   gap: 10px;
-  flex: 1;
   min-width: 0;
   flex-wrap: wrap;
 }
@@ -1240,11 +1246,19 @@ button.row-author:focus-visible {
   flex: 0 0 auto;
 }
 
-/* The bar is a flex row inside `.list-meta`; without this the action buttons
-   shrink below their text width and wrap onto two lines. */
+/* The bar is a flex row; without `nowrap` the action labels wrap onto a second
+   line once the tag area grows. */
 .selection-actions button {
   flex: 0 0 auto;
   white-space: nowrap;
+}
+
+/* Matches the rest of the library chrome (the bar no longer lives inside
+   `.list-meta`, so it does not inherit that rule). */
+.selection-bar button {
+  min-height: 32px;
+  height: 32px;
+  padding: 0 10px;
 }
 
 .selection-progress {

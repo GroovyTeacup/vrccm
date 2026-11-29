@@ -1051,23 +1051,24 @@ export function WorldsView({
             ) : null}
           </div>
         ) : null}
+        {selection.active ? (
+          <SelectionBar
+            count={selection.selected.size}
+            tags={selectionTags}
+            busy={bulkBusy}
+            progress={refreshProgress}
+            onAddTag={(tag) => void bulkSetTags([tag], [])}
+            onRemoveTag={(tag) => void bulkSetTags([], [tag])}
+            onRefresh={() => void bulkRefresh()}
+            onCopyIds={() => void bulkCopyIds()}
+            onRemove={() => void bulkRemove()}
+            onClear={() => selection.clear()}
+          />
+        ) : null}
         <div className="list-meta">
-          {selection.active ? (
-            <SelectionBar
-              count={selection.selected.size}
-              tags={selectionTags}
-              busy={bulkBusy}
-              progress={refreshProgress}
-              onAddTag={(tag) => void bulkSetTags([tag], [])}
-              onRemoveTag={(tag) => void bulkSetTags([], [tag])}
-              onRefresh={() => void bulkRefresh()}
-              onCopyIds={() => void bulkCopyIds()}
-              onRemove={() => void bulkRemove()}
-              onClear={() => selection.clear()}
-            />
-          ) : (
-            <span>{loadedOnce ? countLabel : "Loading library…"}</span>
-          )}
+          {/* The bar carries its own count, so the plain one steps aside. The row
+              itself stays so the sort controls do not jump when selecting. */}
+          <span>{selection.active ? null : loadedOnce ? countLabel : "Loading library…"}</span>
           <div className="meta-side">
             {notice ? <span className="notice">{notice}</span> : null}
             <label className="sort">
