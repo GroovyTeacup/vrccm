@@ -17,6 +17,7 @@ Thumbs.db
 
 # Local agent state, not part of the project
 .cursor/hooks/state/
+.cursor/
 
 # Kept local: agent conventions, not shipped with the app
 AGENTS.md
