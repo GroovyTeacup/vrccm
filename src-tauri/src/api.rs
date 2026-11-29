@@ -176,6 +176,74 @@ impl VrchatClient {
         Ok(path)
     }
 
+    /// POST /api/1/prints — upload a screenshot to the VRChat gallery.
+    ///
+    /// VRChat takes the PNG as a multipart `image` field with a required
+    /// `timestamp`; `note`, `worldId` and `worldName` are optional. Returns the
+    /// new print id, which is the only handle the API gives back.
+    pub async fn upload_print(
+        &self,
+        image: &Path,
+        timestamp: &str,
+        note: &str,
+        world_id: &str,
+        world_name: &str,
+        cookies: &Cookies,
+    ) -> Result<String, FetchError> {
+        let bytes = std::fs::read(image)
+            .map_err(|error| FetchError::Other(format!("Could not read that picture: {error}")))?;
+        let file_name = image
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| "screenshot.png".to_string());
+
+        let ready = self
+            .execute(|http| {
+                // Built per attempt, because the form owns its parts.
+                let part = reqwest::multipart::Part::bytes(bytes.clone())
+                    .file_name(file_name.clone())
+                    .mime_str("image/png")
+                    .unwrap_or_else(|_| {
+                        reqwest::multipart::Part::bytes(bytes.clone()).file_name(file_name.clone())
+                    });
+                let mut form = reqwest::multipart::Form::new()
+                    .part("image", part)
+                    .text("timestamp", timestamp.to_string());
+                if !note.is_empty() {
+                    form = form.text("note", note.to_string());
+                }
+                if !world_id.is_empty() {
+                    form = form.text("worldId", world_id.to_string());
+                }
+                if !world_name.is_empty() {
+                    form = form.text("worldName", world_name.to_string());
+                }
+                let mut request = http
+                    .post("https://api.vrchat.cloud/api/1/prints")
+                    .header("Accept", "application/json")
+                    .multipart(form);
+                let header = cookie_header(cookies);
+                if !header.is_empty() {
+                    request = request.header(COOKIE, header);
+                }
+                request
+            })
+            .await?;
+
+        let text = ready
+            .response
+            .text()
+            .await
+            .map_err(|error| FetchError::Other(format!("Could not read the VRChat response: {error}")))?;
+        let parsed: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|_| FetchError::Other("VRChat returned a response VRCCM could not read.".into()))?;
+        Ok(parsed
+            .get("id")
+            .and_then(|value| value.as_str())
+            .unwrap_or_default()
+            .to_string())
+    }
+
     async fn execute<'a, F>(&'a self, build: F) -> Result<ReadyResponse<'a>, FetchError>
     where
         F: Fn(&reqwest::Client) -> reqwest::RequestBuilder,

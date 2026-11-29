@@ -2245,6 +2245,23 @@ button.picture-world-card:hover {
   margin-top: auto;
 }
 
+/* The secondary file actions: three compact buttons sharing one row. */
+.picture-actions {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.picture-actions button {
+  min-height: 32px;
+  height: 32px;
+  padding: 0 8px;
+  font-size: 12.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 @keyframes import-pulse {
   50% {
     opacity: 0.4;

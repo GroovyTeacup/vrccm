@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1359,6 +1359,83 @@ fn decode_text(compression: u8, data: &[u8]) -> Option<String> {
     }
 }
 
+/// Text chunks this app is allowed to remove: VRChat's own JSON description and
+/// the Adobe XMP block VRCX writes. Anything else in the file belongs to another
+/// tool and is left alone.
+const STRIPPABLE_KEYWORDS: &[&str] = &["Description", "XML:com.adobe.xmp"];
+
+/// Remove VRChat/VRCX metadata from a PNG, in place.
+///
+/// The image data is copied byte for byte; only the matching text chunks are
+/// dropped, so the pixels and every other chunk survive. Returns whether
+/// anything was actually removed. Non-PNG files are rejected rather than
+/// guessed at.
+pub fn strip_metadata(path: &Path) -> Result<bool, String> {
+    let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+    let stripped = strip_png_metadata(&bytes)?;
+    let Some(next) = stripped else {
+        return Ok(false);
+    };
+    // Write beside the original and rename, so an interrupted write cannot leave
+    // a half-written screenshot behind.
+    let temporary = path.with_extension("png.strip");
+    std::fs::write(&temporary, &next).map_err(|error| error.to_string())?;
+    std::fs::rename(&temporary, path).map_err(|error| {
+        let _ = std::fs::remove_file(&temporary);
+        error.to_string()
+    })?;
+    Ok(true)
+}
+
+/// The pure half of `strip_metadata`, so it can be tested without touching disk.
+fn strip_png_metadata(bytes: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    if !bytes.starts_with(PNG_SIGNATURE) {
+        return Err("Only PNG pictures can have their metadata removed.".into());
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    out.extend_from_slice(PNG_SIGNATURE);
+    let mut offset = PNG_SIGNATURE.len();
+    let mut removed = false;
+    loop {
+        // A chunk is length, type, data, CRC.
+        if offset + 8 > bytes.len() {
+            return Err("That PNG ends before its final chunk.".into());
+        }
+        let length = u32::from_be_bytes(
+            bytes[offset..offset + 4]
+                .try_into()
+                .map_err(|_| "That PNG has a broken chunk header.".to_string())?,
+        ) as usize;
+        let end = offset + 12 + length;
+        if end > bytes.len() {
+            return Err("That PNG has a chunk that runs past the end of the file.".into());
+        }
+        let kind = &bytes[offset + 4..offset + 8];
+        let data = &bytes[offset + 8..offset + 8 + length];
+        let drop = matches!(kind, b"tEXt" | b"iTXt" | b"zTXt")
+            && data
+                .split(|byte| *byte == 0)
+                .next()
+                .map(|keyword| {
+                    let keyword = String::from_utf8_lossy(keyword);
+                    STRIPPABLE_KEYWORDS
+                        .iter()
+                        .any(|known| keyword.eq_ignore_ascii_case(known))
+                })
+                .unwrap_or(false);
+        if drop {
+            removed = true;
+        } else {
+            out.extend_from_slice(&bytes[offset..end]);
+        }
+        offset = end;
+        if kind == b"IEND" {
+            break;
+        }
+    }
+    Ok(if removed { Some(out) } else { None })
+}
+
 fn unix_millis(time: SystemTime) -> i64 {
     time.duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis() as i64)
@@ -1395,8 +1472,7 @@ mod tests {
     }
 
     #[test]
-    fn png_reader_stops_before_idat() {
-        let mut png = Vec::from(PNG_SIGNATURE);
+    fn png_reader_stops_before_idat() {        let mut png = Vec::from(PNG_SIGNATURE);
         let mut ihdr = [0u8; 13];
         ihdr[0..4].copy_from_slice(&1u32.to_be_bytes());
         ihdr[4..8].copy_from_slice(&2u32.to_be_bytes());
@@ -1721,5 +1797,53 @@ mod tests {
         assert_eq!(resolve_screenshot_path(&logged), Some(renamed.clone()));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn png_with(text_chunks: &[(&str, &str)]) -> Vec<u8> {
+        let mut png = Vec::from(PNG_SIGNATURE);
+        let mut ihdr = [0u8; 13];
+        ihdr[0..4].copy_from_slice(&1u32.to_be_bytes());
+        ihdr[4..8].copy_from_slice(&2u32.to_be_bytes());
+        push_chunk(&mut png, b"IHDR", &ihdr);
+        for (keyword, text) in text_chunks {
+            let mut data = keyword.as_bytes().to_vec();
+            data.push(0);
+            data.extend_from_slice(text.as_bytes());
+            push_chunk(&mut png, b"tEXt", &data);
+        }
+        push_chunk(&mut png, b"IDAT", &[1, 2, 3, 4]);
+        push_chunk(&mut png, b"IEND", &[]);
+        png
+    }
+
+    #[test]
+    fn strip_removes_only_vrchat_and_vrcx_chunks() {
+        let png = png_with(&[
+            ("Description", "{\"application\":\"VRCX\"}"),
+            ("XML:com.adobe.xmp", "<x:xmpmeta/>"),
+            ("Software", "GIMP"),
+        ]);
+
+        let stripped = strip_png_metadata(&png).unwrap().expect("something was removed");
+        let bits = read_png_chunks(std::io::Cursor::new(stripped.clone()));
+        let keywords: Vec<String> = bits.texts.iter().map(|(key, _)| key.clone()).collect();
+
+        // The two VRChat/VRCX chunks are gone; the unrelated one survives.
+        assert_eq!(keywords, vec!["Software".to_string()]);
+        // The image itself is untouched.
+        assert!(stripped.windows(4).any(|window| window == [1, 2, 3, 4]));
+        assert_eq!(bits.width, Some(1));
+        assert_eq!(bits.height, Some(2));
+    }
+
+    #[test]
+    fn strip_reports_nothing_to_do_when_clean() {
+        let png = png_with(&[("Software", "GIMP")]);
+        assert!(strip_png_metadata(&png).unwrap().is_none());
+    }
+
+    #[test]
+    fn strip_refuses_files_that_are_not_png() {
+        assert!(strip_png_metadata(b"not a png at all").is_err());
     }
 }

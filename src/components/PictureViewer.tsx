@@ -1,7 +1,7 @@
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 
-import { capabilities, openFile, vrReceiptPreview, worldAdd, worldGet } from "../api";
+import { capabilities, openFile, pictureStripMetadata, pictureUpload, revealFile, vrReceiptPreview, worldAdd, worldGet } from "../api";
 import type { Picture, PictureDetail, PicturePlayer, World } from "../types";
 import { Thumb } from "./Thumb";
 
@@ -16,6 +16,8 @@ type Props = {
   onClose: () => void;
   onOpenWorld: (id: string) => void;
   onWorldAdded: () => void;
+  /** Re-read this picture after its file changed on disk. */
+  onMetadataStripped: () => void;
   detailsPinned: boolean;
   onToggleDetails: () => void;
 };
@@ -29,6 +31,7 @@ export function PictureViewer({
   onClose,
   onOpenWorld,
   onWorldAdded,
+  onMetadataStripped,
   detailsPinned,
   onToggleDetails,
 }: Props) {
@@ -38,6 +41,9 @@ export function PictureViewer({
   const [failed, setFailed] = useState(false);
   const [playerFilter, setPlayerFilter] = useState("");
   const [copyState, setCopyState] = useState<"idle" | "copying" | "copied" | "failed">("idle");
+  const [stripState, setStripState] = useState<"idle" | "armed" | "working" | "done" | "failed">("idle");
+  const [uploadState, setUploadState] = useState<"idle" | "working" | "done" | "failed">("idle");
+  const [revealState, setRevealState] = useState<"idle" | "failed">("idle");
   const [vrState, setVrState] = useState<"idle" | "working" | "rendered" | "shown" | "failed">("idle");
   // Hidden until the build confirms it has the renderer. Without this the button
   // appears in every build and fails with "Couldn't render" when the `vr` feature
@@ -48,6 +54,7 @@ export function PictureViewer({
   const ratio = summary.width && summary.height ? summary.width / summary.height : 16 / 9;
   const aspect = summary.width && summary.height ? `${summary.width} / ${summary.height}` : "16 / 9";
   const players = extra?.players ?? [];
+  const isPng = summary.path.toLowerCase().endsWith(".png");
   const needle = playerFilter.trim().toLowerCase();
   const shownPlayers = needle
     ? players.filter(
@@ -84,6 +91,9 @@ export function PictureViewer({
     setPlayerFilter("");
     setCopyState("idle");
     setVrState("idle");
+    setStripState("idle");
+    setUploadState("idle");
+    setRevealState("idle");
   }, [summary.path]);
 
   const nearby = windowAround(pictures, summary.path, frameCount);
@@ -154,6 +164,56 @@ export function PictureViewer({
       // Not surfaced in the UI, but recorded: the log is the place to find out
       // why, and this is the class of error that used to vanish entirely.
       console.error("VR receipt render failed", reason);
+    }
+  }
+
+  async function revealInFolder() {
+    setRevealState("idle");
+    try {
+      await revealFile(summary.path);
+    } catch (reason) {
+      setRevealState("failed");
+      console.error("reveal failed", reason);
+    }
+  }
+
+  /**
+   * Strip VRChat's metadata from the PNG, two presses.
+   *
+   * The file is rewritten in place, so it arms first rather than acting on one
+   * click. `onMetadataStripped` lets the gallery re-read the picture, because
+   * the world and author it was showing came from the chunks just removed.
+   */
+  async function stripMetadata() {
+    if (stripState === "idle") {
+      setStripState("armed");
+      return;
+    }
+    if (stripState !== "armed") {
+      return;
+    }
+    setStripState("working");
+    try {
+      await pictureStripMetadata(summary.path);
+      setStripState("done");
+      onMetadataStripped();
+    } catch (reason) {
+      setStripState("failed");
+      console.error("strip metadata failed", reason);
+    }
+  }
+
+  async function uploadToGallery() {
+    if (uploadState === "working" || uploadState === "done") {
+      return;
+    }
+    setUploadState("working");
+    try {
+      await pictureUpload(summary.path);
+      setUploadState("done");
+    } catch (reason) {
+      setUploadState("failed");
+      console.error("gallery upload failed", reason);
     }
   }
 
@@ -295,6 +355,36 @@ export function PictureViewer({
         >
           {copyLabel(copyState)}
         </button>
+        <div className="picture-actions">
+          <button
+            type="button"
+            className="secondary"
+            title={revealState === "failed" ? "Could not open Explorer" : "Show this file in Explorer"}
+            onClick={() => void revealInFolder()}
+          >
+            {revealState === "failed" ? "Couldn't open" : "Show in folder"}
+          </button>
+          <button
+            type="button"
+            className={stripState === "armed" ? "danger" : "secondary"}
+            disabled={stripState === "working" || stripState === "done"}
+            title="Remove the VRChat metadata chunks from this PNG"
+            onClick={() => void stripMetadata()}
+          >
+            {stripLabel(stripState)}
+          </button>
+          {isPng ? (
+            <button
+              type="button"
+              className="secondary"
+              disabled={uploadState === "working" || uploadState === "done"}
+              title="Upload this picture to your VRChat gallery"
+              onClick={() => void uploadToGallery()}
+            >
+              {uploadLabel(uploadState)}
+            </button>
+          ) : null}
+        </div>
         {vrReady ? (
           <button
             type="button"
@@ -538,6 +628,35 @@ function copyLabel(state: "idle" | "copying" | "copied" | "failed"): string {
     return "Couldn't copy";
   }
   return "Copy image";
+}
+
+function stripLabel(state: "idle" | "armed" | "working" | "done" | "failed"): string {
+  if (state === "armed") {
+    return "Delete metadata?";
+  }
+  if (state === "working") {
+    return "Deleting…";
+  }
+  if (state === "done") {
+    return "Metadata removed";
+  }
+  if (state === "failed") {
+    return "Couldn't delete";
+  }
+  return "Delete metadata";
+}
+
+function uploadLabel(state: "idle" | "working" | "done" | "failed"): string {
+  if (state === "working") {
+    return "Uploading…";
+  }
+  if (state === "done") {
+    return "Uploaded";
+  }
+  if (state === "failed") {
+    return "Couldn't upload";
+  }
+  return "Upload to gallery";
 }
 
 function vrLabel(state: "idle" | "working" | "rendered" | "shown" | "failed"): string {

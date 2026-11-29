@@ -133,6 +133,8 @@ export function PicturesView({
   const picturesRef = useRef<Picture[]>([]);
   const [detail, setDetail] = useState<PictureDetail | null>(null);
   const [detailError, setDetailError] = useState<string | null>(null);
+  // Bumped when a picture's file changed on disk, so the detail refetches.
+  const [detailTick, setDetailTick] = useState(0);
   openPathRef.current = openPath;
   picturesRef.current = pictures;
 
@@ -373,7 +375,7 @@ export function PicturesView({
     return () => {
       cancelled = true;
     };
-  }, [openPath]);
+  }, [openPath, detailTick]);
 
   useEffect(() => {
     if (openPath && loadedOnce && !pictures.some((picture) => picture.path === openPath)) {
@@ -759,6 +761,7 @@ export function PicturesView({
           onClose={closePicture}
           onOpenWorld={onOpenWorld}
           onWorldAdded={onWorldAdded}
+          onMetadataStripped={() => setDetailTick((value) => value + 1)}
           detailsPinned={detailsPinned}
           onToggleDetails={() => setDetailsPinned((value) => !value)}
         />

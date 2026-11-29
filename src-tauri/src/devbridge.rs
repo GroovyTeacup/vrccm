@@ -371,6 +371,13 @@ fn dispatch(app: &AppHandle, cmd: &str, args: &Value) -> Result<Value, String> {
             arg!(args, "includeStickers"),
         )?),
         "pictures_count" => to_value(commands::pictures_count(state)?),
+        "picture_strip_metadata" => {
+            to_value(commands::picture_strip_metadata(state, arg!(args, "path"))?)
+        }
+        "picture_upload" => to_value(tauri::async_runtime::block_on(commands::picture_upload(
+            state,
+            arg!(args, "path"),
+        ))?),
         "pictures_reindex" => to_value(tauri::async_runtime::block_on(commands::pictures_reindex(app.clone(), state))?),
         "pictures_reindex_if_empty" => to_value(tauri::async_runtime::block_on(commands::pictures_reindex_if_empty(
             app.clone(),

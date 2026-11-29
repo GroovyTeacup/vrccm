@@ -7,6 +7,8 @@
     "core:default",
     "opener:allow-open-url",
     "opener:allow-default-urls",
+    "opener:allow-open-path",
+    "opener:allow-reveal-item-in-dir",
     {
       "identifier": "opener:allow-open-url",
       "allow": [{ "url": "vrchat://*" }]

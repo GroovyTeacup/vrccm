@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { openPath, openUrl } from "@tauri-apps/plugin-opener";
+import { openPath, openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 
 import type {
   AddOutcome,
@@ -150,6 +150,21 @@ export function picturesMonths(
 
 export function picturesCount(): Promise<number> {
   return invoke("pictures_count");
+}
+
+/** Remove VRChat's metadata from a screenshot's PNG, then re-index it. */
+export function pictureStripMetadata(path: string): Promise<boolean> {
+  return invoke("picture_strip_metadata", { path });
+}
+
+/** Upload a screenshot to the VRChat gallery. Resolves to the new print id. */
+export function pictureUpload(path: string): Promise<string> {
+  return invoke("picture_upload", { path });
+}
+
+/** Show a file in Explorer with the file itself selected. */
+export function revealFile(path: string): Promise<void> {
+  return revealItemInDir(path);
 }
 
 export function picturesReindex(): Promise<IndexReport> {

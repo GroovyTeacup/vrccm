@@ -43,6 +43,10 @@ function invoke(cmd: string, args: InvokeArgs = {}, token: string): Promise<unkn
     console.info("[devbridge] open_path is native-only:", args?.path);
     return Promise.resolve(null);
   }
+  if (cmd === "plugin:opener|reveal_item_in_dir") {
+    console.info("[devbridge] reveal_item_in_dir is native-only:", args?.path);
+    return Promise.resolve(null);
+  }
 
   return fetch(`${base}/invoke`, {
     method: "POST",

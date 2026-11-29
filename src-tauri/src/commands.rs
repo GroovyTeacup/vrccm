@@ -892,6 +892,82 @@ pub fn pictures_count(state: State<AppState>) -> Result<i64, String> {
     picture_count(&state)
 }
 
+/// Remove VRChat's metadata from a screenshot's PNG, then re-index that one file.
+///
+/// The re-index matters: the cached world, author and players in the database
+/// came from the chunks that were just deleted, so leaving them would show
+/// details the file no longer contains.
+#[tauri::command]
+pub fn picture_strip_metadata(state: State<AppState>, path: String) -> Result<bool, String> {
+    let file = std::path::PathBuf::from(&path);
+    if !file.is_file() {
+        return Err("That picture is not on disk anymore.".into());
+    }
+    let stripped = pictures::strip_metadata(&file)?;
+    let folders = {
+        let config = lock_config(&state)?;
+        config.picture_folders.clone()
+    };
+    let connection = lock_db(&state)?;
+    pictures::index_path(&connection, &file, &folders)?;
+    Ok(stripped)
+}
+
+/// Upload a screenshot to the VRChat gallery.
+///
+/// Timestamp, world and note come from the indexed metadata, so the print lands
+/// in the gallery with the same caption the screenshot carries. Returns the new
+/// print id.
+#[tauri::command]
+pub async fn picture_upload(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<String, String> {
+    let (cookies, detail) = {
+        let config = lock_config(&state)?;
+        let cookies = cookies_from(&config);
+        let connection = lock_db(&state)?;
+        let detail = pictures::get(&connection, &path)?
+            .ok_or_else(|| "That picture is not in the library.".to_string())?;
+        (cookies, detail)
+    };
+    if cookies.auth.is_empty() {
+        return Err(missing_cookie_message());
+    }
+    if !path.to_ascii_lowercase().ends_with(".png") {
+        return Err("The VRChat gallery only accepts PNG pictures.".into());
+    }
+
+    let timestamp = detail
+        .taken_at
+        .clone()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| {
+            // Fall back to the file's own modification time, which is what
+            // VRChat itself uses when the metadata is missing.
+            std::fs::metadata(&path)
+                .and_then(|meta| meta.modified())
+                .map(|time| {
+                    let local: chrono::DateTime<chrono::Local> = time.into();
+                    local.format("%Y-%m-%dT%H:%M:%S").to_string()
+                })
+                .unwrap_or_else(|_| worlds::now_iso())
+        });
+
+    state
+        .client
+        .upload_print(
+            std::path::Path::new(&path),
+            &timestamp,
+            &detail.note,
+            &detail.world_id,
+            &detail.world_name,
+            &cookies,
+        )
+        .await
+        .map_err(|error| error.message())
+}
+
 #[tauri::command]
 pub async fn pictures_reindex(
     app: AppHandle,
