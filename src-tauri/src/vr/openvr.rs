@@ -10,9 +10,9 @@
 //!    OpenVR from source, which would make `cargo build --features vr` depend on
 //!    a Visual Studio install; this does not.
 //! 2. A machine without SteamVR gets a clean "unavailable" instead of a link
-//!    error. That matters here, because the headset is a Quest over Virtual
-//!    Desktop: the runtime is installed but the HMD is only attached while
-//!    streaming, so `VR_InitInternal` legitimately fails most of the time.
+//!    error. The runtime is loaded at run time, so whether SteamVR happens to be
+//!    running — and whether a headset is attached when it starts — is a runtime
+//!    question rather than a build one.
 //!
 //! ## The FnTable trap
 //!
@@ -281,8 +281,9 @@ const SYSTEM_INTERFACE: &str = "FnTable:IVRSystem_022";
 pub enum Status {
     /// No SteamVR runtime found on this machine.
     Unavailable { detail: String },
-    /// The runtime is up but no headset is attached. Normal for a Quest over
-    /// Virtual Desktop while not streaming.
+    /// The runtime is up but no headset is attached. Seen when the app starts
+    /// before SteamVR, and when SteamVR restarts underneath a running app: an
+    /// error that needs SteamVR restarted resets this back to "no session".
     WaitingForHeadset,
     /// The overlay exists and is being fed.
     Ready,
@@ -615,10 +616,11 @@ impl Runtime {
 
     /// Try to initialise OpenVR and create the overlay.
     ///
-    /// Returns `Status::WaitingForHeadset` when the runtime is up but nothing is
-    /// attached. `&self` rather than `self` so a failed attempt does not unload
-    /// the DLL: retries happen every couple of seconds, and reloading a library
-    /// that is not going to change is wasted work.
+    /// Returns `Status::WaitingForHeadset` when SteamVR was launched without a
+    /// headset attached, which is the state a retry can clear once SteamVR is
+    /// restarted with one. `&self` rather than `self` so a failed attempt does not
+    /// unload the DLL: retries happen every couple of seconds, and reloading a
+    /// library that is not going to change is wasted work.
     fn open(self: &Arc<Self>) -> Result<Session, Status> {
         let mut error: i32 = 0;
         // SAFETY: `init` is VR_InitInternal from the loaded runtime.
@@ -748,6 +750,7 @@ impl Runtime {
             lifecycle: Lifecycle::default(),
             feedback_alpha: 0.0,
             last_feedback: Feedback::None,
+            lost: false,
         })
     }
 }
@@ -1334,6 +1337,13 @@ struct Session {
     /// The last feedback state reported, so a fade-out can keep showing it
     /// without recomputing it from input it is no longer reading.
     last_feedback: Feedback,
+    /// Set when an OpenVR call fails in a way that says the runtime is gone.
+    ///
+    /// The session holds raw interface pointers, so once the compositor behind
+    /// them has died there is nothing to salvage: every later call fails too.
+    /// The run loop checks this and drops the session, which re-enters the retry
+    /// path and rebuilds it when SteamVR comes back.
+    lost: bool,
 }
 
 // The raw interface pointers are only ever touched on the VR thread that created
@@ -1341,12 +1351,27 @@ struct Session {
 unsafe impl Send for Session {}
 
 impl Session {
-    /// Upload a BGRA panel and show it.
-    /// Upload a panel and show it, without touching size or placement.
+    /// Record that the runtime behind this session is gone.
+    ///
+    /// Idempotent, and cheap enough to call from every failing FFI path. The
+    /// session is not torn down here — it holds pointers that only the thread
+    /// that created it may use — so this just flags it for the run loop, which
+    /// drops it and falls back into the retry path.
+    fn mark_lost(&mut self) {
+        if !self.lost {
+            log::warn!("the SteamVR session was lost; the overlay will reconnect when it returns");
+            self.lost = true;
+        }
+    }
+    /// Replace the panel's pixels, without touching size, placement or visibility.
     ///
     /// Kept deliberately separate from [`Self::prepare`]: re-uploading to change
     /// the feedback border must not move the panel, and re-anchoring here is
     /// exactly what made the picture jump every time the border changed.
+    ///
+    /// Showing is the caller's job. Doing it here meant a republish of a panel
+    /// that had already faded out made it visible again at zero opacity — an
+    /// invisible overlay that the run loop then polled at frame rate forever.
     fn upload(&mut self, width: u32, height: u32, bytes: &[u8]) -> Result<(), String> {
         log::debug!("overlay upload {width}x{height} ({} bytes)", bytes.len());
         // SAFETY: `overlay` is a live FnTable; slot 60 is
@@ -1364,9 +1389,17 @@ impl Session {
             )
         };
         if result != 0 {
+            self.mark_lost();
             return Err(format!("SetOverlayRaw failed with error {result}."));
         }
+        Ok(())
+    }
 
+    /// Put the panel on screen, or take it off.
+    ///
+    /// Split from the upload so that replacing pixels cannot resurrect a panel
+    /// that is not meant to be visible.
+    fn show_panel(&mut self) -> Result<(), String> {
         // SAFETY: slot 41 is ShowOverlay(handle).
         let shown = unsafe {
             let show: unsafe extern "C" fn(u64) -> i32 =
@@ -1374,6 +1407,7 @@ impl Session {
             show(self.handle)
         };
         if shown != 0 {
+            self.mark_lost();
             return Err(format!("ShowOverlay failed with error {shown}."));
         }
         Ok(())
@@ -2512,6 +2546,10 @@ fn next_home(
         self.pointer = None;
         self.trigger_down = None;
         self.holder_trigger = TriggerEdge::default();
+        // A grab is over when the panel goes away. Leaving it set made the next
+        // panel arrive believing a hand still held it, so it snapped to that
+        // hand for a frame before the release path put it back.
+        self.grabbed_by = None;
         self.pin_held = None;
         self.last_feedback = Feedback::None;
         self.lifecycle.reset();
@@ -2543,13 +2581,33 @@ impl Drop for Session {
 // The VR thread
 // ---------------------------------------------------------------------------
 
-/// How long to wait before retrying init when no headset is attached.
+/// How long to wait before retrying init.
 ///
-/// A Quest over Virtual Desktop is disconnected most of the time, so this is the
-/// common path, not an error path. A couple of seconds is fast enough that the
-/// overlay appears shortly after streaming starts, and slow enough that an idle
-/// machine is not spinning.
+/// Covers the app starting before SteamVR, and SteamVR restarting underneath it.
+/// `HmdNotFound` only comes back when SteamVR was launched without a headset, and
+/// a runtime error there requires SteamVR itself to restart, which tears this
+/// session down — so the retry is for picking the overlay back up afterwards, not
+/// for polling while a headset is merely idle. A couple of seconds is fast enough
+/// that the overlay appears shortly after SteamVR does, and slow enough that an
+/// idle machine is not spinning.
 const RETRY_INTERVAL: Duration = Duration::from_secs(2);
+
+/// How many consecutive reconnect attempts may fail before the overlay gives up.
+///
+/// A lost session is retried immediately, which is right for SteamVR restarting.
+/// A runtime that keeps dying, or a panel that will not upload, would otherwise
+/// retry forever; this bounds it so the failure is reported instead.
+const MAX_RECOVERIES: u8 = 3;
+
+/// Decide what to do after a session reports itself lost.
+///
+/// Returns the new consecutive-failure count and whether the overlay should stop
+/// rebuilding and report the failure instead. Pure, so the bound can be tested
+/// without a headset: the risk here is either giving up on a recoverable loss or
+/// retrying a broken runtime forever.
+fn after_loss(recoveries: u8) -> (u8, bool) {
+    (recoveries.saturating_add(1), recoveries >= MAX_RECOVERIES)
+}
 
 /// How often the overlay thread wakes while a panel is visible, so a grab is
 /// picked up without a noticeable lag. Only used while something is showing:
@@ -2571,21 +2629,31 @@ fn run(receiver: Receiver<Command>) {
     // What the panel is currently drawn with, so the border is only re-uploaded
     // when the state actually changes rather than every frame.
     let mut feedback = Feedback::None;
+    // Consecutive reconnect attempts that failed to put a panel back up. Reset
+    // whenever one actually appears, so a transient loss recovers immediately
+    // while a runtime that keeps dying settles instead of thrashing.
+    let mut recoveries = 0u8;
+    // Whether a panel is actually up on the overlay. Drives the polling
+    // decision, so it must reflect reality rather than intent: `pending` holds
+    // what we *want* on screen, and a panel that failed to appear leaves this
+    // false so the loop blocks on the channel instead of spinning at frame rate.
+    let mut showing = false;
 
     loop {
         // With a session and a visible panel, poll for grabs at frame rate.
         // Otherwise block on the channel, so an idle app costs nothing.
         let mut dismissed = false;
         let mut primary = false;
-        let command = match (session.as_mut(), pending.as_ref()) {
-            (Some(active), Some(_shown)) => {
+        let command = match (session.as_mut(), showing) {
+            (Some(active), true) => {
                 let (now, frame) = active.tick();
                 if now != feedback {
                     feedback = now;
                     // Only the border overlay changes, so the picture's texture
                     // is never re-uploaded and cannot flash.
                     if let Err(detail) = active.set_feedback(now) {
-                        set_status(Status::Failed { detail });
+                        log::warn!("feedback border update failed: {detail}");
+                        active.mark_lost();
                     }
                 }
                 dismissed = frame == Frame::Dismiss;
@@ -2596,15 +2664,30 @@ fn run(receiver: Receiver<Command>) {
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
-            (Some(_), None) => match receiver.recv() {
+            (Some(_), false) => match receiver.recv() {
                 Ok(command) => Some(command),
                 Err(_) => break,
             },
-            (None, _) => match receiver.recv_timeout(RETRY_INTERVAL) {
-                Ok(command) => Some(command),
-                Err(mpsc::RecvTimeoutError::Timeout) => None,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            },
+            (None, _) => {
+                // Once the reconnect budget is spent, stop polling and wait for
+                // an explicit command instead. Otherwise a runtime that is not
+                // coming back would be re-initialised every two seconds forever,
+                // and each attempt spams the log. A new screenshot still gets
+                // one attempt of its own, which is why this waits rather than
+                // shutting the thread down.
+                if recoveries >= MAX_RECOVERIES {
+                    match receiver.recv() {
+                        Ok(command) => Some(command),
+                        Err(_) => break,
+                    }
+                } else {
+                    match receiver.recv_timeout(RETRY_INTERVAL) {
+                        Ok(command) => Some(command),
+                        Err(mpsc::RecvTimeoutError::Timeout) => None,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            }
         };
 
         // A click on the panel's close button is the same as the UI hiding it:
@@ -2615,6 +2698,7 @@ fn run(receiver: Receiver<Command>) {
             }
             pending = None;
             feedback = Feedback::None;
+            showing = false;
             forget();
             log::debug!("panel dismissed from the headset");
         }
@@ -2654,37 +2738,55 @@ fn run(receiver: Receiver<Command>) {
                         // still wanted.
                         if let Some(shown) = pending.clone() {
                             if let Some(active) = session.as_mut() {
-                                if let Err(detail) = active.prepare() {
-                                    set_status(Status::Failed { detail });
-                                } else if let Err(detail) = active.prepare_border() {
-                                    log::warn!("feedback border unavailable: {detail}");
-                                } else if let Err(detail) = active.prepare_pointer() {
-                                    log::warn!("pointer decorations unavailable: {detail}");
-                                } else if let Err(detail) =
-                                    active.prepare_chrome(shown.width, shown.height, &shown.chrome)
-                                {
-                                    log::warn!("chrome layer unavailable: {detail}");
-                                } else {
-                                    // Reconnecting mid-life shows the panel again
-                                    // as if it had just arrived, from zero alpha
-                                    // so it does not pop into view.
-                                    active.lifecycle.reset();
-                                    active.lifecycle.transient = shown.transient;
-                                    active.set_alpha(0.0);
-                                    if let Err(detail) =
-                                        active.upload(shown.width, shown.height, &shown.bytes)
-                                    {
-                                        set_status(Status::Failed { detail });
-                                    } else {
-                                        active.begin_fade_in();
+                                // Same split as the `Show` arm: only the size
+                                // and the upload decide whether a panel appears.
+                                match active.prepare() {
+                                    Ok(()) => {
+                                        for (name, prepared) in [
+                                            ("feedback border", active.prepare_border()),
+                                            ("pointer decorations", active.prepare_pointer()),
+                                            (
+                                                "chrome layer",
+                                                active.prepare_chrome(
+                                                    shown.width,
+                                                    shown.height,
+                                                    &shown.chrome,
+                                                ),
+                                            ),
+                                        ] {
+                                            if let Err(detail) = prepared {
+                                                log::warn!("{name} unavailable: {detail}");
+                                            }
+                                        }
+                                        // Reconnecting mid-life shows the panel
+                                        // again as if it had just arrived, from
+                                        // zero alpha so it does not pop in.
+                                        active.lifecycle.reset();
+                                        active.lifecycle.transient = shown.transient;
+                                        active.set_alpha(0.0);
+                                        match active.upload(shown.width, shown.height, &shown.bytes)
+                                        {
+                                            Ok(()) => match active.show_panel() {
+                                                Ok(()) => {
+                                                    active.begin_fade_in();
+                                                    showing = true;
+                                                    recoveries = 0;
+                                                }
+                                                Err(detail) => {
+                                                    set_status(Status::Failed { detail })
+                                                }
+                                            },
+                                            Err(detail) => set_status(Status::Failed { detail }),
+                                        }
                                     }
+                                    Err(detail) => set_status(Status::Failed { detail }),
                                 }
                             }
                         }
                     }
                     Err(status) => {
-                        // `WaitingForHeadset` is the normal state for a Quest over
-                        // Virtual Desktop, not something to report as a problem.
+                        // `WaitingForHeadset` means SteamVR is not ready for an
+                        // overlay yet, which is expected rather than a problem.
                         set_status(status);
                         if matches!(command, Some(Command::Shutdown)) {
                             break;
@@ -2703,33 +2805,57 @@ fn run(receiver: Receiver<Command>) {
                 let (width, height) = (shown.width, shown.height);
                 let (bytes, chrome) = (shown.bytes.clone(), shown.chrome.clone());
                 let transient = shown.transient;
-                pending = Some(shown);
                 if let Some(active) = session.as_mut() {
                     // Size and anchor once, here, and never again for this
                     // panel: a feedback redraw only replaces pixels.
-                    if let Err(detail) = active.prepare() {
-                        set_status(Status::Failed { detail });
-                    } else if let Err(detail) = active.prepare_border() {
-                        log::warn!("feedback border unavailable: {detail}");
-                    } else if let Err(detail) = active.prepare_pointer() {
-                        log::warn!("pointer decorations unavailable: {detail}");
-                    } else if let Err(detail) = active.prepare_chrome(width, height, &chrome) {
-                        log::warn!("chrome layer unavailable: {detail}");
-                    } else {
-                        // Start at zero opacity *before* the upload shows the
-                        // panel, so it cannot flash at full alpha for one frame
-                        // before the fade-in takes hold.
-                        active.lifecycle.reset();
-                        active.lifecycle.transient = transient;
-                        active.set_alpha(0.0);
-                        if let Err(detail) = active.upload(width, height, &bytes) {
-                            set_status(Status::Failed { detail });
-                        } else {
-                            // A new panel always arrives by fading in, and only
-                            // an auto-shown one carries a timeout.
-                            active.begin_fade_in();
+                    //
+                    // Only `prepare` and the upload are allowed to abort a
+                    // panel: they are what actually puts pixels on screen. The
+                    // decorations are best-effort, and folding them into this
+                    // chain made a missing hover ring suppress the photograph
+                    // while `pending` kept the loop polling at frame rate.
+                    match active.prepare() {
+                        Ok(()) => {
+                            for (name, prepared) in [
+                                ("feedback border", active.prepare_border()),
+                                ("pointer decorations", active.prepare_pointer()),
+                                ("chrome layer", active.prepare_chrome(width, height, &chrome)),
+                            ] {
+                                if let Err(detail) = prepared {
+                                    log::warn!("{name} unavailable: {detail}");
+                                }
+                            }
+                            // Start at zero opacity *before* the upload shows
+                            // the panel, so it cannot flash at full alpha for
+                            // one frame before the fade-in takes hold.
+                            active.lifecycle.reset();
+                            active.lifecycle.transient = transient;
+                            active.set_alpha(0.0);
+                            match active.upload(width, height, &bytes) {
+                                Ok(()) => match active.show_panel() {
+                                    Ok(()) => {
+                                        // A new panel always arrives by fading
+                                        // in, and only an auto-shown one carries
+                                        // a timeout.
+                                        active.begin_fade_in();
+                                        // Only now is there something on screen
+                                        // to poll for; assigning `pending`
+                                        // earlier is what spun the loop on a
+                                        // panel that never appeared.
+                                        pending = Some(shown);
+                                        showing = true;
+                                        recoveries = 0;
+                                    }
+                                    Err(detail) => set_status(Status::Failed { detail }),
+                                },
+                                Err(detail) => set_status(Status::Failed { detail }),
+                            }
                         }
+                        Err(detail) => set_status(Status::Failed { detail }),
                     }
+                } else {
+                    // No session yet: keep it for whichever one connects.
+                    pending = Some(shown);
                 }
             }
             Some(Command::Hide) => {
@@ -2740,31 +2866,69 @@ fn run(receiver: Receiver<Command>) {
                 // nothing showing there is nothing to grab, and the thread goes
                 // back to blocking on the channel.
                 pending = None;
+                showing = false;
             }
             Some(Command::Update(shown)) => {
                 // Deliberately does not call `prepare`: size and anchor stay as
                 // they are, so the panel does not jump when only its contents
                 // changed. `pending` is replaced so a reconnect replays the new
                 // pixels rather than the old ones.
-                let (width, height) = (shown.width, shown.height);
-                if let Some(active) = session.as_mut() {
-                    if let Err(detail) = active.upload(width, height, &shown.bytes) {
-                        set_status(Status::Failed { detail });
-                    } else if let Err(detail) =
-                        active.prepare_chrome(width, height, &shown.chrome)
-                    {
-                        // The picture is already replaced, so this is a degraded
-                        // caption rather than a failed update.
-                        log::warn!("chrome layer unavailable: {detail}");
+                //
+                // Only replace pixels for a panel that is actually up. A
+                // republish can land after the panel faded out — the action pill
+                // does a slow API fetch and then republishes — and uploading
+                // used to show the overlay as a side effect, resurrecting an
+                // invisible panel that the loop then polled forever.
+                if showing {
+                    let (width, height) = (shown.width, shown.height);
+                    if let Some(active) = session.as_mut() {
+                        match active.upload(width, height, &shown.bytes) {
+                            Ok(()) => {
+                                if let Err(detail) =
+                                    active.prepare_chrome(width, height, &shown.chrome)
+                                {
+                                    // The picture is already replaced, so this is
+                                    // a degraded caption rather than a failed
+                                    // update.
+                                    log::warn!("chrome layer unavailable: {detail}");
+                                }
+                            }
+                            Err(detail) => set_status(Status::Failed { detail }),
+                        }
                     }
+                    pending = Some(shown);
+                } else {
+                    log::debug!("ignoring a panel update: nothing is on screen");
                 }
-                pending = Some(shown);
             }
             Some(Command::Shutdown) => break,
             // Only a timeout tick produces `None`, and that tick's job was to
             // retry the session — which just succeeded. Breaking here would
             // tear down a session the moment it connected, so keep going.
             None => continue,
+        }
+
+        // A failed OpenVR call means the runtime behind the session is gone, and
+        // every later call on those handles would fail too. Drop it here, on the
+        // thread that created it, so the next iteration takes the retry path and
+        // rebuilds once SteamVR is back.
+        //
+        // The retry is bounded: a panel that keeps failing to appear after a
+        // rebuild would otherwise re-enter this path every couple of seconds
+        // forever. `recoveries` resets whenever a panel actually goes up, so a
+        // genuine one-off loss recovers immediately.
+        if session.as_ref().is_some_and(|active| active.lost) {
+            session = None;
+            showing = false;
+            feedback = Feedback::None;
+            let (next, give_up) = after_loss(recoveries);
+            recoveries = next;
+            if give_up {
+                set_status(Status::Failed {
+                    detail: "The SteamVR overlay kept disconnecting.".into(),
+                });
+            }
+            continue;
         }
     }
 
@@ -2829,7 +2993,6 @@ mod tests {
     }
 
     /// Every overlay drawn over the picture must be placed with the panel.
-    ///
     /// The chrome is uploaded and sized like a texture, so it is easy to forget
     /// that it is its own overlay. Left out of the placement set it stays at the
     /// world origin and is invisible, while its buttons keep working because the
@@ -2844,6 +3007,69 @@ mod tests {
         );
         assert_eq!(layers.len(), 4);
         assert_eq!(panel_layers(0, 0, 0, 0), [0; 4]);
+    }
+
+    /// A panel that has been hidden must not be resurrected by an update.
+    ///
+    /// `upload` used to call `ShowOverlay` as a side effect, so a republish that
+    /// landed after the panel faded out — which is exactly what the action pill
+    /// does, since adding a world is a slow fetch — made the overlay visible
+    /// again at zero opacity, and the loop then polled at frame rate forever for
+    /// a panel nobody could see. Visibility is now the caller's decision and
+    /// `upload` only replaces pixels, which is checked here by parsing the two
+    /// methods: `upload` must not reference `SHOW_OVERLAY`, and `show_panel` must.
+    #[test]
+    fn uploading_does_not_show_the_panel() {
+        let source = include_str!("openvr.rs");
+        let body = |name: &str| {
+            let start = source
+                .find(&format!("fn {name}("))
+                .unwrap_or_else(|| panic!("{name} is missing"));
+            // Up to the next method or item at the same indentation.
+            let rest = &source[start..];
+            let end = rest[1..]
+                .find("\n    fn ")
+                .map(|offset| offset + 1)
+                .unwrap_or(rest.len());
+            &rest[..end]
+        };
+        assert!(
+            !body("upload").contains("SHOW_OVERLAY"),
+            "upload must not show the panel: an update would resurrect a hidden one"
+        );
+        assert!(
+            body("show_panel").contains("SHOW_OVERLAY"),
+            "show_panel is where visibility belongs"
+        );
+    }
+
+    /// A lost session must be dropped so the loop can rebuild it, and the retry
+    /// must be bounded so a runtime that keeps dying does not thrash.
+    #[test]
+    fn a_lost_session_is_rebuilt_a_bounded_number_of_times() {
+        // The first losses are recoverable: SteamVR restarting should not be
+        // reported as a failure.
+        let (count, give_up) = after_loss(0);
+        assert_eq!(count, 1);
+        assert!(!give_up, "the first loss should be retried, not reported");
+
+        // Walk the whole budget. Only the attempt after the limit gives up, so
+        // exactly `MAX_RECOVERIES` rebuilds are attempted.
+        let mut recoveries = 0u8;
+        let mut rebuilds = 0;
+        loop {
+            let (next, give_up) = after_loss(recoveries);
+            if give_up {
+                break;
+            }
+            rebuilds += 1;
+            recoveries = next;
+            assert!(rebuilds <= MAX_RECOVERIES as u32, "the retry is unbounded");
+        }
+        assert_eq!(
+            rebuilds, MAX_RECOVERIES as u32,
+            "a lost session should be rebuilt {MAX_RECOVERIES} times before giving up"
+        );
     }
 
     #[test]
