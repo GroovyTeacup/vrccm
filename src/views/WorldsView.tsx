@@ -81,6 +81,7 @@ export function WorldsView({
   const [platforms, setPlatforms] = useState<string[]>([]);
   const [releaseStatuses, setReleaseStatuses] = useState<string[]>([]);
   const [favoritedOnly, setFavoritedOnly] = useState(false);
+  const [neverVisited, setNeverVisited] = useState(false);
   const [authorId, setAuthorId] = useState("");
   const [authorName, setAuthorName] = useState("");
   const [sort, setSort] = useState<SortKey>("added");
@@ -122,6 +123,7 @@ export function WorldsView({
     platforms.length > 0 ||
     releaseStatuses.length > 0 ||
     favoritedOnly ||
+    neverVisited ||
     authorId.length > 0 ||
     authorName.length > 0 ||
     queryDraft.trim().length > 0;
@@ -133,7 +135,7 @@ export function WorldsView({
 
   useEffect(() => {
     let cancelled = false;
-    worldsSearch({ query, tags, platforms, releaseStatuses, favoritedOnly, authorId, authorName, sort })
+    worldsSearch({ query, tags, platforms, releaseStatuses, favoritedOnly, neverVisited, authorId, authorName, sort })
       .then((rows) => {
         if (!cancelled) {
           setWorlds(rows);
@@ -153,7 +155,7 @@ export function WorldsView({
     return () => {
       cancelled = true;
     };
-  }, [query, tags, platforms, releaseStatuses, favoritedOnly, authorId, authorName, sort, revision, visitTick]);
+  }, [query, tags, platforms, releaseStatuses, favoritedOnly, neverVisited, authorId, authorName, sort, revision, visitTick]);
 
   useEffect(() => {
     if (revision === 0) {
@@ -574,6 +576,7 @@ export function WorldsView({
     setPlatforms(filter.platforms);
     setReleaseStatuses(filter.releaseStatuses);
     setFavoritedOnly(filter.favoritedOnly);
+    setNeverVisited(filter.neverVisited);
     setAuthorId(filter.authorId);
     setAuthorName(filter.authorName);
     setSort(nextSort);
@@ -586,6 +589,7 @@ export function WorldsView({
     setPlatforms([]);
     setReleaseStatuses([]);
     setFavoritedOnly(false);
+    setNeverVisited(false);
     setAuthorId("");
     setAuthorName("");
   }
@@ -609,6 +613,7 @@ export function WorldsView({
       platforms,
       releaseStatuses,
       favoritedOnly,
+      neverVisited,
       authorId,
       authorName,
       sort,
@@ -675,6 +680,7 @@ export function WorldsView({
         platforms,
         releaseStatuses,
         favoritedOnly,
+        neverVisited,
         authorId,
         authorName,
         sort,
@@ -766,7 +772,7 @@ export function WorldsView({
     try {
       await worldsSetTags([...selection.selected], add, remove);
       setWorlds(
-        await worldsSearch({ query, tags, platforms, releaseStatuses, favoritedOnly, authorId, authorName, sort }),
+        await worldsSearch({ query, tags, platforms, releaseStatuses, favoritedOnly, neverVisited, authorId, authorName, sort }),
       );
       await refreshMeta();
     } catch (reason) {
@@ -802,7 +808,7 @@ export function WorldsView({
         );
       }
       setWorlds(
-        await worldsSearch({ query, tags, platforms, releaseStatuses, favoritedOnly, authorId, authorName, sort }),
+        await worldsSearch({ query, tags, platforms, releaseStatuses, favoritedOnly, neverVisited, authorId, authorName, sort }),
       );
       await refreshMeta();
     } catch (reason) {
@@ -836,7 +842,7 @@ export function WorldsView({
       setSelectedId(null);
       setNotice(`Removed ${removed} ${removed === 1 ? "world" : "worlds"}`);
       setWorlds(
-        await worldsSearch({ query, tags, platforms, releaseStatuses, favoritedOnly, authorId, authorName, sort }),
+        await worldsSearch({ query, tags, platforms, releaseStatuses, favoritedOnly, neverVisited, authorId, authorName, sort }),
       );
       await refreshMeta();
     } catch (reason) {
@@ -962,37 +968,54 @@ export function WorldsView({
               Add
             </button>
           </form>
+          {/* One row per filter family rather than a single wrapping row, so a
+              fourth chip never orphans itself onto a line of its own. */}
           <div className="rail-chips">
-            {PLATFORM_FILTERS.map((platform) => (
+            <div className="rail-chip-row">
+              {PLATFORM_FILTERS.map((platform) => (
+                <button
+                  key={platform.id}
+                  type="button"
+                  className={platforms.includes(platform.id) ? "chip on" : "chip"}
+                  aria-pressed={platforms.includes(platform.id)}
+                  onClick={() => toggleIn(platforms, platform.id, setPlatforms)}
+                >
+                  {platform.label}
+                </button>
+              ))}
+            </div>
+            <div className="rail-chip-row">
+              {RELEASE_FILTERS.map((status) => (
+                <button
+                  key={status}
+                  type="button"
+                  className={releaseStatuses.includes(status) ? "chip on" : "chip"}
+                  aria-pressed={releaseStatuses.includes(status)}
+                  onClick={() => toggleIn(releaseStatuses, status, setReleaseStatuses)}
+                >
+                  {status}
+                </button>
+              ))}
+            </div>
+            <div className="rail-chip-row">
               <button
-                key={platform.id}
                 type="button"
-                className={platforms.includes(platform.id) ? "chip on" : "chip"}
-                aria-pressed={platforms.includes(platform.id)}
-                onClick={() => toggleIn(platforms, platform.id, setPlatforms)}
+                className={favoritedOnly ? "chip on" : "chip"}
+                aria-pressed={favoritedOnly}
+                onClick={() => setFavoritedOnly((value) => !value)}
               >
-                {platform.label}
+                Favorited
               </button>
-            ))}
-            {RELEASE_FILTERS.map((status) => (
               <button
-                key={status}
                 type="button"
-                className={releaseStatuses.includes(status) ? "chip on" : "chip"}
-                aria-pressed={releaseStatuses.includes(status)}
-                onClick={() => toggleIn(releaseStatuses, status, setReleaseStatuses)}
+                className={neverVisited ? "chip on" : "chip"}
+                aria-pressed={neverVisited}
+                onClick={() => setNeverVisited((value) => !value)}
+                title="Worlds with no visit recorded"
               >
-                {status}
+                Unvisited
               </button>
-            ))}
-            <button
-              type="button"
-              className={favoritedOnly ? "chip on" : "chip"}
-              aria-pressed={favoritedOnly}
-              onClick={() => setFavoritedOnly((value) => !value)}
-            >
-              Favorited
-            </button>
+            </div>
           </div>
         </div>
         <TagRail tags={tagCounts} selected={tags} onSelect={filterTag} />
@@ -1083,6 +1106,7 @@ export function WorldsView({
                 <option value="added">Recently added</option>
                 <option value="visited">Recently visited</option>
                 <option value="myvisits">Most visited by me</option>
+                <option value="timespent">Time spent by me</option>
                 <option value="name">Name</option>
                 <option value="updated">Updated</option>
                 <option value="visits">Visits (worldwide)</option>

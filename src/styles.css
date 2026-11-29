@@ -242,6 +242,12 @@ textarea {
 
 .rail-chips {
   display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.rail-chip-row {
+  display: flex;
   flex-wrap: wrap;
   gap: 4px;
 }
@@ -919,9 +925,18 @@ textarea {
 
 .presence-card {
   position: relative;
-  display: block;
+  /* A flex column, not `display: block`: a button centres its content
+     vertically on its own, so once the card was taller than the text the
+     caption floated in the middle. This pins it to the top instead. */
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
   width: 100%;
-  min-height: 0;
+  /* A floor rather than `min-height: 0`: the height used to be purely its text,
+     so a one-line world name collapsed the card to a sliver and it visibly
+     jumped between worlds. This is the two-line-name height, so the card now
+     stays the same size whichever world you are in. */
+  min-height: 120px;
   flex: 0 0 auto;
   padding: 10px 10px 9px;
   overflow: hidden;
@@ -966,8 +981,18 @@ button.presence-card:where(:not(:disabled):not([aria-disabled="true"])):is(:hove
   z-index: 1;
   display: flex;
   flex-direction: column;
+  /* Fills the card so its absolute children anchor to the card's corners. */
+  flex: 1;
   gap: 3px;
   min-width: 0;
+}
+
+/* The status label sits in the card's bottom-right corner, out of the caption
+   flow, so the world name can start at the top. */
+button.presence-card .presence-kicker {
+  position: absolute;
+  right: 0;
+  bottom: 0;
 }
 
 .presence-kicker {

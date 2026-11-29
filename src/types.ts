@@ -32,6 +32,45 @@ export type VisitStats = {
   count: number;
   firstAt: string | null;
   lastAt: string | null;
+  /** Time spent, summed over the visits whose length is known. A floor. */
+  totalMs: number;
+  /** How many of the visits have a known length. */
+  timedCount: number;
+};
+
+export type VisitEntry = {
+  enteredAt: string;
+  durationMs: number | null;
+  source: "log" | "vrcx";
+};
+
+export type VrcxStatus = {
+  found: boolean;
+  path: string | null;
+  importedVisits: number;
+};
+
+export type VrcxPreview = {
+  path: string;
+  rowsTotal: number;
+  rowsUsable: number;
+  worlds: number;
+  firstAt: string | null;
+  lastAt: string | null;
+  totalMs: number;
+  newVisits: number;
+  backfilled: number;
+  unchanged: number;
+};
+
+export type VrcxReport = {
+  rowsTotal: number;
+  rowsUsable: number;
+  inserted: number;
+  backfilled: number;
+  unchanged: number;
+  skipped: number;
+  totalMs: number;
 };
 
 export type RecentVisit = {
@@ -40,6 +79,7 @@ export type RecentVisit = {
   lastAt: string;
   count: number;
   inLibrary: boolean;
+  totalMs: number;
 };
 
 export type AddOutcome = {
@@ -55,6 +95,8 @@ export type SearchArgs = {
   platforms: string[];
   releaseStatuses: string[];
   favoritedOnly: boolean;
+  /** Only worlds with no entry in the visit history. */
+  neverVisited: boolean;
   authorId: string;
   authorName: string;
   sort: SortKey;
@@ -68,7 +110,8 @@ export type SortKey =
   | "favorites"
   | "created"
   | "visited"
-  | "myvisits";
+  | "myvisits"
+  | "timespent";
 
 export type Presence = {
   worldId: string;
@@ -91,6 +134,8 @@ export type SavedFilter = {
   platforms: string[];
   releaseStatuses: string[];
   favoritedOnly: boolean;
+  /** Only worlds with no entry in the visit history. */
+  neverVisited: boolean;
   authorId: string;
   authorName: string;
   sort: SortKey;

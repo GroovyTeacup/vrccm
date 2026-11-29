@@ -4,6 +4,7 @@ import { pageScrollKey } from "../keyboardScroll";
 
 import { settingsGet, settingsSet, settingsTest } from "../api";
 import { ImportDialog } from "../components/ImportDialog";
+import { VrcxPanel } from "../components/VrcxPanel";
 import type { TagMap } from "../types";
 
 type MapRow = TagMap & { key: number };
@@ -253,6 +254,8 @@ export function SettingsView({ active }: { active: boolean }) {
         Import worlds
       </button>
       {importOpen ? <ImportDialog onClose={() => setImportOpen(false)} onPrepare={persistSettings} /> : null}
+
+      <VrcxPanel onImported={() => setStatus("Visit history imported.")} />
     </section>
   );
 }

@@ -9,6 +9,7 @@ mod pictures;
 mod query;
 mod settings;
 mod tray;
+mod vrcx;
 mod watcher;
 mod worlds;
 
@@ -194,7 +195,12 @@ pub fn run() {
             commands::presence_get,
             commands::vr_take_pending_open,
             commands::world_visits,
+            commands::world_visit_history,
             commands::visits_recent,
+            commands::vrcx_status,
+            commands::vrcx_preview,
+            commands::vrcx_import,
+            commands::vrcx_clear,
             commands::vr_receipt_preview,
             commands::vr_overlay_status,
             commands::capabilities,

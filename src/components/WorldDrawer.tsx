@@ -1,11 +1,20 @@
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { useEffect, useState } from "react";
 
-import { openExternal, picturesForWorld } from "../api";
-import { formatCount, formatWhen, instanceLaunchUrl, platformLabel, visitText, youtubeUrl } from "../format";
+import { openExternal, picturesForWorld, worldVisits } from "../api";
+import {
+  formatCount,
+  formatDuration,
+  formatWhen,
+  instanceLaunchUrl,
+  platformLabel,
+  releaseStatusLabel,
+  visitText,
+  youtubeUrl,
+} from "../format";
 import { useOwnUserId, useInstanceType } from "../useOwnUserId";
 import { LaunchButton } from "./LaunchButton";
-import type { Picture, World, WorldPictures } from "../types";
+import type { Picture, VisitStats, World, WorldPictures } from "../types";
 import { Thumb } from "./Thumb";
 import { TagField } from "./TagField";
 import { TagName } from "./TagName";
@@ -44,6 +53,7 @@ export function WorldDrawer({
   const [copied, setCopied] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState(false);
   const [worldPictures, setWorldPictures] = useState<WorldPictures>({ total: 0, pictures: [] });
+  const [visits, setVisits] = useState<VisitStats | null>(null);
   const ownUserId = useOwnUserId();
   const [instanceType, setInstanceType] = useInstanceType();
 
@@ -68,6 +78,31 @@ export function WorldDrawer({
       .catch(() => {
         if (!cancelled) {
           setWorldPictures({ total: 0, pictures: [] });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [world?.id]);
+
+  // Time spent is a separate query because it is a different table's business:
+  // the world row only knows how many times, not how long.
+  useEffect(() => {
+    if (!world) {
+      setVisits(null);
+      return;
+    }
+    const id = world.id;
+    let cancelled = false;
+    worldVisits(id)
+      .then((result) => {
+        if (!cancelled) {
+          setVisits(result);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setVisits(null);
         }
       });
     return () => {
@@ -183,7 +218,7 @@ export function WorldDrawer({
         </div>
         <div>
           <dt>Visibility</dt>
-          <dd>{world.releaseStatus || "Unknown"}</dd>
+          <dd>{releaseStatusLabel(world.releaseStatus)}</dd>
         </div>
         <div>
           <dt>Capacity</dt>
@@ -196,6 +231,15 @@ export function WorldDrawer({
         <div>
           <dt>Your visits</dt>
           <dd>{visitText(world)}</dd>
+        </div>
+        <div>
+          <dt>Time spent</dt>
+          <dd>
+            {formatDuration(visits?.totalMs ?? null)}
+            {visits && visits.timedCount > 0 && visits.timedCount < visits.count ? (
+              <span className="muted"> · {visits.timedCount} of {visits.count} timed</span>
+            ) : null}
+          </dd>
         </div>
         <div>
           <dt>Favorites</dt>

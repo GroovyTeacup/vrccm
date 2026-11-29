@@ -75,6 +75,7 @@ CREATE TABLE IF NOT EXISTS saved_filters (
     platforms TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(platforms)),
     release_statuses TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(release_statuses)),
     favorited_only INTEGER NOT NULL DEFAULT 0 CHECK (favorited_only IN (0, 1)),
+    never_visited INTEGER NOT NULL DEFAULT 0 CHECK (never_visited IN (0, 1)),
     sort TEXT NOT NULL DEFAULT 'added',
     author_id TEXT NOT NULL DEFAULT '',
     author_name TEXT NOT NULL DEFAULT '',
@@ -116,14 +117,35 @@ CREATE TABLE IF NOT EXISTS log_offsets (
 -- (world_id, entered_at) is unique because the log is re-read from the start
 -- on launch, so the same entry line is parsed many times. The log stamp is the
 -- natural key that makes those repeats collapse instead of accumulating.
+--
+-- `entered_at` is local wall-clock without an offset, because that is what the
+-- VRChat log prints. VRCX stores the same moment in UTC, so an import converts
+-- before inserting; otherwise the two would not collide on the unique key.
+--
+-- `duration_ms` is how long the session lasted. NULL means the length is
+-- unknown, and unknown is left unknown: a visit with no leave line and no
+-- surviving log is not guessed at from the next visit, because that gap also
+-- contains menu time and time away from VRChat. `source` says which side
+-- recorded the row so an import can be audited and re-run safely.
 CREATE TABLE IF NOT EXISTS world_visits (
     id INTEGER PRIMARY KEY,
     world_id TEXT NOT NULL,
     world_name TEXT NOT NULL DEFAULT '',
     location TEXT NOT NULL DEFAULT '',
     entered_at TEXT NOT NULL,
+    duration_ms INTEGER,
+    source TEXT NOT NULL DEFAULT 'log' CHECK (source IN ('log', 'vrcx')),
     UNIQUE (world_id, entered_at)
 );
 
 CREATE INDEX IF NOT EXISTS idx_world_visits_world ON world_visits(world_id);
 CREATE INDEX IF NOT EXISTS idx_world_visits_entered ON world_visits(entered_at);
+CREATE INDEX IF NOT EXISTS idx_world_visits_source ON world_visits(source);
+
+-- Small key/value side table for state that has to survive a restart and is
+-- not worth a table of its own. Currently just the visit in progress, which
+-- used to live only in memory and was therefore lost on every restart.
+CREATE TABLE IF NOT EXISTS app_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);

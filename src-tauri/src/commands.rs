@@ -8,6 +8,7 @@ use crate::db::{self, SearchQuery, WorldDto};
 use crate::logging;
 use crate::pictures;
 use crate::settings::{self, Config, TagMap};
+use crate::vrcx;
 use crate::worlds::{self, MappedWorld};
 use crate::AppState;
 
@@ -1027,6 +1028,43 @@ pub fn vr_take_pending_open(state: State<AppState>) -> Option<String> {
 pub fn world_visits(state: State<AppState>, id: String) -> Result<db::VisitStats, String> {
     let connection = lock_db(&state)?;
     db::visit_stats(&connection, &id)
+}
+
+#[tauri::command]
+pub fn world_visit_history(
+    state: State<AppState>,
+    id: String,
+    limit: Option<usize>,
+) -> Result<Vec<db::VisitEntry>, String> {
+    let connection = lock_db(&state)?;
+    db::visit_history(&connection, &id, limit.unwrap_or(50).clamp(1, 500))
+}
+
+/// Where VRCX's database is, and whether importing it is possible at all.
+#[tauri::command]
+pub fn vrcx_status(state: State<AppState>) -> Result<vrcx::VrcxStatus, String> {
+    let connection = lock_db(&state)?;
+    vrcx::status(&connection)
+}
+
+/// What an import would do, without doing it.
+#[tauri::command]
+pub fn vrcx_preview(state: State<AppState>, path: Option<String>) -> Result<vrcx::VrcxPreview, String> {
+    let connection = lock_db(&state)?;
+    vrcx::preview(&connection, path.as_deref())
+}
+
+#[tauri::command]
+pub fn vrcx_import(state: State<AppState>, path: Option<String>) -> Result<vrcx::VrcxReport, String> {
+    let connection = lock_db(&state)?;
+    vrcx::import(&connection, path.as_deref())
+}
+
+/// Undo an import, leaving the visits the log recorded.
+#[tauri::command]
+pub fn vrcx_clear(state: State<AppState>) -> Result<i64, String> {
+    let connection = lock_db(&state)?;
+    vrcx::clear_imported(&connection)
 }
 
 #[tauri::command]

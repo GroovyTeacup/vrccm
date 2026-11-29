@@ -1,0 +1,639 @@
+//! Importing visit history from VRCX.
+//!
+//! VRCX keeps its game log in `%APPDATA%\VRCX\VRCX.sqlite3`, in a table called
+//! `gamelog_location` with one row per room entry. Years of that history is
+//! worth far more than what this app can build by itself, so it is imported
+//! into `world_visits` rather than kept in a parallel table.
+//!
+//! Three things about that table are not obvious and all three matter:
+//!
+//! * `created_at` is when the room was **entered**, not when it was left. The
+//!   exit is `created_at + time`, and `time` is in milliseconds.
+//! * `created_at` is **UTC** (`...Z`), while our own visits are local
+//!   wall-clock with no offset, because that is what the VRChat log prints.
+//!   Converting is not cosmetic: without it the same visit imported once from
+//!   VRCX and once from the log would not collide on `UNIQUE (world_id,
+//!   entered_at)` and every visit would be counted twice.
+//! * VRCX names are not reliable enough to overwrite the library: it stores
+//!   `Wither | 萎える` where VRChat itself reports `Wither ｜ 萎える`, and
+//!   fullwidth/halfwidth differences are common. Imported names only fill a
+//!   blank.
+//!
+//! The database is opened read-only and VRCX is never written to. A read-only
+//! WAL reader still needs the `-shm` index, so if opening in place fails the
+//! trio is copied to a temporary directory and read from there.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use chrono::{DateTime, Local, NaiveDateTime, Utc};
+use rusqlite::{Connection, OpenFlags};
+use serde::Serialize;
+
+/// Whether there is a VRCX database to import from.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct VrcxStatus {
+    pub found: bool,
+    pub path: Option<String>,
+    /// Visits already brought in by an earlier import.
+    pub imported_visits: i64,
+}
+
+/// What an import would do, so the UI can show numbers before committing.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct VrcxPreview {
+    pub path: String,
+    /// Rows in `gamelog_location`, including ones that cannot be used.
+    pub rows_total: i64,
+    /// Rows with a usable world id and location.
+    pub rows_usable: i64,
+    /// Distinct worlds among the usable rows.
+    pub worlds: i64,
+    pub first_at: Option<String>,
+    pub last_at: Option<String>,
+    /// Sum of the known durations.
+    pub total_ms: i64,
+    /// Usable rows that are not in this library yet.
+    pub new_visits: i64,
+    /// Rows already recorded from the log where VRCX knows the length and we
+    /// do not — the visits an import actually improves.
+    pub backfilled: i64,
+    /// Rows already stored with the same length, which change nothing.
+    pub unchanged: i64,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct VrcxReport {
+    pub rows_total: i64,
+    pub rows_usable: i64,
+    pub inserted: i64,
+    pub backfilled: i64,
+    pub unchanged: i64,
+    /// Rows that collided with each other after conversion to local time.
+    pub skipped: i64,
+    pub total_ms: i64,
+}
+
+/// One usable row, already converted to our local wall-clock form.
+#[derive(Debug, Clone)]
+struct Visit {
+    world_id: String,
+    world_name: String,
+    location: String,
+    entered_at: String,
+    duration_ms: Option<i64>,
+}
+
+#[derive(Debug)]
+struct RawRow {
+    created_at: String,
+    location: Option<String>,
+    world_id: Option<String>,
+    world_name: Option<String>,
+    time: Option<i64>,
+}
+
+/// Locate VRCX's database, honouring the override VRCX itself supports.
+///
+/// `VRCX_DatabaseLocation` in `VRCX.json` is how a user points VRCX at a
+/// database on another drive; if they did that, the default path does not
+/// exist at all. Reading the config first means the import finds the same file
+/// VRCX is actually using.
+pub fn find_database() -> Option<PathBuf> {
+    let appdata = std::env::var("APPDATA").ok()?;
+    let appdata = appdata.trim();
+    if appdata.is_empty() {
+        return None;
+    }
+    let folder = Path::new(appdata).join("VRCX");
+    let config = folder.join("VRCX.json");
+    if let Ok(text) = std::fs::read_to_string(&config) {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+            if let Some(custom) = value.get("VRCX_DatabaseLocation").and_then(|value| value.as_str()) {
+                let custom = custom.trim();
+                if !custom.is_empty() && Path::new(custom).exists() {
+                    return Some(PathBuf::from(custom));
+                }
+            }
+        }
+    }
+    let path = folder.join("VRCX.sqlite3");
+    path.exists().then_some(path)
+}
+
+/// The path to use: the one the caller picked, or the detected one.
+fn resolve(path: Option<&str>) -> Result<PathBuf, String> {
+    if let Some(path) = path.map(str::trim).filter(|path| !path.is_empty()) {
+        let path = PathBuf::from(path);
+        if !path.exists() {
+            return Err(format!("There is no file at {}", path.display()));
+        }
+        return Ok(path);
+    }
+    find_database().ok_or_else(|| {
+        "VRCX's database was not found. Pick VRCX.sqlite3 by hand, or copy it somewhere and pick that."
+            .to_string()
+    })
+}
+
+pub fn status(connection: &Connection) -> Result<VrcxStatus, String> {
+    let path = find_database();
+    Ok(VrcxStatus {
+        found: path.is_some(),
+        path: path.map(|path| path.display().to_string()),
+        imported_visits: imported_count(connection)?,
+    })
+}
+
+/// Read the visits out of a VRCX database, without touching our own.
+///
+/// Rows that cannot be used are dropped rather than guessed at: a missing world
+/// id, a non-`wrld_` id, or the `traveling` placeholder VRCX writes while
+/// changing instances.
+fn read_visits(path: &Path) -> Result<(Vec<Visit>, i64), String> {
+    let connection = open_read_only(path)?;
+    let total: i64 = connection
+        .query_row("SELECT COUNT(*) FROM gamelog_location", [], |row| row.get(0))
+        .map_err(|error| format!("Could not read VRCX's game log: {error}"))?;
+    let mut statement = connection
+        .prepare(
+            "SELECT created_at, location, world_id, world_name, time
+             FROM gamelog_location
+             ORDER BY id ASC",
+        )
+        .map_err(|error| format!("Could not read VRCX's game log: {error}"))?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok(RawRow {
+                created_at: row.get(0)?,
+                location: row.get(1)?,
+                world_id: row.get(2)?,
+                world_name: row.get(3)?,
+                time: row.get(4)?,
+            })
+        })
+        .map_err(|error| format!("Could not read VRCX's game log: {error}"))?;
+
+    let mut visits = Vec::new();
+    for row in rows {
+        let row = row.map_err(|error| error.to_string())?;
+        if let Some(visit) = convert(row) {
+            visits.push(visit);
+        }
+    }
+    Ok((visits, total))
+}
+
+fn convert(row: RawRow) -> Option<Visit> {
+    let world_id = row.world_id?.trim().to_string();
+    if !world_id.starts_with("wrld_") {
+        return None;
+    }
+    let location = row.location.unwrap_or_default();
+    if location.trim().is_empty() || location.trim() == "traveling" {
+        return None;
+    }
+    let entered_at = local_stamp(&row.created_at)?;
+    // A non-positive length is either a visit still open (the newest row) or an
+    // enter-and-leave; recording it as a known zero would be a lie.
+    let duration_ms = row.time.filter(|ms| *ms > 0);
+    Some(Visit {
+        world_id,
+        world_name: row.world_name.unwrap_or_default().trim().to_string(),
+        location,
+        entered_at,
+        duration_ms,
+    })
+}
+
+/// VRCX's UTC stamp in our local wall-clock form.
+fn local_stamp(value: &str) -> Option<String> {
+    let stamp = |naive: NaiveDateTime| {
+        DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc)
+            .with_timezone(&Local)
+            .format("%Y-%m-%dT%H:%M:%S")
+            .to_string()
+    };
+    if let Ok(utc) = DateTime::parse_from_rfc3339(value) {
+        return Some(
+            utc.with_timezone(&Local)
+                .format("%Y-%m-%dT%H:%M:%S")
+                .to_string(),
+        );
+    }
+    // Older VRCX builds wrote the same shape without the offset. Read it as UTC
+    // rather than discarding the row.
+    for format in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S"] {
+        if let Ok(naive) = NaiveDateTime::parse_from_str(value, format) {
+            return Some(stamp(naive));
+        }
+    }
+    None
+}
+
+/// Open VRCX's database read-only, falling back to a temporary copy.
+///
+/// Read-only is the whole point: this must never be able to damage someone's
+/// VRCX history. The copy exists because a read-only WAL reader needs the
+/// `-shm` index, and acquiring it can fail while VRCX holds the file.
+fn open_read_only(path: &Path) -> Result<Connection, String> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    if let Ok(connection) = Connection::open_with_flags(path, flags) {
+        // Touching the table proves it is readable and has the schema expected;
+        // opening alone can succeed against a locked file.
+        if connection.prepare("SELECT 1 FROM gamelog_location LIMIT 1").is_ok() {
+            return Ok(connection);
+        }
+    }
+    let copy = copy_for_reading(path)?;
+    let connection = Connection::open_with_flags(&copy, flags)
+        .map_err(|error| format!("Could not open a copy of VRCX's database: {error}"))?;
+    connection
+        .prepare("SELECT 1 FROM gamelog_location LIMIT 1")
+        .map_err(|_| "That file is a SQLite database, but it has no VRCX game log in it.".to_string())?;
+    Ok(connection)
+}
+
+/// Copy the database and its WAL siblings somewhere private.
+fn copy_for_reading(path: &Path) -> Result<PathBuf, String> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or_default();
+    let folder = std::env::temp_dir().join(format!("vrccm-vrcx-{stamp}"));
+    std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
+    let target = folder.join("VRCX.sqlite3");
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = PathBuf::from(format!("{}{suffix}", path.display()));
+        if sidecar.exists() {
+            let _ = std::fs::copy(&sidecar, folder.join(format!("VRCX.sqlite3{suffix}")));
+        }
+    }
+    std::fs::copy(path, &target).map_err(|error| {
+        format!(
+            "Could not copy VRCX's database from {}: {error}",
+            path.display()
+        )
+    })?;
+    Ok(target)
+}
+
+/// Describe what an import would change, without changing anything.
+pub fn preview(connection: &Connection, path: Option<&str>) -> Result<VrcxPreview, String> {
+    let path = resolve(path)?;
+    let (visits, rows_total) = read_visits(&path)?;
+    let existing = existing_visits(connection)?;
+
+    let mut worlds = HashSet::new();
+    let mut first: Option<String> = None;
+    let mut last: Option<String> = None;
+    let mut total_ms = 0i64;
+    let mut new_visits = 0i64;
+    let mut backfilled = 0i64;
+    let mut unchanged = 0i64;
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    for visit in &visits {
+        if !seen.insert((visit.world_id.clone(), visit.entered_at.clone())) {
+            continue;
+        }
+        worlds.insert(visit.world_id.clone());
+        total_ms += visit.duration_ms.unwrap_or(0);
+        if first.as_ref().map_or(true, |at| &visit.entered_at < at) {
+            first = Some(visit.entered_at.clone());
+        }
+        if last.as_ref().map_or(true, |at| &visit.entered_at > at) {
+            last = Some(visit.entered_at.clone());
+        }
+        match existing.get(&(visit.world_id.clone(), visit.entered_at.clone())) {
+            None => new_visits += 1,
+            Some(None) if visit.duration_ms.is_some() => backfilled += 1,
+            Some(_) => unchanged += 1,
+        }
+    }
+    Ok(VrcxPreview {
+        path: path.display().to_string(),
+        rows_total,
+        rows_usable: visits.len() as i64,
+        worlds: worlds.len() as i64,
+        first_at: first,
+        last_at: last,
+        total_ms,
+        new_visits,
+        backfilled,
+        unchanged,
+    })
+}
+
+/// Every visit we already know, with its duration so a backfill can be spotted.
+fn existing_visits(
+    connection: &Connection,
+) -> Result<HashMap<(String, String), Option<i64>>, String> {
+    let mut statement = connection
+        .prepare("SELECT world_id, entered_at, duration_ms FROM world_visits")
+        .map_err(|error| error.to_string())?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                (row.get::<_, String>(0)?, row.get::<_, String>(1)?),
+                row.get::<_, Option<i64>>(2)?,
+            ))
+        })
+        .map_err(|error| error.to_string())?;
+    let mut map = HashMap::new();
+    for row in rows {
+        let (key, duration) = row.map_err(|error| error.to_string())?;
+        map.insert(key, duration);
+    }
+    Ok(map)
+}
+
+/// Import the history. Safe to run repeatedly: a visit that already exists is
+/// only touched to fill in a duration it is missing.
+pub fn import(connection: &Connection, path: Option<&str>) -> Result<VrcxReport, String> {
+    let path = resolve(path)?;
+    let (visits, rows_total) = read_visits(&path)?;
+    let mut report = VrcxReport {
+        rows_total,
+        rows_usable: visits.len() as i64,
+        ..Default::default()
+    };
+
+    // One transaction for the whole import: 13k rows one-by-one without it
+    // would fsync per row.
+    connection
+        .execute_batch("BEGIN IMMEDIATE")
+        .map_err(|error| error.to_string())?;
+
+    let outcome = (|| -> Result<(), String> {
+        let mut statement = connection
+            .prepare(
+                "INSERT INTO world_visits (world_id, world_name, location, entered_at, duration_ms, source)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'vrcx')
+                 ON CONFLICT(world_id, entered_at) DO UPDATE SET
+                    duration_ms = COALESCE(world_visits.duration_ms, excluded.duration_ms),
+                    world_name = CASE
+                        WHEN world_visits.world_name = '' THEN excluded.world_name
+                        ELSE world_visits.world_name
+                    END",
+            )
+            .map_err(|error| error.to_string())?;
+
+        // VRCX is unique on (created_at, location), but two rows can still land
+        // on the same second after conversion to local time, and a duplicate key
+        // inside one transaction would abort the whole import.
+        let mut seen: HashSet<(String, String)> = HashSet::new();
+        for visit in &visits {
+            if !seen.insert((visit.world_id.clone(), visit.entered_at.clone())) {
+                report.skipped += 1;
+                continue;
+            }
+            let before: Option<Option<i64>> = connection
+                .query_row(
+                    "SELECT duration_ms FROM world_visits WHERE world_id = ?1 AND entered_at = ?2",
+                    rusqlite::params![visit.world_id, visit.entered_at],
+                    |row| row.get(0),
+                )
+                .ok();
+            statement
+                .execute(rusqlite::params![
+                    visit.world_id,
+                    visit.world_name,
+                    visit.location,
+                    visit.entered_at,
+                    visit.duration_ms
+                ])
+                .map_err(|error| error.to_string())?;
+            match before {
+                None => report.inserted += 1,
+                // Already there with no length, and now it has one.
+                Some(None) if visit.duration_ms.is_some() => report.backfilled += 1,
+                Some(_) => report.unchanged += 1,
+            }
+            report.total_ms += visit.duration_ms.unwrap_or(0);
+        }
+
+        // The denormalized cache drives the "recently visited" sort, so it has
+        // to catch up with history that predates this install.
+        connection
+            .execute(
+                "UPDATE worlds SET last_visited_at = (
+                    SELECT MAX(entered_at) FROM world_visits WHERE world_id = worlds.id
+                 )
+                 WHERE EXISTS (SELECT 1 FROM world_visits WHERE world_id = worlds.id)
+                   AND (last_visited_at IS NULL OR last_visited_at < (
+                        SELECT MAX(entered_at) FROM world_visits WHERE world_id = worlds.id
+                   ))",
+                [],
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    })();
+
+    match outcome {
+        Ok(()) => {
+            connection
+                .execute_batch("COMMIT")
+                .map_err(|error| error.to_string())?;
+            Ok(report)
+        }
+        Err(error) => {
+            let _ = connection.execute_batch("ROLLBACK");
+            Err(error)
+        }
+    }
+}
+
+/// Remove everything an import brought in, leaving log-recorded visits alone.
+pub fn clear_imported(connection: &Connection) -> Result<i64, String> {
+    connection
+        .execute("DELETE FROM world_visits WHERE source = 'vrcx'", [])
+        .map(|removed| removed as i64)
+        .map_err(|error| error.to_string())
+}
+
+/// How many imported visits are currently stored.
+pub fn imported_count(connection: &Connection) -> Result<i64, String> {
+    connection
+        .query_row(
+            "SELECT COUNT(*) FROM world_visits WHERE source = 'vrcx'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utc_stamps_become_local_wall_clock() {
+        // The exact pair seen in a real pair of databases: VRCX wrote
+        // 02:08:27Z and the log watcher wrote 19:08:27 the previous evening.
+        let stamp = local_stamp("2026-11-29T02:08:27.000Z").unwrap();
+        assert_eq!(stamp.len(), 19, "no offset, matching the log format");
+        let parsed = NaiveDateTime::parse_from_str(&stamp, "%Y-%m-%dT%H:%M:%S").unwrap();
+        let expected = DateTime::parse_from_rfc3339("2026-11-29T02:08:27.000Z")
+            .unwrap()
+            .with_timezone(&Local)
+            .naive_local();
+        assert_eq!(parsed, expected);
+    }
+
+    #[test]
+    fn stamps_without_an_offset_are_read_as_utc() {
+        let with_offset = local_stamp("2026-11-29T02:08:27.000Z").unwrap();
+        let without = local_stamp("2026-11-29T02:08:27").unwrap();
+        assert_eq!(with_offset, without);
+    }
+
+    #[test]
+    fn unusable_rows_are_dropped() {
+        let base = RawRow {
+            created_at: "2026-11-29T02:08:27.000Z".into(),
+            location: Some("wrld_a:1~region(us)".into()),
+            world_id: Some("wrld_a".into()),
+            world_name: Some("  A World  ".into()),
+            time: Some(60000),
+        };
+        let visit = convert(base).unwrap();
+        assert_eq!(visit.world_name, "A World");
+        assert_eq!(visit.duration_ms, Some(60000));
+
+        // The placeholder VRCX writes while switching instances.
+        let traveling = RawRow {
+            created_at: "2026-11-29T02:08:27.000Z".into(),
+            location: Some("traveling".into()),
+            world_id: Some("wrld_a".into()),
+            world_name: None,
+            time: None,
+        };
+        assert!(convert(traveling).is_none());
+
+        // Not a world at all.
+        let junk = RawRow {
+            created_at: "2026-11-29T02:08:27.000Z".into(),
+            location: Some("wrld_a:1".into()),
+            world_id: Some(String::new()),
+            world_name: None,
+            time: None,
+        };
+        assert!(convert(junk).is_none());
+    }
+
+    #[test]
+    fn an_open_session_has_no_duration() {
+        let row = RawRow {
+            created_at: "2026-11-29T02:08:27.000Z".into(),
+            location: Some("wrld_a:1".into()),
+            world_id: Some("wrld_a".into()),
+            world_name: Some("A".into()),
+            time: Some(0),
+        };
+        assert_eq!(convert(row).unwrap().duration_ms, None);
+    }
+
+    /// Build a throwaway VRCX-shaped database to import from.
+    fn fake_vrcx(path: &Path, rows: &[(&str, &str, &str, i64)]) {
+        let connection = Connection::open(path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE gamelog_location (
+                    id INTEGER PRIMARY KEY, created_at TEXT, location TEXT,
+                    world_id TEXT, world_name TEXT, time INTEGER, group_name TEXT
+                );",
+            )
+            .unwrap();
+        for (created_at, world_id, name, time) in rows {
+            connection
+                .execute(
+                    "INSERT INTO gamelog_location (created_at, location, world_id, world_name, time)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    rusqlite::params![created_at, format!("{world_id}:1~region(us)"), world_id, name, time],
+                )
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn import_inserts_new_visits_and_is_repeatable() {
+        let folder = std::env::temp_dir().join(format!(
+            "vrccm-vrcx-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&folder).unwrap();
+        let source = folder.join("VRCX.sqlite3");
+        fake_vrcx(
+            &source,
+            &[
+                ("2026-11-01T10:00:00.000Z", "wrld_a", "A World", 3_600_000),
+                ("2026-11-02T10:00:00.000Z", "wrld_b", "B World", 1_800_000),
+                ("2026-11-03T10:00:00.000Z", "traveling", "", 0),
+            ],
+        );
+
+        let connection = crate::db::open_memory().unwrap();
+        let first = import(&connection, Some(source.to_str().unwrap())).unwrap();
+        assert_eq!(first.rows_total, 3);
+        assert_eq!(first.rows_usable, 2, "the traveling row is dropped");
+        assert_eq!(first.inserted, 2);
+        assert_eq!(first.total_ms, 5_400_000);
+
+        // Running it again must not double anything.
+        let again = import(&connection, Some(source.to_str().unwrap())).unwrap();
+        assert_eq!(again.inserted, 0);
+        assert_eq!(again.unchanged, 2);
+        assert_eq!(imported_count(&connection).unwrap(), 2);
+
+        let stats = crate::db::visit_stats(&connection, "wrld_a").unwrap();
+        assert_eq!(stats.count, 1);
+        assert_eq!(stats.total_ms, 3_600_000);
+        assert_eq!(stats.timed_count, 1);
+
+        // Clearing removes only what the import added.
+        assert_eq!(clear_imported(&connection).unwrap(), 2);
+        assert_eq!(crate::db::visit_stats(&connection, "wrld_a").unwrap().count, 0);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn import_backfills_a_duration_the_log_did_not_know() {
+        let folder = std::env::temp_dir().join(format!(
+            "vrccm-vrcx-backfill-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&folder).unwrap();
+        let source = folder.join("VRCX.sqlite3");
+        fake_vrcx(
+            &source,
+            &[("2026-11-02T10:00:00.000Z", "wrld_a", "A World", 7_200_000)],
+        );
+
+        let connection = crate::db::open_memory().unwrap();
+        // The same visit, already recorded from the log but with no length.
+        let stamp = local_stamp("2026-11-02T10:00:00.000Z").unwrap();
+        crate::db::note_visit(&connection, "wrld_a", "A World", "wrld_a:1", &stamp).unwrap();
+
+        let preview = preview(&connection, Some(source.to_str().unwrap())).unwrap();
+        assert_eq!(preview.new_visits, 0);
+        assert_eq!(preview.backfilled, 1);
+
+        let report = import(&connection, Some(source.to_str().unwrap())).unwrap();
+        assert_eq!(report.backfilled, 1);
+        assert_eq!(report.inserted, 0);
+        assert_eq!(
+            crate::db::visit_stats(&connection, "wrld_a").unwrap().total_ms,
+            7_200_000
+        );
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+}

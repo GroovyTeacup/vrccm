@@ -18,7 +18,11 @@ import type {
   PictureSort,
   Presence,
   RecentVisit,
+  VisitEntry,
   VisitStats,
+  VrcxPreview,
+  VrcxReport,
+  VrcxStatus,
   WorldPictures,
   MonthCount,
   ReceiptPreview,
@@ -202,8 +206,31 @@ export function worldVisits(id: string): Promise<VisitStats> {
   return invoke("world_visits", { id });
 }
 
+export function worldVisitHistory(id: string, limit?: number): Promise<VisitEntry[]> {
+  return invoke("world_visit_history", { id, limit });
+}
+
 export function visitsRecent(limit?: number): Promise<RecentVisit[]> {
   return invoke("visits_recent", { limit });
+}
+
+/** Whether VRCX's database can be found, and how much was imported before. */
+export function vrcxStatus(): Promise<VrcxStatus> {
+  return invoke("vrcx_status");
+}
+
+/** What an import would do, without doing it. */
+export function vrcxPreview(path?: string): Promise<VrcxPreview> {
+  return invoke("vrcx_preview", { path });
+}
+
+export function vrcxImport(path?: string): Promise<VrcxReport> {
+  return invoke("vrcx_import", { path });
+}
+
+/** Remove imported visits, keeping the ones the log recorded. */
+export function vrcxClear(): Promise<number> {
+  return invoke("vrcx_clear");
 }
 
 /**

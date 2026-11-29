@@ -53,6 +53,11 @@ pub struct VisitStats {
     pub count: i64,
     pub first_at: Option<String>,
     pub last_at: Option<String>,
+    /// Sum of the durations that are known. Visits whose length was never
+    /// recorded contribute nothing rather than a guess, so this is a floor.
+    pub total_ms: i64,
+    /// How many of the visits have a known duration.
+    pub timed_count: i64,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -63,6 +68,8 @@ pub struct RecentVisit {
     pub last_at: String,
     pub count: i64,
     pub in_library: bool,
+    /// Total time spent, from the visits whose length is known.
+    pub total_ms: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -78,6 +85,10 @@ pub struct SearchQuery {
     pub release_statuses: Vec<String>,
     #[serde(default)]
     pub favorited_only: bool,
+    /// Only worlds that have never been entered. The inverse of the visit
+    /// counter: useful for finding what is in the library but never played.
+    #[serde(default)]
+    pub never_visited: bool,
     #[serde(default)]
     pub author_id: String,
     #[serde(default)]
@@ -119,7 +130,7 @@ pub fn init(connection: &Connection) -> Result<(), String> {
             .execute_batch(SCHEMA)
             .map_err(|error| error.to_string())?;
         connection
-            .pragma_update(None, "user_version", 6_i64)
+            .pragma_update(None, "user_version", 9_i64)
             .map_err(|error| error.to_string())?;
     } else if version < 2 {
         connection
@@ -216,6 +227,102 @@ pub fn init(connection: &Connection) -> Result<(), String> {
             .map_err(|error| error.to_string())?;
         connection
             .pragma_update(None, "user_version", 6_i64)
+            .map_err(|error| error.to_string())?;
+    }
+    if version != 0 && version < 7 {
+        // How long each visit lasted, and which side recorded it. The columns
+        // are added to a table that may already hold rows, so both need a
+        // default that keeps existing visits valid: unknown duration, log
+        // origin (the only way a row could have existed before this version).
+        connection
+            .execute_batch(
+                "ALTER TABLE world_visits ADD COLUMN duration_ms INTEGER;
+                 ALTER TABLE world_visits ADD COLUMN source TEXT NOT NULL DEFAULT 'log';
+                 CREATE INDEX IF NOT EXISTS idx_world_visits_source ON world_visits(source);",
+            )
+            .map_err(|error| error.to_string())?;
+        connection
+            .pragma_update(None, "user_version", 7_i64)
+            .map_err(|error| error.to_string())?;
+    }
+    if version != 0 && version < 8 {
+        // Saved filters gain the "never visited" flag so a filter built around
+        // "what have I not played yet" comes back as it was left. The table is
+        // created first because a database can be old enough to have skipped
+        // it entirely, and `pragma_table_info` guards the ALTER for installs
+        // that already have the column.
+        connection
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS saved_filters (
+                    id INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+                    query TEXT NOT NULL DEFAULT '',
+                    tags TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(tags)),
+                    platforms TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(platforms)),
+                    release_statuses TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(release_statuses)),
+                    favorited_only INTEGER NOT NULL DEFAULT 0 CHECK (favorited_only IN (0, 1)),
+                    never_visited INTEGER NOT NULL DEFAULT 0 CHECK (never_visited IN (0, 1)),
+                    sort TEXT NOT NULL DEFAULT 'added',
+                    author_id TEXT NOT NULL DEFAULT '',
+                    author_name TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                );",
+            )
+            .map_err(|error| error.to_string())?;
+        let columns: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('saved_filters') WHERE name = 'never_visited'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        if columns == 0 {
+            connection
+                .execute_batch(
+                    "ALTER TABLE saved_filters ADD COLUMN never_visited INTEGER NOT NULL DEFAULT 0;",
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        connection
+            .pragma_update(None, "user_version", 8_i64)
+            .map_err(|error| error.to_string())?;
+    }
+    if version != 0 && version < 10 {
+        // `app_meta` gives the in-progress visit somewhere to live across a
+        // restart; before this it was memory-only, so a restart lost the
+        // ability to ever close that visit.
+        //
+        // A short-lived build also added an `estimated` column for durations
+        // inferred from the next visit. Guessing was dropped because that gap
+        // also contains menu time and time away, so the column is removed
+        // again here rather than left as dead weight on installs that saw it.
+        connection
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS app_meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                 );",
+            )
+            .map_err(|error| error.to_string())?;
+        let guessed: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('world_visits') WHERE name = 'estimated'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        if guessed > 0 {
+            // Clear the guesses first, so dropping the column cannot leave a
+            // fabricated duration with nothing marking it as invented.
+            connection
+                .execute_batch(
+                    "UPDATE world_visits SET duration_ms = NULL WHERE estimated = 1;
+                     ALTER TABLE world_visits DROP COLUMN estimated;",
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        connection
+            .pragma_update(None, "user_version", 10_i64)
             .map_err(|error| error.to_string())?;
     }
     Ok(())
@@ -529,6 +636,8 @@ pub struct SavedFilter {
     pub platforms: Vec<String>,
     pub release_statuses: Vec<String>,
     pub favorited_only: bool,
+    #[serde(default)]
+    pub never_visited: bool,
     pub sort: String,
     #[serde(default)]
     pub author_id: String,
@@ -619,8 +728,8 @@ fn normalize_user_tag(name: &str) -> Option<String> {
 pub fn list_saved_filters(connection: &Connection) -> Result<Vec<SavedFilter>, String> {
     let mut statement = connection
         .prepare(
-            "SELECT id, name, query, tags, platforms, release_statuses, favorited_only, sort,
-                    author_id, author_name
+            "SELECT id, name, query, tags, platforms, release_statuses, favorited_only,
+                    never_visited, sort, author_id, author_name
              FROM saved_filters
              ORDER BY name COLLATE NOCASE",
         )
@@ -645,15 +754,16 @@ pub fn save_filter(connection: &Connection, filter: &SavedFilter) -> Result<Save
     connection
         .execute(
             "INSERT INTO saved_filters (
-                name, query, tags, platforms, release_statuses, favorited_only, sort,
-                author_id, author_name, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                name, query, tags, platforms, release_statuses, favorited_only,
+                never_visited, sort, author_id, author_name, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(name) DO UPDATE SET
                 query = excluded.query,
                 tags = excluded.tags,
                 platforms = excluded.platforms,
                 release_statuses = excluded.release_statuses,
                 favorited_only = excluded.favorited_only,
+                never_visited = excluded.never_visited,
                 sort = excluded.sort,
                 author_id = excluded.author_id,
                 author_name = excluded.author_name",
@@ -664,6 +774,7 @@ pub fn save_filter(connection: &Connection, filter: &SavedFilter) -> Result<Save
                 platforms,
                 statuses,
                 if filter.favorited_only { 1 } else { 0 },
+                if filter.never_visited { 1 } else { 0 },
                 if filter.sort.is_empty() {
                     "added"
                 } else {
@@ -677,8 +788,8 @@ pub fn save_filter(connection: &Connection, filter: &SavedFilter) -> Result<Save
         .map_err(|error| error.to_string())?;
     connection
         .query_row(
-            "SELECT id, name, query, tags, platforms, release_statuses, favorited_only, sort,
-                    author_id, author_name
+            "SELECT id, name, query, tags, platforms, release_statuses, favorited_only,
+                    never_visited, sort, author_id, author_name
              FROM saved_filters WHERE name = ?1",
             params![name],
             read_saved_filter,
@@ -698,6 +809,7 @@ fn read_saved_filter(row: &rusqlite::Row<'_>) -> rusqlite::Result<SavedFilter> {
     let platforms: String = row.get(4)?;
     let statuses: String = row.get(5)?;
     let favorited: i64 = row.get(6)?;
+    let never_visited: i64 = row.get(7)?;
     Ok(SavedFilter {
         id: row.get(0)?,
         name: row.get(1)?,
@@ -706,9 +818,10 @@ fn read_saved_filter(row: &rusqlite::Row<'_>) -> rusqlite::Result<SavedFilter> {
         platforms: serde_json::from_str(&platforms).unwrap_or_default(),
         release_statuses: serde_json::from_str(&statuses).unwrap_or_default(),
         favorited_only: favorited != 0,
-        sort: row.get(7)?,
-        author_id: row.get(8)?,
-        author_name: row.get(9)?,
+        never_visited: never_visited != 0,
+        sort: row.get(8)?,
+        author_id: row.get(9)?,
+        author_name: row.get(10)?,
     })
 }
 
@@ -803,11 +916,14 @@ pub fn search(connection: &Connection, query: &SearchQuery) -> Result<Vec<WorldD
     let statuses: Vec<String> = query
         .release_statuses
         .iter()
-        .map(|status| status.trim().to_string())
+        .map(|status| status.trim().to_lowercase())
         .filter(|status| !status.is_empty())
         .collect();
     if !statuses.is_empty() {
-        sql.push_str(" AND w.release_status IN (");
+        // VRChat reports the status lowercased ("public"), while the filter
+        // chip reads "Public". Compare lowercased so both spellings match, and
+        // a filter saved before the chips used ids keeps working.
+        sql.push_str(" AND LOWER(w.release_status) IN (");
         sql.push_str(&placeholders(statuses.len()));
         sql.push(')');
         for status in statuses {
@@ -817,6 +933,14 @@ pub fn search(connection: &Connection, query: &SearchQuery) -> Result<Vec<WorldD
 
     if query.favorited_only {
         sql.push_str(" AND w.favorited = 1");
+    }
+
+    // Against the visits table rather than `worlds.last_visited_at`: the cache
+    // is only written when a visit is recorded through the watcher, while the
+    // table also holds years of imported history. A world visited before this
+    // install existed is not unvisited.
+    if query.never_visited {
+        sql.push_str(" AND NOT EXISTS (SELECT 1 FROM world_visits v WHERE v.world_id = w.id)");
     }
 
     let author_id = query.author_id.trim();
@@ -844,6 +968,16 @@ fn order_clause(sort: &str) -> &'static str {
         "visited" => "ORDER BY COALESCE(w.last_visited_at, '') DESC, w.id ASC",
         "myvisits" => {
             "ORDER BY (SELECT COUNT(*) FROM world_visits v WHERE v.world_id = w.id) DESC, \
+             COALESCE(w.last_visited_at, '') DESC, w.id ASC"
+        }
+        // Summed rather than averaged: the question this answers is "where have
+        // I actually spent my time", and one long session should count for more
+        // than several short ones. A world whose visits were never timed sums to
+        // zero and sorts with the rest of the unknowns instead of outranking
+        // them, which is the honest ordering — it is not known to be more.
+        "timespent" => {
+            "ORDER BY COALESCE((SELECT SUM(v.duration_ms) FROM world_visits v \
+             WHERE v.world_id = w.id), 0) DESC, \
              COALESCE(w.last_visited_at, '') DESC, w.id ASC"
         }
         "favorites" => "ORDER BY COALESCE(w.api_favorite_count, -1) DESC, w.id ASC",
@@ -986,8 +1120,8 @@ pub fn note_visit(
 ) -> Result<bool, String> {
     let inserted = connection
         .execute(
-            "INSERT INTO world_visits (world_id, world_name, location, entered_at)
-             VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO world_visits (world_id, world_name, location, entered_at, source)
+             VALUES (?1, ?2, ?3, ?4, 'log')
              ON CONFLICT(world_id, entered_at) DO NOTHING",
             params![id, name.trim(), location, at],
         )
@@ -1005,12 +1139,62 @@ pub fn note_visit(
     Ok(true)
 }
 
+/// Fill in how long a visit lasted, from a leave line or from the last line the
+/// session wrote.
+///
+/// Only rows that are still open are touched: a duration already recorded (by
+/// an earlier replay, or by a VRCX import that knows better) is never
+/// overwritten with a later guess.
+pub fn note_leave(connection: &Connection, id: &str, at: &str, duration_ms: i64) -> Result<(), String> {
+    if duration_ms <= 0 {
+        return Ok(());
+    }
+    connection
+        .execute(
+            "UPDATE world_visits SET duration_ms = ?3
+             WHERE world_id = ?1 AND entered_at = ?2 AND duration_ms IS NULL",
+            params![id, at, duration_ms],
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+/// Read a value from `app_meta`.
+pub fn meta_get(connection: &Connection, key: &str) -> Result<Option<String>, String> {
+    connection
+        .query_row(
+            "SELECT value FROM app_meta WHERE key = ?1",
+            params![key],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())
+}
+
+/// Write or clear a value in `app_meta`. A `None` removes the key.
+pub fn meta_set(connection: &Connection, key: &str, value: Option<&str>) -> Result<(), String> {
+    match value {
+        Some(value) => connection
+            .execute(
+                "INSERT INTO app_meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )
+            .map_err(|error| error.to_string())?,
+        None => connection
+            .execute("DELETE FROM app_meta WHERE key = ?1", params![key])
+            .map_err(|error| error.to_string())?,
+    };
+    Ok(())
+}
+
 /// Visit count and first/last entry for one world, counting entries made
 /// before the world was added to the library.
 pub fn visit_stats(connection: &Connection, id: &str) -> Result<VisitStats, String> {
     connection
         .query_row(
-            "SELECT COUNT(*), MIN(entered_at), MAX(entered_at)
+            "SELECT COUNT(*), MIN(entered_at), MAX(entered_at),
+                    COALESCE(SUM(duration_ms), 0), COUNT(duration_ms)
              FROM world_visits WHERE world_id = ?1",
             params![id],
             |row| {
@@ -1018,9 +1202,43 @@ pub fn visit_stats(connection: &Connection, id: &str) -> Result<VisitStats, Stri
                     count: row.get(0)?,
                     first_at: row.get(1)?,
                     last_at: row.get(2)?,
+                    total_ms: row.get(3)?,
+                    timed_count: row.get(4)?,
                 })
             },
         )
+        .map_err(|error| error.to_string())
+}
+
+/// One visit, for the history list under a world's stats.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct VisitEntry {
+    pub entered_at: String,
+    pub duration_ms: Option<i64>,
+    pub source: String,
+}
+
+/// Most recent visits to one world, newest first.
+pub fn visit_history(connection: &Connection, id: &str, limit: usize) -> Result<Vec<VisitEntry>, String> {
+    let mut statement = connection
+        .prepare(
+            "SELECT entered_at, duration_ms, source FROM world_visits
+             WHERE world_id = ?1
+             ORDER BY entered_at DESC
+             LIMIT ?2",
+        )
+        .map_err(|error| error.to_string())?;
+    let rows = statement
+        .query_map(params![id, limit as i64], |row| {
+            Ok(VisitEntry {
+                entered_at: row.get(0)?,
+                duration_ms: row.get(1)?,
+                source: row.get(2)?,
+            })
+        })
+        .map_err(|error| error.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>()
         .map_err(|error| error.to_string())
 }
 
@@ -1064,7 +1282,8 @@ pub fn recent_visits(connection: &Connection, limit: usize) -> Result<Vec<Recent
                     COALESCE(NULLIF(w.name, ''), NULLIF(v.world_name, ''), v.world_id),
                     MAX(v.entered_at),
                     COUNT(*),
-                    w.id IS NOT NULL
+                    w.id IS NOT NULL,
+                    COALESCE(SUM(v.duration_ms), 0)
              FROM world_visits v
              LEFT JOIN worlds w ON w.id = v.world_id
              GROUP BY v.world_id
@@ -1080,6 +1299,7 @@ pub fn recent_visits(connection: &Connection, limit: usize) -> Result<Vec<Recent
                 last_at: row.get(2)?,
                 count: row.get(3)?,
                 in_library: row.get::<_, i64>(4)? != 0,
+                total_ms: row.get(5)?,
             })
         })
         .map_err(|error| error.to_string())?;
@@ -1139,7 +1359,70 @@ mod tests {
         let version: i64 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 6);
+        assert_eq!(version, 10);
+    }
+
+    #[test]
+    fn a_version_six_database_gains_duration_and_source() {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        // The shape a v6 install left behind: visits with no length and no
+        // record of where they came from.
+        connection
+            .execute_batch(
+                "CREATE TABLE worlds (
+                    id TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '',
+                    description TEXT NOT NULL DEFAULT '', author_id TEXT NOT NULL DEFAULT '',
+                    author_name TEXT NOT NULL DEFAULT '', capacity INTEGER,
+                    recommended_capacity INTEGER, release_status TEXT NOT NULL DEFAULT '',
+                    image_url TEXT NOT NULL DEFAULT '', thumbnail_image_url TEXT NOT NULL DEFAULT '',
+                    thumbnail_path TEXT, created_at TEXT, updated_at TEXT,
+                    publication_date TEXT, labs_publication_date TEXT, visits INTEGER,
+                    api_favorite_count INTEGER, preview_youtube_id TEXT,
+                    platforms TEXT NOT NULL DEFAULT '[]',
+                    added_at TEXT NOT NULL, last_refreshed_at TEXT,
+                    favorited INTEGER NOT NULL DEFAULT 0, fetch_error TEXT, last_visited_at TEXT
+                );
+                CREATE TABLE world_visits (
+                    id INTEGER PRIMARY KEY, world_id TEXT NOT NULL,
+                    world_name TEXT NOT NULL DEFAULT '', location TEXT NOT NULL DEFAULT '',
+                    entered_at TEXT NOT NULL, UNIQUE (world_id, entered_at)
+                );
+                CREATE TABLE saved_filters (
+                    id INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+                    query TEXT NOT NULL DEFAULT '',
+                    tags TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(tags)),
+                    platforms TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(platforms)),
+                    release_statuses TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(release_statuses)),
+                    favorited_only INTEGER NOT NULL DEFAULT 0 CHECK (favorited_only IN (0, 1)),
+                    sort TEXT NOT NULL DEFAULT 'added',
+                    author_id TEXT NOT NULL DEFAULT '',
+                    author_name TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+                INSERT INTO world_visits (world_id, world_name, entered_at)
+                    VALUES ('wrld_a', 'A', '2026-11-01T10:00:00');
+                PRAGMA user_version = 6;",
+            )
+            .unwrap();
+
+        init(&connection).unwrap();
+
+        let version: i64 = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 10);
+        // The existing visit survives with an unknown duration and a log
+        // origin, which is the only way it could have been recorded.
+        let (duration, source): (Option<i64>, String) = connection
+            .query_row(
+                "SELECT duration_ms, source FROM world_visits WHERE world_id = 'wrld_a'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(duration, None);
+        assert_eq!(source, "log");
     }
 
     #[test]
@@ -1269,6 +1552,7 @@ mod tests {
                 platforms: vec![],
                 release_statuses: vec![],
                 favorited_only: false,
+                never_visited: false,
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "added".into(),
@@ -1286,6 +1570,7 @@ mod tests {
                 platforms: vec![],
                 release_statuses: vec![],
                 favorited_only: false,
+                never_visited: false,
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "name".into(),
@@ -1303,6 +1588,7 @@ mod tests {
                 platforms: vec![],
                 release_statuses: vec![],
                 favorited_only: false,
+                never_visited: false,
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "name".into(),
@@ -1319,6 +1605,7 @@ mod tests {
                 platforms: vec![],
                 release_statuses: vec![],
                 favorited_only: false,
+                never_visited: false,
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "added".into(),
@@ -1335,6 +1622,7 @@ mod tests {
                 platforms: vec!["android".into()],
                 release_statuses: vec!["private".into()],
                 favorited_only: false,
+                never_visited: false,
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "visits".into(),
@@ -1344,6 +1632,26 @@ mod tests {
         assert_eq!(quest.len(), 1);
         assert_eq!(quest[0].name, "Quiet Room");
 
+        // The filter chips read "Private" while the API stores "private"; the
+        // capitalised spelling has to match the same rows.
+        let capitalised = search(
+            &connection,
+            &SearchQuery {
+                query: String::new(),
+                tags: vec![],
+                platforms: vec![],
+                release_statuses: vec!["Private".into(), "Hidden".into()],
+                favorited_only: false,
+                never_visited: false,
+                author_id: String::new(),
+                author_name: String::new(),
+                sort: "visits".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(capitalised.len(), 1);
+        assert_eq!(capitalised[0].name, "Quiet Room");
+
         let favorites = search(
             &connection,
             &SearchQuery {
@@ -1352,6 +1660,7 @@ mod tests {
                 platforms: vec![],
                 release_statuses: vec![],
                 favorited_only: true,
+                never_visited: false,
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "updated".into(),
@@ -1369,6 +1678,7 @@ mod tests {
                 platforms: vec![],
                 release_statuses: vec![],
                 favorited_only: false,
+                never_visited: false,
                 author_id: "usr_1".into(),
                 author_name: String::new(),
                 sort: "added".into(),
@@ -1386,6 +1696,7 @@ mod tests {
                 platforms: vec![],
                 release_statuses: vec![],
                 favorited_only: false,
+                never_visited: false,
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "added".into(),
@@ -1402,6 +1713,7 @@ mod tests {
                 platforms: vec![],
                 release_statuses: vec![],
                 favorited_only: false,
+                never_visited: false,
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "name".into(),
@@ -1418,6 +1730,7 @@ mod tests {
                 platforms: vec![],
                 release_statuses: vec![],
                 favorited_only: false,
+                never_visited: false,
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "added".into(),
@@ -1435,6 +1748,7 @@ mod tests {
                 platforms: vec![],
                 release_statuses: vec![],
                 favorited_only: false,
+                never_visited: false,
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "name".into(),
@@ -1452,6 +1766,7 @@ mod tests {
                 platforms: vec![],
                 release_statuses: vec![],
                 favorited_only: false,
+                never_visited: false,
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "added".into(),
@@ -1469,12 +1784,140 @@ mod tests {
                 platforms: vec![],
                 release_statuses: vec![],
                 favorited_only: false,
+                never_visited: false,
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "added".into(),
             },
         )
         .is_err());
+    }
+
+    /// A world with no visit row is "unvisited", and the time-spent order
+    /// ranks by the summed duration rather than by visit count.
+    #[test]
+    fn search_filters_unvisited_and_orders_by_time_spent() {
+        let connection = open_memory().unwrap();
+        let played = sample();
+        save_mapped(&connection, &played, None, "2026-11-26T01:00:00Z").unwrap();
+        let mut idle = played.clone();
+        idle.id = "wrld_aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".into();
+        idle.name = "Quiet Room".into();
+        save_mapped(&connection, &idle, None, "2026-11-26T02:00:00Z").unwrap();
+
+        // Two short visits to the first world, one longer visit to the second:
+        // ordering by total time must put the second first even though the
+        // first has more visits.
+        note_visit(&connection, &played.id, "Forge", "a:1", "2026-11-27T10:00:00").unwrap();
+        note_leave(&connection, &played.id, "2026-11-27T10:00:00", 30 * 60 * 1000).unwrap();
+        note_visit(&connection, &played.id, "Forge", "a:2", "2026-11-27T12:00:00").unwrap();
+        note_leave(&connection, &played.id, "2026-11-27T12:00:00", 30 * 60 * 1000).unwrap();
+        note_visit(&connection, &idle.id, "Quiet Room", "b:1", "2026-11-27T14:00:00").unwrap();
+        note_leave(&connection, &idle.id, "2026-11-27T14:00:00", 3 * 60 * 60 * 1000).unwrap();
+
+        let by_time = search(
+            &connection,
+            &SearchQuery {
+                query: String::new(),
+                tags: vec![],
+                platforms: vec![],
+                release_statuses: vec![],
+                favorited_only: false,
+                never_visited: false,
+                author_id: String::new(),
+                author_name: String::new(),
+                sort: "timespent".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(by_time.len(), 2);
+        assert_eq!(by_time[0].id, idle.id);
+
+        let unvisited = search(
+            &connection,
+            &SearchQuery {
+                query: String::new(),
+                tags: vec![],
+                platforms: vec![],
+                release_statuses: vec![],
+                favorited_only: false,
+                never_visited: true,
+                author_id: String::new(),
+                author_name: String::new(),
+                sort: "added".into(),
+            },
+        )
+        .unwrap();
+        assert!(unvisited.is_empty());
+
+        // A third world that was never entered is the only one left.
+        let mut fresh = played.clone();
+        fresh.id = "wrld_bbbbbbbb-cccc-dddd-eeee-ffffffffffff".into();
+        fresh.name = "Untouched".into();
+        save_mapped(&connection, &fresh, None, "2026-11-26T03:00:00Z").unwrap();
+        let unvisited = search(
+            &connection,
+            &SearchQuery {
+                query: String::new(),
+                tags: vec![],
+                platforms: vec![],
+                release_statuses: vec![],
+                favorited_only: false,
+                never_visited: true,
+                author_id: String::new(),
+                author_name: String::new(),
+                sort: "added".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(unvisited.len(), 1);
+        assert_eq!(unvisited[0].id, fresh.id);
+    }
+
+    /// An unknown length stays unknown: a visit with no leave line is never
+    /// filled from the next visit's start, because that gap also contains menu
+    /// time and time away from VRChat.
+    #[test]
+    fn an_open_visit_stays_untimed() {
+        let connection = open_memory().unwrap();
+        note_visit(&connection, "wrld_1", "One", "a:1", "2026-11-27T10:00:00").unwrap();
+        note_visit(&connection, "wrld_2", "Two", "b:1", "2026-11-27T10:30:00").unwrap();
+
+        let stats = visit_stats(&connection, "wrld_1").unwrap();
+        assert_eq!(stats.total_ms, 0);
+        assert_eq!(stats.count, 1);
+        assert_eq!(stats.timed_count, 0);
+    }
+
+    /// A recorded duration is never overwritten, so a replayed log or a VRCX
+    /// import that knows better cannot be clobbered by a later close.
+    #[test]
+    fn a_known_duration_is_not_overwritten() {
+        let connection = open_memory().unwrap();
+        note_visit(&connection, "wrld_1", "One", "a:1", "2026-11-27T10:00:00").unwrap();
+        note_leave(&connection, "wrld_1", "2026-11-27T10:00:00", 20 * 60 * 1000).unwrap();
+        note_leave(&connection, "wrld_1", "2026-11-27T10:00:00", 99 * 60 * 1000).unwrap();
+        assert_eq!(visit_stats(&connection, "wrld_1").unwrap().total_ms, 20 * 60 * 1000);
+    }
+
+    /// The open visit has to survive a restart, because it is the only record
+    /// that a visit was ever in progress.
+    #[test]
+    fn the_open_visit_roundtrips_through_meta() {
+        let connection = open_memory().unwrap();
+        assert_eq!(meta_get(&connection, "open_visit").unwrap(), None);
+        meta_set(&connection, "open_visit", Some(r#"{"world_id":"wrld_1"}"#)).unwrap();
+        assert_eq!(
+            meta_get(&connection, "open_visit").unwrap().as_deref(),
+            Some(r#"{"world_id":"wrld_1"}"#)
+        );
+        meta_set(&connection, "open_visit", Some(r#"{"world_id":"wrld_2"}"#)).unwrap();
+        assert_eq!(
+            meta_get(&connection, "open_visit").unwrap().as_deref(),
+            Some(r#"{"world_id":"wrld_2"}"#)
+        );
+        meta_set(&connection, "open_visit", None).unwrap();
+        assert_eq!(meta_get(&connection, "open_visit").unwrap(), None);
     }
 
     #[test]
@@ -1525,6 +1968,7 @@ mod tests {
                 platforms: vec![],
                 release_statuses: vec![],
                 favorited_only: false,
+                never_visited: false,
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "added".into(),
@@ -1542,6 +1986,7 @@ mod tests {
                 platforms: vec![],
                 release_statuses: vec![],
                 favorited_only: false,
+                never_visited: false,
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "added".into(),
@@ -1558,6 +2003,7 @@ mod tests {
                 platforms: vec![],
                 release_statuses: vec![],
                 favorited_only: false,
+                never_visited: false,
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "added".into(),
@@ -1576,6 +2022,7 @@ mod tests {
                 platforms: vec!["standalonewindows".into()],
                 release_statuses: vec!["public".into()],
                 favorited_only: true,
+                never_visited: false,
                 sort: "name".into(),
                 author_id: "usr_1".into(),
                 author_name: "Someone".into(),
@@ -1754,6 +2201,7 @@ mod tests {
                 platforms: Vec::new(),
                 release_statuses: Vec::new(),
                 favorited_only: false,
+                never_visited: false,
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "myvisits".into(),

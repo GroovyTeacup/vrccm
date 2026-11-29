@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use chrono::NaiveDateTime;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::db;
@@ -19,6 +19,16 @@ const SHOT_SETTLE: Duration = Duration::from_secs(12);
 const SHOT_GIVE_UP: Duration = Duration::from_secs(120);
 const RECENT_SHOT: i64 = 90;
 
+/// How long a log can go unwritten before the session is presumed dead. VRChat
+/// writes often enough that a real session never goes quiet this long; a log
+/// this stale means the client was killed and will never print a leave line.
+/// Generous on purpose, because closing early loses real time in the world.
+const STALE_SESSION: Duration = Duration::from_secs(20 * 60);
+
+/// `app_meta` key holding the visit in progress. Persisted rather than kept in
+/// memory so a restart can still close the visit the log never closed.
+const OPEN_VISIT_KEY: &str = "open_visit";
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Presence {
@@ -28,10 +38,30 @@ pub struct Presence {
     pub in_library: bool,
 }
 
+/// The visit in progress, as carried between ticks and across restarts.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct OpenVisit {
+    world_id: String,
+    entered_at: String,
+    /// The log the visit was seen in. A different newest log means that session
+    /// ended, so the visit has to be closed where that file left off.
+    file: String,
+    /// The last stamp seen in that log. This is where the visit is closed when
+    /// the session ends without a leave line, which is what a hard quit or a
+    /// crash looks like.
+    last_stamp: String,
+}
+
 #[derive(Clone)]
 struct FileCursor {
     position: u64,
     pending_name: String,
+    /// The last `Joining wrld_…` line, waiting for the confirmation that the
+    /// instance was actually entered. A join request that never gets one was
+    /// refused and must not become a visit.
+    pending_join: Option<(String, String, String)>,
+    /// Stamp of the last line read, used to close an abandoned visit.
+    last_stamp: String,
 }
 
 struct Tick {
@@ -52,13 +82,19 @@ struct PendingShot {
 
 #[derive(Debug, PartialEq, Eq)]
 enum LogEvent {
-    Joined {
+    /// A join request. Not a visit on its own: the instance can still refuse it
+    /// (full, private, timed out) and the client drops back to the menu, which
+    /// would otherwise be recorded as a visit that never happened.
+    Joining {
         world_id: String,
-        world_name: String,
         location: String,
         at: String,
     },
-    Left,
+    /// The client is actually in the room now. This is the point a visit
+    /// starts, and it is the confirmation the join request never was.
+    EnteredRoom { world_name: String, at: String },
+    /// Leaving the room, with the log's stamp so the visit can be timed.
+    Left { at: String },
     Screenshot { path: String },
 }
 
@@ -113,6 +149,8 @@ fn poll(app: &AppHandle, mut files: HashMap<String, FileCursor>, caught_up: bool
                     files.entry(path).or_insert(FileCursor {
                         position: position.max(0) as u64,
                         pending_name: String::new(),
+                        pending_join: None,
+                        last_stamp: String::new(),
                     });
                 }
             }
@@ -122,13 +160,62 @@ fn poll(app: &AppHandle, mut files: HashMap<String, FileCursor>, caught_up: bool
     let previous = state.presence.lock().ok().and_then(|presence| presence.clone());
     let mut current = if caught_up { previous.clone() } else { None };
     let mut visits: Vec<(String, String, String, String)> = Vec::new();
+    // (world_id, entered_at, closed_at). A leave line and a session's last
+    // written line are both real evidence of when the visit ended.
+    let mut leaves: Vec<(String, String, String)> = Vec::new();
     let mut screenshots = Vec::new();
+    // The visit in progress, restored from the database so a restart can still
+    // close a visit whose leave line was never written.
+    let mut open_visit = load_open_visit(&state);
+
+    // A new log file means a new VRChat session. The previous session is over,
+    // so its open visit is closed at the last line that session printed. This
+    // is the case a hard quit leaves behind: no leave line, just a new file.
+    if let Some(open) = open_visit.as_ref() {
+        if newest.as_deref() != Some(open.file.as_str()) {
+            // Prefer the file's real tail over the stamp remembered from the
+            // last tick: if VRCCM was closed while VRChat kept running, the
+            // remembered stamp is stale and would end the visit early.
+            let closed_at = tail_stamp(Path::new(&open.file))
+                .filter(|stamp| stamp.as_str() > open.last_stamp.as_str())
+                .unwrap_or_else(|| open.last_stamp.clone());
+            if !closed_at.is_empty() {
+                // The session stopped writing while the visit was still open,
+                // which means VRChat never left the world: the last line the
+                // session printed is when it ended.
+                leaves.push((
+                    open.world_id.clone(),
+                    open.entered_at.clone(),
+                    closed_at,
+                ));
+            }
+            open_visit = None;
+            current = None;
+        } else if log_is_stale(Path::new(&open.file), STALE_SESSION) {
+            // Same log, but nothing has written to it for a long while, so
+            // VRChat is not running: it was killed or crashed without leaving
+            // a line. Nothing else will ever close this visit, so it is closed
+            // at the last thing the session wrote, which is the last moment it
+            // was known to be active.
+            if let Some(closed_at) = tail_stamp(Path::new(&open.file)) {
+                leaves.push((
+                    open.world_id.clone(),
+                    open.entered_at.clone(),
+                    closed_at,
+                ));
+            }
+            open_visit = None;
+            current = None;
+        }
+    }
 
     for path in &logs {
         let key = path.to_string_lossy().to_string();
         let cursor = files.entry(key.clone()).or_insert(FileCursor {
             position: 0,
             pending_name: String::new(),
+            pending_join: None,
+            last_stamp: String::new(),
         });
         let length = match std::fs::metadata(path) {
             Ok(metadata) => metadata.len(),
@@ -158,14 +245,48 @@ fn poll(app: &AppHandle, mut files: HashMap<String, FileCursor>, caught_up: bool
         cursor.position = read_from + bytes as u64;
         for line in lines {
             let recent = is_recent(&line);
+            // Only a line with a stamp of its own advances the log's clock; a
+            // continuation line (a stack trace, a wrapped notification) has no
+            // time of its own and would otherwise look like fresh output.
+            if let Some(stamp) = log_stamp_opt(&line) {
+                cursor.last_stamp = stamp;
+            }
             match parse_line(&line, &mut cursor.pending_name) {
-                Some(LogEvent::Joined {
+                Some(LogEvent::Joining {
                     world_id,
-                    world_name,
                     location,
                     at,
                 }) => {
-                    visits.push((world_id.clone(), world_name.clone(), location.clone(), at));
+                    // Remembered, not counted. Only the confirmation line below
+                    // turns it into a visit.
+                    cursor.pending_join = Some((world_id, location, at));
+                }
+                Some(LogEvent::EnteredRoom { world_name, at }) => {
+                    let Some((world_id, location, _joined_at)) = cursor.pending_join.take() else {
+                        continue;
+                    };
+                    let world_name = if world_name.trim().is_empty() {
+                        cursor.pending_name.clone()
+                    } else {
+                        world_name
+                    };
+                    // Entering somewhere new while a visit is still open means
+                    // the log never printed a leave (a crash or a hard quit).
+                    // The only bound is this join, and that gap includes time
+                    // in the menu and loading screens, so the previous visit's
+                    // length is genuinely unknown. It stays NULL rather than
+                    // being filled with a number that over-counts.
+                    open_visit = None;
+                    // The visit starts when the room was entered, not when the
+                    // join was requested: the request can sit in a loading
+                    // screen for a while, and that is not time in the world.
+                    visits.push((world_id.clone(), world_name.clone(), location.clone(), at.clone()));
+                    open_visit = Some(OpenVisit {
+                        world_id: world_id.clone(),
+                        entered_at: at.clone(),
+                        file: key.clone(),
+                        last_stamp: at.clone(),
+                    });
                     current = Some(Presence {
                         world_id,
                         world_name,
@@ -173,11 +294,23 @@ fn poll(app: &AppHandle, mut files: HashMap<String, FileCursor>, caught_up: bool
                         in_library: false,
                     });
                 }
-                Some(LogEvent::Left) => current = None,
+                Some(LogEvent::Left { at }) => {
+                    cursor.pending_join = None;
+                    if let Some(open) = open_visit.take() {
+                        leaves.push((open.world_id, open.entered_at, at));
+                    }
+                    current = None;
+                }
                 Some(LogEvent::Screenshot { path }) if caught_up || recent => {
                     screenshots.push(PathBuf::from(path));
                 }
                 _ => {}
+            }
+        }
+        // Keep the open visit's closing point current as the log grows.
+        if let Some(open) = open_visit.as_mut() {
+            if open.file == key && !cursor.last_stamp.is_empty() {
+                open.last_stamp = cursor.last_stamp.clone();
             }
         }
     }
@@ -189,9 +322,24 @@ fn poll(app: &AppHandle, mut files: HashMap<String, FileCursor>, caught_up: bool
             visits_changed = true;
         }
     }
+    for (id, entered_at, left_at) in &leaves {
+        // A clock change or a corrupted stamp can put the leave before the
+        // join; a negative duration is worse than none, so it is skipped.
+        if let Some(duration) = duration_between(entered_at, left_at) {
+            db::note_leave(&connection, id, entered_at, duration)?;
+        }
+    }
     for (path, cursor) in &files {
         db::save_log_offset(&connection, path, cursor.position as i64)?;
     }
+    db::meta_set(
+        &connection,
+        OPEN_VISIT_KEY,
+        open_visit
+            .as_ref()
+            .and_then(|open| serde_json::to_string(open).ok())
+            .as_deref(),
+    )?;
     if let Some(presence) = &mut current {
         presence.in_library = db::world_exists(&connection, &presence.world_id)?;
     }
@@ -389,6 +537,49 @@ enum IndexOutcome {
     Later,
 }
 
+fn load_open_visit(state: &AppState) -> Option<OpenVisit> {
+    let connection = state.db.lock().ok()?;
+    let stored = db::meta_get(&connection, OPEN_VISIT_KEY).ok()??;
+    serde_json::from_str(&stored).ok()
+}
+
+/// Stamp of the last line in a log, or None when it cannot be read.
+///
+/// Used to end a visit at the moment its session actually stopped, which is
+/// more accurate than the stamp remembered from the last tick when VRCCM was
+/// not running for the whole session.
+fn tail_stamp(path: &Path) -> Option<String> {
+    const TAIL: u64 = 16 * 1024;
+    let mut file = File::open(path).ok()?;
+    let length = file.metadata().ok()?.len();
+    let start = length.saturating_sub(TAIL);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    text.lines()
+        .rev()
+        .find_map(|line| {
+            let stamp = log_stamp_opt(line);
+            stamp
+        })
+}
+
+/// Whether a log has gone unwritten for long enough that its session is gone.
+///
+/// Uses the file's modification time rather than its last stamp so a clock
+/// change cannot make a live session look stale.
+fn log_is_stale(path: &Path, threshold: Duration) -> bool {
+    let Ok(modified) = std::fs::metadata(path).and_then(|metadata| metadata.modified()) else {
+        return false;
+    };
+    match std::time::SystemTime::now().duration_since(modified) {
+        Ok(age) => age > threshold,
+        // A modification time in the future means the clock moved; not stale.
+        Err(_) => false,
+    }
+}
+
 fn list_logs() -> Vec<PathBuf> {
     let mut dir = match std::env::var("USERPROFILE") {
         Ok(profile) if !profile.is_empty() => PathBuf::from(profile),
@@ -460,14 +651,24 @@ fn parse_line(line: &str, pending_name: &mut String) -> Option<LogEvent> {
         *pending_name = name.trim().to_string();
         return None;
     }
+    // Printed once the client is actually in the instance, which makes it the
+    // real start of a visit. Checked before the join request below because its
+    // text starts with the same word. A join that never reaches this line was
+    // refused (full, private, timed out) and must not be recorded.
+    if let Some(name) = after(line, "] Joining or Creating Room: ") {
+        return Some(LogEvent::EnteredRoom {
+            world_name: name.trim().to_string(),
+            at: log_stamp(line),
+        });
+    }
     if let Some(rest) = after(line, "] Joining ") {
-        if rest.starts_with("or Creating Room:") || rest.starts_with("friend:") {
+        if rest.starts_with("friend:") {
             return None;
         }
         let location = rest.replace('/', "");
         let world_id = worlds::parse_world_id(&location).ok()?;
-        return Some(LogEvent::Joined {
-            world_name: pending_name.clone(),
+        // Deliberately not a visit yet: the instance can still refuse the join.
+        return Some(LogEvent::Joining {
             location,
             world_id,
             at: log_stamp(line),
@@ -475,7 +676,28 @@ fn parse_line(line: &str, pending_name: &mut String) -> Option<LogEvent> {
     }
     if line.contains("] OnLeftRoom") {
         pending_name.clear();
-        return Some(LogEvent::Left);
+        return Some(LogEvent::Left {
+            at: log_stamp(line),
+        });
+    }
+    // A disconnect is a leave in every way that matters for timing: the client
+    // is no longer in the instance, so counting past it would bill menu time
+    // to the world. The log prints this instead of `OnLeftRoom` on a network
+    // drop or a client-side disconnect.
+    if line.contains("] OnDisconnected:") {
+        pending_name.clear();
+        return Some(LogEvent::Left {
+            at: log_stamp(line),
+        });
+    }
+    // VRChat quitting from inside a world prints no leave line, so without this
+    // the visit stays open and the next session's join would close it hours
+    // later. This is the exact moment the client went away.
+    if line.contains("VRCApplication: HandleApplicationQuit") {
+        pending_name.clear();
+        return Some(LogEvent::Left {
+            at: log_stamp(line),
+        });
     }
     if let Some(path) = after(line, "] Took screenshot to: ") {
         let path = path.trim();
@@ -496,6 +718,32 @@ fn log_stamp(line: &str) -> String {
         .and_then(|prefix| NaiveDateTime::parse_from_str(prefix, "%Y.%m.%d %H:%M:%S").ok())
         .map(|time| time.format("%Y-%m-%dT%H:%M:%S").to_string())
         .unwrap_or_else(|| chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string())
+}
+
+/// The line's own stamp, or None when it has none.
+///
+/// Separate from `log_stamp` because that one falls back to the current time,
+/// which is right for "when did we see this event" but wrong for tracking the
+/// last moment a log actually wrote something: a continuation line with no
+/// stamp would otherwise be mistaken for fresh output.
+fn log_stamp_opt(line: &str) -> Option<String> {
+    line.get(..19)
+        .and_then(|prefix| NaiveDateTime::parse_from_str(prefix, "%Y.%m.%d %H:%M:%S").ok())
+        .map(|time| time.format("%Y-%m-%dT%H:%M:%S").to_string())
+}
+
+/// Milliseconds between two local stamps, or None when they do not parse or
+/// the second is not after the first.
+///
+/// Both stamps come from the same log, so they are already comparable as naive
+/// local times; parsing them back avoids doing arithmetic on strings and keeps
+/// a clock change from producing a negative duration.
+fn duration_between(entered_at: &str, left_at: &str) -> Option<i64> {
+    let parse = |value: &str| NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S").ok();
+    let entered = parse(entered_at)?;
+    let left = parse(left_at)?;
+    let duration = left.signed_duration_since(entered).num_milliseconds();
+    (duration > 0).then_some(duration)
 }
 
 fn is_recent(line: &str) -> bool {
@@ -527,9 +775,8 @@ mod tests {
         );
         assert_eq!(
             event,
-            Some(LogEvent::Joined {
+            Some(LogEvent::Joining {
                 world_id: "wrld_00000000-0000-4000-8000-000000000004".into(),
-                world_name: "VRChat Home".into(),
                 location: "wrld_00000000-0000-4000-8000-000000000004:67646~private(usr_00000000-0000-4000-8000-0000000000b7)~nonce(D9298A536FEEEDDBB61633661A4BDAA09717C5178DEF865C4C09372FE12E09A6)".into(),
                 at: "2020-10-31T23:36:31".into(),
             })
@@ -548,7 +795,7 @@ mod tests {
             "2022.08.13 18:57:00 Log        -  [Behaviour] OnLeftRoom",
             &mut name,
         )
-        .is_some_and(|event| event == LogEvent::Left));
+        .is_some_and(|event| event == LogEvent::Left { at: "2022-08-13T18:57:00".into() }));
         assert!(name.is_empty());
     }
 
@@ -556,15 +803,111 @@ mod tests {
     fn ignores_other_joining_lines() {
         let mut name = String::new();
         assert!(parse_line(
-            "2020.10.31 23:36:31 Log        -  [RoomManager] Joining or Creating Room: VRChat Home",
-            &mut name,
-        )
-        .is_none());
-        assert!(parse_line(
             "2020.10.31 23:36:31 Log        -  [Behaviour] Joining friend: usr_00000000-0000-4000-8000-0000000000b7",
             &mut name,
         )
         .is_none());
+    }
+
+    /// "Joining or Creating Room" is the confirmation the instance was entered,
+    /// so it is the event that starts a visit. A join request that never gets
+    /// one was refused.
+    #[test]
+    fn entering_the_room_confirms_the_join() {
+        let mut name = String::new();
+        parse_line(
+            "2020.10.31 23:36:31 Log        -  [Behaviour] Entering Room: VRChat Home",
+            &mut name,
+        );
+        let event = parse_line(
+            "2020.10.31 23:36:35 Log        -  [Behaviour] Joining or Creating Room: VRChat Home",
+            &mut name,
+        );
+        assert_eq!(
+            event,
+            Some(LogEvent::EnteredRoom {
+                world_name: "VRChat Home".into(),
+                at: "2020-10-31T23:36:35".into(),
+            })
+        );
+    }
+
+    /// A disconnect ends the visit even though no leave line is printed.
+    #[test]
+    fn a_disconnect_counts_as_leaving() {
+        let mut name = String::new();
+        assert_eq!(
+            parse_line(
+                "2026.11.28 22:00:51 Debug      -  [Behaviour] OnDisconnected: DisconnectByClientLogic",
+                &mut name,
+            ),
+            Some(LogEvent::Left {
+                at: "2026-11-28T22:00:51".into()
+            })
+        );
+    }
+
+    /// Quitting VRChat from inside a world prints no leave line, so the quit
+    /// marker has to close the visit or it stays open into the next session.
+    #[test]
+    fn quitting_the_app_counts_as_leaving() {
+        let mut name = String::new();
+        assert_eq!(
+            parse_line(
+                "2026.11.28 18:52:54 Debug      -  VRCApplication: HandleApplicationQuit at 16.24228",
+                &mut name,
+            ),
+            Some(LogEvent::Left {
+                at: "2026-11-28T18:52:54".into()
+            })
+        );
+    }
+
+    /// A line with no stamp of its own must not be mistaken for fresh output,
+    /// which would end a visit at the wrong moment.
+    #[test]
+    fn only_a_stamped_line_advances_the_clock() {
+        assert_eq!(
+            log_stamp_opt("2026.11.28 22:10:42 Debug      -  something"),
+            Some("2026-11-28T22:10:42".into())
+        );
+        assert_eq!(log_stamp_opt("  at Foo.OnDestroy () [0x00000]"), None);
+    }
+
+    /// The crash path closes a visit at the last stamped line, skipping any
+    /// trailing lines that have no time of their own. A crash can leave a
+    /// half-written stack trace at the end, and taking that line's "time"
+    /// would be meaningless.
+    #[test]
+    fn the_tail_stamp_is_the_last_line_with_a_time() {
+        let path = std::env::temp_dir().join("vrccm-tail-stamp-test.txt");
+        std::fs::write(
+            &path,
+            "2026.11.28 22:00:00 Debug      -  [Behaviour] Entering Room: A\n\
+             2026.11.28 22:10:42 Debug      -  still alive\n\
+             NullReferenceException\n\
+               at Foo.OnDestroy () [0x00000] in <0000>\n",
+        )
+        .unwrap();
+        assert_eq!(tail_stamp(&path), Some("2026-11-28T22:10:42".into()));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A log that stopped being written a while ago is a dead session; one
+    /// still being appended to is not.
+    #[test]
+    fn staleness_follows_the_files_own_mtime() {
+        let path = std::env::temp_dir().join("vrccm-stale-test.txt");
+        std::fs::write(&path, "2026.11.28 22:00:00 Debug      -  alive\n").unwrap();
+        assert!(
+            !log_is_stale(&path, Duration::from_secs(20 * 60)),
+            "a freshly written log is not stale"
+        );
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            !log_is_stale(&path, Duration::from_secs(20 * 60)),
+            "a missing log must not be reported as stale"
+        );
     }
 
     #[test]

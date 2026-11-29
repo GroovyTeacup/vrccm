@@ -30,6 +30,33 @@ export function visitText(world: { visitCount: number; lastVisitedAt: string | n
   return `${times} · last ${formatWhen(world.lastVisitedAt)}`;
 }
 
+/**
+ * A span of time as the largest two units that matter, e.g. `12h 40m`.
+ *
+ * Visit lengths range from a few seconds to whole days, so a fixed unit is
+ * either noise at the bottom or unreadable at the top. Anything under a minute
+ * reads as "<1m" rather than "0h 0m", and whole days are folded into hours so a
+ * 26-hour session does not show as "1d".
+ */
+export function formatDuration(ms: number | null): string {
+  if (ms == null || ms <= 0) {
+    return "—";
+  }
+  const totalMinutes = Math.floor(ms / 60_000);
+  if (totalMinutes < 1) {
+    return "<1m";
+  }
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  if (hours === 0) {
+    return `${minutes}m`;
+  }
+  if (minutes === 0) {
+    return `${hours.toLocaleString()}h`;
+  }
+  return `${hours.toLocaleString()}h ${minutes}m`;
+}
+
 const PLATFORM_LABELS: Record<string, string> = {
   standalonewindows: "PC",
   android: "Quest",
@@ -38,6 +65,14 @@ const PLATFORM_LABELS: Record<string, string> = {
 
 export function platformLabel(platform: string): string {
   return PLATFORM_LABELS[platform] ?? platform;
+}
+
+/** The API reports "public"/"private"/"hidden"; the UI reads them capitalised. */
+export function releaseStatusLabel(status: string): string {
+  if (!status) {
+    return "Unknown";
+  }
+  return status.charAt(0).toUpperCase() + status.slice(1);
 }
 
 export const PLATFORM_FILTERS = [
