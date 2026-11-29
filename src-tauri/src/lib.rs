@@ -188,6 +188,7 @@ pub fn run() {
                 commands::pictures_count,
                 commands::picture_strip_metadata,
                 commands::picture_upload,
+                commands::own_user_id,
             commands::pictures_reindex,
             commands::pictures_reindex_if_empty,
             commands::presence_get,

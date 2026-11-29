@@ -984,9 +984,29 @@ pub async fn pictures_reindex_if_empty(
     index_pictures(&app, &state, IndexRun::IfEmpty).await
 }
 
+/// The signed-in user's id, or an empty string when no cookie is set.
+///
+/// Non-public instance ids carry the creator's user id, so launching as invite+
+/// needs this. A missing cookie is not an error here: the caller decides whether
+/// to fall back, and `launch_url` reports the reason separately.
 #[tauri::command]
-pub fn presence_get(state: State<AppState>) -> Option<crate::watcher::Presence> {
-    state.presence.lock().ok().and_then(|presence| presence.clone())
+pub async fn own_user_id(state: State<'_, AppState>) -> Result<String, String> {
+    let cookies = {
+        let config = lock_config(&state)?;
+        cookies_from(&config)
+    };
+    if cookies.auth.is_empty() {
+        return Ok(String::new());
+    }
+    state
+        .client
+        .fetch_own_user(&cookies)
+        .await
+        .map_err(|error| error.message())
+}
+
+#[tauri::command]
+pub fn presence_get(state: State<AppState>) -> Option<crate::watcher::Presence> {    state.presence.lock().ok().and_then(|presence| presence.clone())
 }
 
 /// Take the picture the headset asked to open, if there is one.

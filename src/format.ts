@@ -53,9 +53,19 @@ export function youtubeUrl(id: string | null): string | null {
   return `https://www.youtube.com/watch?v=${id}`;
 }
 
-export function instanceLaunchUrl(worldId: string): string {
+/**
+ * A launch URL for a fresh instance of a world.
+ *
+ * The instance is created as **invite+**. `~private(<yourUserId>)` makes it a
+ * private instance owned by you, and `~canRequestInvite` is what turns that into
+ * invite+ — the same pair of tags VRCX builds. Without your user id there is no
+ * valid invite+ id, so this falls back to a public instance rather than emitting
+ * something VRChat would reject.
+ */
+export function instanceLaunchUrl(worldId: string, userId: string): string {
   const instanceNumber = Math.floor(100_000 * Math.random())
     .toString()
     .padStart(5, "0");
-  return `vrchat://launch?ref=vrccm.app&id=${worldId}:${instanceNumber}~region(us)&attach=1`;
+  const access = userId ? `~private(${userId})~canRequestInvite` : "";
+  return `vrchat://launch?ref=vrccm.app&id=${worldId}:${instanceNumber}${access}~region(us)&atta`;
 }

@@ -378,6 +378,9 @@ fn dispatch(app: &AppHandle, cmd: &str, args: &Value) -> Result<Value, String> {
             state,
             arg!(args, "path"),
         ))?),
+        "own_user_id" => to_value(tauri::async_runtime::block_on(commands::own_user_id(
+            state,
+        ))?),
         "pictures_reindex" => to_value(tauri::async_runtime::block_on(commands::pictures_reindex(app.clone(), state))?),
         "pictures_reindex_if_empty" => to_value(tauri::async_runtime::block_on(commands::pictures_reindex_if_empty(
             app.clone(),

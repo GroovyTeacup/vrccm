@@ -137,6 +137,38 @@ impl VrchatClient {
         worlds::parse_api_json(&text).map_err(FetchError::Other)
     }
 
+    /// GET /api/1/auth/user — the signed-in user's own record.
+    ///
+    /// Only the id is needed: non-public instance ids are keyed on the creator's
+    /// user id, so an invite+ launch cannot be built without it.
+    pub async fn fetch_own_user(&self, cookies: &Cookies) -> Result<String, FetchError> {
+        let ready = self
+            .execute(|http| {
+                let mut request = http
+                    .get("https://api.vrchat.cloud/api/1/auth/user")
+                    .header("Accept", "application/json");
+                let header = cookie_header(cookies);
+                if !header.is_empty() {
+                    request = request.header(COOKIE, header);
+                }
+                request
+            })
+            .await?;
+        let text = ready
+            .response
+            .text()
+            .await
+            .map_err(|error| FetchError::Other(format!("Could not read the VRChat response: {error}")))?;
+        let parsed: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|_| FetchError::Other("VRChat returned a response VRCCM could not read.".into()))?;
+        parsed
+            .get("id")
+            .and_then(|value| value.as_str())
+            .filter(|id| id.starts_with("usr_"))
+            .map(str::to_string)
+            .ok_or_else(|| FetchError::Other("VRChat did not return your user id.".into()))
+    }
+
     pub async fn download_thumbnail(
         &self,
         url: &str,

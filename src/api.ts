@@ -153,6 +153,11 @@ export function picturesCount(): Promise<number> {
   return invoke("pictures_count");
 }
 
+/** The signed-in user's id, or an empty string when no cookie is set. */
+export function ownUserId(): Promise<string> {
+  return invoke("own_user_id");
+}
+
 /** Remove VRChat's metadata from a screenshot's PNG, then re-index it. */
 export function pictureStripMetadata(path: string): Promise<boolean> {
   return invoke("picture_strip_metadata", { path });
