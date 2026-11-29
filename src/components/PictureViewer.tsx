@@ -261,7 +261,6 @@ export function PictureViewer({
                 src={convertFileSrc(summary.path)}
                 decoding="async"
                 draggable
-                title="Drag to another app"
                 onDragStart={startFileDrag}
                 onError={() => setFailed(true)}
               />
