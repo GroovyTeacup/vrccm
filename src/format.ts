@@ -1,3 +1,5 @@
+import { instanceAccessTags, type InstanceType } from "./instanceTypes";
+
 export function formatWhen(value: string | null): string {
   if (!value) {
     return "Unknown";
@@ -56,16 +58,22 @@ export function youtubeUrl(id: string | null): string | null {
 /**
  * A launch URL for a fresh instance of a world.
  *
- * The instance is created as **invite+**. `~private(<yourUserId>)` makes it a
- * private instance owned by you, and `~canRequestInvite` is what turns that into
- * invite+ — the same pair of tags VRCX builds. Without your user id there is no
- * valid invite+ id, so this falls back to a public instance rather than emitting
- * something VRChat would reject.
+ * The instance type is the user's persisted preference. Non-public types embed
+ * the creator's user id (`~private(<id>)`, `~hidden(<id>)`, …), so without one
+ * the launch degrades to a public instance rather than producing an id VRChat
+ * would reject.
+ *
+ * The trailing `attach=1` tells VRChat's launch.exe to attach to the running
+ * client instead of cold-starting a second one.
  */
-export function instanceLaunchUrl(worldId: string, userId: string): string {
+export function instanceLaunchUrl(
+  worldId: string,
+  userId: string,
+  type: InstanceType = "invite+",
+): string {
   const instanceNumber = Math.floor(100_000 * Math.random())
     .toString()
     .padStart(5, "0");
-  const access = userId ? `~private(${userId})~canRequestInvite` : "";
-  return `vrchat://launch?ref=vrccm.app&id=${worldId}:${instanceNumber}${access}~region(us)&atta`;
+  const access = instanceAccessTags(type, userId);
+  return `vrchat://launch?ref=vrccm.app&id=${worldId}:${instanceNumber}${access}~region(us)&attach=1`;
 }

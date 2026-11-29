@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 
 import { ownUserId } from "./api";
+import { isInstanceType, type InstanceType } from "./instanceTypes";
 
 /**
  * The signed-in user's id, needed to build non-public instance ids.
@@ -47,4 +48,53 @@ export function useOwnUserId(): string {
 /** Forget the cached id, e.g. after the cookie changes. */
 export function resetOwnUserId(): void {
   cached = null;
+}
+
+const INSTANCE_TYPE_KEY = "vrccm.instanceType";
+const INSTANCE_TYPE_EVENT = "vrccm:instance-type";
+
+function readInstanceType(): InstanceType {
+  try {
+    const stored = localStorage.getItem(INSTANCE_TYPE_KEY);
+    if (stored && isInstanceType(stored)) {
+      return stored;
+    }
+  } catch {
+    // Storage can be unavailable; the default still applies.
+  }
+  return "invite+";
+}
+
+/**
+ * The instance privacy type to launch with, shared by every launch button.
+ *
+ * Kept in `localStorage` rather than the app's config file because it is a view
+ * preference, and kept in sync across components with a window event: the drawer
+ * owns the dropdown, but the card and row buttons read the same value and would
+ * otherwise launch with a stale type until they remounted.
+ */
+export function useInstanceType(): [InstanceType, (next: InstanceType) => void] {
+  const [type, setType] = useState<InstanceType>(readInstanceType);
+
+  useEffect(() => {
+    const sync = () => setType(readInstanceType());
+    window.addEventListener(INSTANCE_TYPE_EVENT, sync);
+    window.addEventListener("storage", sync);
+    return () => {
+      window.removeEventListener(INSTANCE_TYPE_EVENT, sync);
+      window.removeEventListener("storage", sync);
+    };
+  }, []);
+
+  const choose = (next: InstanceType) => {
+    setType(next);
+    try {
+      localStorage.setItem(INSTANCE_TYPE_KEY, next);
+    } catch {
+      // The choice still applies for this session.
+    }
+    window.dispatchEvent(new Event(INSTANCE_TYPE_EVENT));
+  };
+
+  return [type, choose];
 }

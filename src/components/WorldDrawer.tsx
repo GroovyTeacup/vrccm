@@ -3,7 +3,8 @@ import { useEffect, useState } from "react";
 
 import { openExternal, picturesForWorld } from "../api";
 import { formatCount, formatWhen, instanceLaunchUrl, platformLabel, visitText, youtubeUrl } from "../format";
-import { useOwnUserId } from "../useOwnUserId";
+import { useOwnUserId, useInstanceType } from "../useOwnUserId";
+import { LaunchButton } from "./LaunchButton";
 import type { Picture, World, WorldPictures } from "../types";
 import { Thumb } from "./Thumb";
 import { TagField } from "./TagField";
@@ -44,6 +45,7 @@ export function WorldDrawer({
   const [confirmRemove, setConfirmRemove] = useState(false);
   const [worldPictures, setWorldPictures] = useState<WorldPictures>({ total: 0, pictures: [] });
   const ownUserId = useOwnUserId();
+  const [instanceType, setInstanceType] = useInstanceType();
 
   useEffect(() => {
     setCopied(false);
@@ -131,18 +133,16 @@ export function WorldDrawer({
         <button type="button" className="secondary" disabled={busy} onClick={() => onRefresh(world.id)}>
           Refresh
         </button>
-        <button
-          type="button"
-          className="primary"
-          title={
-            ownUserId
-              ? "Open a new invite+ instance"
-              : "No auth cookie set, so this opens a public instance instead of invite+"
-          }
-          onClick={() => void openExternal(instanceLaunchUrl(world.id, ownUserId))}
-        >
-          Open In-Game
-        </button>
+        <LaunchButton
+          type={instanceType}
+          onChange={setInstanceType}
+          disabled={!world}
+          onLaunch={() => {
+            if (world) {
+              void openExternal(instanceLaunchUrl(world.id, ownUserId, instanceType));
+            }
+          }}
+        />
       </div>
 
       {world.fetchError ? <p className="banner">{world.fetchError}</p> : null}

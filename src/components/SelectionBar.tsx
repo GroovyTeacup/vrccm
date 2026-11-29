@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 
 import type { RefreshProgress } from "../types";
+import { TagAutocomplete } from "./TagField";
 import { TagName } from "./TagName";
 
 type Props = {
@@ -38,15 +39,6 @@ export function SelectionBar({
     setConfirmRemove(false);
   }, [count]);
 
-  function commitDraft() {
-    const next = draft.trim();
-    if (!next) {
-      return;
-    }
-    onAddTag(next);
-    setDraft("");
-  }
-
   const noun = count === 1 ? "world" : "worlds";
 
   return (
@@ -74,19 +66,16 @@ export function SelectionBar({
             </button>
           </span>
         ))}
-        <input
-          className="selection-tag-input"
+        <TagAutocomplete
+          className="selection-tag-suggest"
+          inputClassName="selection-tag-input"
+          tags={tags.filter((tag) => tag.all).map((tag) => tag.name)}
           value={draft}
+          onChange={setDraft}
+          onAdd={onAddTag}
           placeholder="Add a tag to all"
-          aria-label="Add a tag to all selected worlds"
+          ariaLabel="Add a tag to all selected worlds"
           disabled={busy}
-          onChange={(event) => setDraft(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key === "Enter") {
-              event.preventDefault();
-              commitDraft();
-            }
-          }}
         />
       </div>
 

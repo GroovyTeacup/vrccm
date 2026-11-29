@@ -32,7 +32,7 @@ import { TagName } from "../components/TagName";
 import { Thumb } from "../components/Thumb";
 import { WorldDrawer } from "../components/WorldDrawer";
 import { useWorldSelection } from "../useWorldSelection";
-import { useOwnUserId } from "../useOwnUserId";
+import { useInstanceType, useOwnUserId } from "../useOwnUserId";
 
 type Layout = "list" | "gallery";
 
@@ -109,6 +109,7 @@ export function WorldsView({
   const [visitTick, setVisitTick] = useState(0);
   const selection = useWorldSelection(worlds);
   const ownUserId = useOwnUserId();
+  const [instanceType] = useInstanceType();
   const [bulkBusy, setBulkBusy] = useState(false);
   const [refreshProgress, setRefreshProgress] = useState<RefreshProgress | null>(null);
   const parentRef = useRef<HTMLDivElement>(null);
@@ -524,7 +525,7 @@ export function WorldsView({
   }
 
   function openInGame(id: string) {
-    void openExternal(instanceLaunchUrl(id, ownUserId));
+    void openExternal(instanceLaunchUrl(id, ownUserId, instanceType));
   }
 
   function chooseLayout(next: Layout) {

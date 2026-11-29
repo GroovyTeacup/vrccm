@@ -11,30 +11,7 @@ type Props = {
 };
 
 export function TagField({ tags, busy = false, onChange, onActivate }: Props) {
-  const listId = useId();
   const [draft, setDraft] = useState("");
-  const [knownTags, setKnownTags] = useState<string[]>([]);
-  const [suggestOpen, setSuggestOpen] = useState(false);
-  const [activeIndex, setActiveIndex] = useState(-1);
-  const suggestions = suggestTags(knownTags, tags, draft);
-
-  useEffect(() => {
-    let cancelled = false;
-    tagsList()
-      .then((next) => {
-        if (!cancelled) {
-          setKnownTags(next);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setKnownTags([]);
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [tags]);
 
   function addTag(name: string) {
     const next = name.trim();
@@ -45,42 +22,6 @@ export function TagField({ tags, busy = false, onChange, onActivate }: Props) {
       onChange([...tags, next]);
     }
     setDraft("");
-    setActiveIndex(-1);
-    setSuggestOpen(false);
-  }
-
-  function onSuggestKey(event: KeyboardEvent<HTMLInputElement>) {
-    if (event.key === "Escape") {
-      if (!suggestOpen) {
-        return;
-      }
-      event.preventDefault();
-      event.stopPropagation();
-      setSuggestOpen(false);
-      setActiveIndex(-1);
-      return;
-    }
-    if (event.key === "Enter") {
-      event.preventDefault();
-      if (suggestOpen && activeIndex >= 0 && suggestions[activeIndex]) {
-        addTag(suggestions[activeIndex]);
-      } else {
-        addTag(draft);
-      }
-      return;
-    }
-    if (!suggestOpen || suggestions.length === 0) {
-      return;
-    }
-    if (event.key === "ArrowDown") {
-      event.preventDefault();
-      setActiveIndex((current) => (current + 1) % suggestions.length);
-      return;
-    }
-    if (event.key === "ArrowUp") {
-      event.preventDefault();
-      setActiveIndex((current) => (current <= 0 ? suggestions.length - 1 : current - 1));
-    }
   }
 
   return (
@@ -117,50 +58,167 @@ export function TagField({ tags, busy = false, onChange, onActivate }: Props) {
         </div>
       ) : null}
       <div className="tag-add">
-        <div className="tag-suggest">
-          <input
-            value={draft}
-            placeholder="Add a tag"
-            role="combobox"
-            aria-autocomplete="list"
-            aria-expanded={suggestOpen && suggestions.length > 0}
-            aria-controls={listId}
-            aria-activedescendant={activeIndex >= 0 ? `${listId}-${activeIndex}` : undefined}
-            disabled={busy}
-            onChange={(event) => {
-              setDraft(event.target.value);
-              setActiveIndex(-1);
-              setSuggestOpen(true);
-            }}
-            onFocus={() => setSuggestOpen(true)}
-            onBlur={() => setSuggestOpen(false)}
-            onKeyDown={onSuggestKey}
-          />
-          {suggestOpen && suggestions.length > 0 ? (
-            <ul className="tag-suggest-list" id={listId} role="listbox">
-              {suggestions.map((tag, index) => (
-                <li key={tag}>
-                  <button
-                    type="button"
-                    id={`${listId}-${index}`}
-                    role="option"
-                    aria-selected={index === activeIndex}
-                    className={index === activeIndex ? "active" : undefined}
-                    onMouseDown={(event) => event.preventDefault()}
-                    onMouseEnter={() => setActiveIndex(index)}
-                    onClick={() => addTag(tag)}
-                  >
-                    <TagName name={tag} />
-                  </button>
-                </li>
-              ))}
-            </ul>
-          ) : null}
-        </div>
+        <TagAutocomplete
+          tags={tags}
+          value={draft}
+          onChange={setDraft}
+          onAdd={addTag}
+          disabled={busy}
+        />
         <button type="button" className="secondary" disabled={busy || draft.trim().length === 0} onClick={() => addTag(draft)}>
           Add tag
         </button>
       </div>
+    </div>
+  );
+}
+
+type AutocompleteProps = {
+  /** Tags already applied; these are excluded from the suggestions. */
+  tags: string[];
+  value: string;
+  onChange: (value: string) => void;
+  onAdd: (tag: string) => void;
+  disabled?: boolean;
+  placeholder?: string;
+  ariaLabel?: string;
+  className?: string;
+  inputClassName?: string;
+};
+
+export function TagAutocomplete({
+  tags,
+  value,
+  onChange,
+  onAdd,
+  disabled = false,
+  placeholder = "Add a tag",
+  ariaLabel,
+  className,
+  inputClassName,
+}: AutocompleteProps) {
+  const listId = useId();
+  const [knownTags, setKnownTags] = useState<string[]>([]);
+  const [open, setOpen] = useState(false);
+  const [activeIndex, setActiveIndex] = useState(-1);
+  const suggestions = suggestTags(knownTags, tags, value);
+  const expanded = open && !disabled && suggestions.length > 0;
+  const activeId = expanded && suggestions[activeIndex] ? `${listId}-${activeIndex}` : undefined;
+  // Compare contents so callers can derive their applied tags without refetching
+  // the catalogue on every keystroke. Recheck on focus to include newly added tags.
+  const appliedTagsKey = JSON.stringify(tags);
+
+  useEffect(() => {
+    if (!open || disabled) {
+      return;
+    }
+    let cancelled = false;
+    tagsList()
+      .then((next) => {
+        if (!cancelled) {
+          setKnownTags(next);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setKnownTags([]);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [appliedTagsKey, open, disabled]);
+
+  function addTag(name: string) {
+    const next = name.trim();
+    if (disabled || !next) {
+      return;
+    }
+    onAdd(next);
+    onChange("");
+    setActiveIndex(-1);
+    setOpen(false);
+  }
+
+  function onSuggestKey(event: KeyboardEvent<HTMLInputElement>) {
+    if (event.key === "Escape") {
+      if (!open) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      setOpen(false);
+      setActiveIndex(-1);
+      return;
+    }
+    if (event.key === "Enter") {
+      event.preventDefault();
+      addTag(expanded && suggestions[activeIndex] ? suggestions[activeIndex] : value);
+      return;
+    }
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      if (suggestions.length === 0) {
+        return;
+      }
+      event.preventDefault();
+      setOpen(true);
+      if (event.key === "ArrowDown") {
+        setActiveIndex((current) => (!expanded ? 0 : (current + 1) % suggestions.length));
+      } else {
+        setActiveIndex((current) => (!expanded || current <= 0 ? suggestions.length - 1 : current - 1));
+      }
+    }
+  }
+
+  return (
+    <div className={className ? `tag-suggest ${className}` : "tag-suggest"}>
+      <input
+        className={inputClassName}
+        value={value}
+        placeholder={placeholder}
+        aria-label={ariaLabel}
+        role="combobox"
+        aria-autocomplete="list"
+        aria-expanded={expanded}
+        aria-controls={expanded ? listId : undefined}
+        aria-activedescendant={activeId}
+        autoComplete="off"
+        disabled={disabled}
+        onChange={(event) => {
+          onChange(event.target.value);
+          setActiveIndex(-1);
+          setOpen(true);
+        }}
+        onFocus={() => {
+          setActiveIndex(-1);
+          setOpen(true);
+        }}
+        onBlur={() => {
+          setOpen(false);
+          setActiveIndex(-1);
+        }}
+        onKeyDown={onSuggestKey}
+      />
+      {expanded ? (
+        <ul className="tag-suggest-list" id={listId} role="listbox" aria-label="Tag suggestions">
+          {suggestions.map((tag, index) => (
+            <li key={tag}>
+              <button
+                type="button"
+                id={`${listId}-${index}`}
+                role="option"
+                aria-selected={index === activeIndex}
+                className={index === activeIndex ? "active" : undefined}
+                onMouseDown={(event) => event.preventDefault()}
+                onMouseEnter={() => setActiveIndex(index)}
+                onClick={() => addTag(tag)}
+              >
+                <TagName name={tag} />
+              </button>
+            </li>
+          ))}
+        </ul>
+      ) : null}
     </div>
   );
 }
