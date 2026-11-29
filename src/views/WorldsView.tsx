@@ -408,7 +408,9 @@ export function WorldsView({
   }, [closing]);
 
   useEffect(() => {
-    if (!active || !selectedId) {
+    // A live selection needs these listeners even with no drawer open, so this
+    // effect cannot bail on `selectedId` alone.
+    if (!active && !selection.active) {
       return;
     }
     function onKey(event: KeyboardEvent) {
