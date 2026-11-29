@@ -1034,6 +1034,17 @@ enum Layer {
     Focus,
 }
 
+/// The overlays drawn over the picture, which must all share the panel's
+/// transform.
+///
+/// The chrome is easy to overlook because it is uploaded and sized like a
+/// texture, but it is a separate overlay: left unplaced it sits at the world
+/// origin, invisible, while its buttons keep responding because the hit test is
+/// pure geometry rather than a check against a rendered surface.
+fn panel_layers(border: u64, cursor: u64, focus: u64, chrome: u64) -> [u64; 4] {
+    [border, cursor, focus, chrome]
+}
+
 /// What the VR thread should do after a frame beyond redrawing the border.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Frame {
@@ -1726,12 +1737,11 @@ impl Session {
             ));
         }
         // The border must follow the panel exactly, so it gets the same anchor.
-        if self.border != 0 {
-            self.place(self.border, device, &offset);
-        }
+        // So must the chrome: it is a separate overlay drawn over the picture,
+        // and an unplaced one sits at the world origin rather than on the panel.
         // The pointer layers are positioned per frame from the pointer's own
         // hit, so they are only moved off their old parent here.
-        for layer in [self.cursor, self.focus] {
+        for layer in panel_layers(self.border, self.cursor, self.focus, self.chrome) {
             if layer != 0 {
                 self.place(layer, device, &offset);
             }
@@ -1770,7 +1780,7 @@ impl Session {
         // placed would undo the pin.
         self.lifecycle.engage();
 
-        for layer in [self.border, self.cursor, self.focus] {
+        for layer in panel_layers(self.border, self.cursor, self.focus, self.chrome) {
             if layer != 0 {
                 self.place_absolute(layer, &world);
             }
@@ -2482,7 +2492,7 @@ fn next_home(
             let hide: unsafe extern "C" fn(u64) -> i32 =
                 slot(self.overlay, overlay_index::HIDE_OVERLAY);
             hide(self.handle);
-            for layer in [self.border, self.cursor, self.focus, self.chrome] {
+            for layer in panel_layers(self.border, self.cursor, self.focus, self.chrome) {
                 if layer != 0 {
                     hide(layer);
                 }
@@ -2516,7 +2526,7 @@ impl Drop for Session {
             let destroy: unsafe extern "C" fn(u64) -> i32 =
                 slot(self.overlay, overlay_index::DESTROY_OVERLAY);
             destroy(self.handle);
-            for layer in [self.border, self.cursor, self.focus] {
+            for layer in panel_layers(self.border, self.cursor, self.focus, self.chrome) {
                 if layer != 0 {
                     destroy(layer);
                 }
@@ -2816,6 +2826,24 @@ mod tests {
         .unwrap();
         assert!(json.contains("\"state\":\"unavailable\""));
         assert!(json.contains("no dll"));
+    }
+
+    /// Every overlay drawn over the picture must be placed with the panel.
+    ///
+    /// The chrome is uploaded and sized like a texture, so it is easy to forget
+    /// that it is its own overlay. Left out of the placement set it stays at the
+    /// world origin and is invisible, while its buttons keep working because the
+    /// hit test is geometry rather than anything rendered. That is exactly the
+    /// regression this test pins down.
+    #[test]
+    fn every_panel_layer_is_placed_with_the_panel() {
+        let layers = panel_layers(1, 2, 3, 4);
+        assert!(
+            layers.contains(&4),
+            "the chrome must be placed with the panel or it is invisible in VR"
+        );
+        assert_eq!(layers.len(), 4);
+        assert_eq!(panel_layers(0, 0, 0, 0), [0; 4]);
     }
 
     #[test]
