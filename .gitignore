@@ -22,5 +22,8 @@ Thumbs.db
 # Kept local: agent conventions, not shipped with the app
 AGENTS.md
 
+# Local agent plans and specs, not part of the project
+docs/
+
 # Local agent state, not part of the project
 .cursor/.supermemory/
