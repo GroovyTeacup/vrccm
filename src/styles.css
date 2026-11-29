@@ -1237,6 +1237,14 @@ button.row-author:focus-visible {
   align-items: center;
   gap: 6px;
   margin-left: auto;
+  flex: 0 0 auto;
+}
+
+/* The bar is a flex row inside `.list-meta`; without this the action buttons
+   shrink below their text width and wrap onto two lines. */
+.selection-actions button {
+  flex: 0 0 auto;
+  white-space: nowrap;
 }
 
 .selection-progress {
