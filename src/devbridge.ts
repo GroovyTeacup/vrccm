@@ -47,6 +47,10 @@ function invoke(cmd: string, args: InvokeArgs = {}, token: string): Promise<unkn
     console.info("[devbridge] reveal_item_in_dir is native-only:", args?.path);
     return Promise.resolve(null);
   }
+  if (cmd === "plugin:drag|start_drag") {
+    console.info("[devbridge] start_drag is native-only:", args?.item);
+    return Promise.resolve(null);
+  }
 
   return fetch(`${base}/invoke`, {
     method: "POST",

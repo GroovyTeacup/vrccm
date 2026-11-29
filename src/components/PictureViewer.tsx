@@ -1,7 +1,7 @@
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type DragEvent } from "react";
 
-import { capabilities, openFile, pictureStripMetadata, pictureUpload, revealFile, vrReceiptPreview, worldAdd, worldGet } from "../api";
+import { capabilities, dragFile, openFile, pictureStripMetadata, pictureUpload, revealFile, vrReceiptPreview, worldAdd, worldGet } from "../api";
 import type { Picture, PictureDetail, PicturePlayer, World } from "../types";
 import { Thumb } from "./Thumb";
 
@@ -167,8 +167,21 @@ export function PictureViewer({
     }
   }
 
-  async function revealInFolder() {
-    setRevealState("idle");
+  /**
+   * Hand the picture to the operating system as a real file drag.
+   *
+   * The webview cannot start a native drag on its own, so the gesture is taken
+   * over here and the plugin drives it. `preventDefault` matters: without it the
+   * webview also starts its own drag, and the two fight.
+   */
+  function startFileDrag(event: DragEvent<HTMLElement>) {
+    event.preventDefault();
+    dragFile(summary.path).catch((reason: unknown) => {
+      console.error("drag failed", reason);
+    });
+  }
+
+  async function revealInFolder() {    setRevealState("idle");
     try {
       await revealFile(summary.path);
     } catch (reason) {
@@ -247,6 +260,9 @@ export function PictureViewer({
                 style={{ aspectRatio: aspect }}
                 src={convertFileSrc(summary.path)}
                 decoding="async"
+                draggable
+                title="Drag to another app"
+                onDragStart={startFileDrag}
                 onError={() => setFailed(true)}
               />
             )}
@@ -656,7 +672,7 @@ function uploadLabel(state: "idle" | "working" | "done" | "failed"): string {
   if (state === "failed") {
     return "Couldn't upload";
   }
-  return "Upload to gallery";
+  return "Upload";
 }
 
 function vrLabel(state: "idle" | "working" | "rendered" | "shown" | "failed"): string {

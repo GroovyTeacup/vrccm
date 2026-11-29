@@ -1969,6 +1969,12 @@ button.chip {
   height: auto;
   min-height: 0;
   object-fit: contain;
+  /* Signals that the picture can be dragged out into another app. */
+  cursor: grab;
+}
+
+.picture-hero:active {
+  cursor: grabbing;
 }
 
 .picture-nearby {

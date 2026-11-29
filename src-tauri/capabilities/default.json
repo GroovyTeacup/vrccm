@@ -9,6 +9,7 @@
     "opener:allow-default-urls",
     "opener:allow-open-path",
     "opener:allow-reveal-item-in-dir",
+    "drag:default",
     {
       "identifier": "opener:allow-open-url",
       "allow": [{ "url": "vrchat://*" }]

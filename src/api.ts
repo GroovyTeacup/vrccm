@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { startDrag } from "@crabnebula/tauri-plugin-drag";
 import { openPath, openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 
 import type {
@@ -165,6 +166,19 @@ export function pictureUpload(path: string): Promise<string> {
 /** Show a file in Explorer with the file itself selected. */
 export function revealFile(path: string): Promise<void> {
   return revealItemInDir(path);
+}
+
+/**
+ * Start an operating-system drag for a local file, so it can be dropped into
+ * another app.
+ *
+ * This is a native drag, not an HTML5 one: the webview cannot hand a real file
+ * to another process, so the plugin drives the platform's drag loop and the
+ * drop target receives a normal file path. The file's own image is used as the
+ * drag preview, which is what makes the gesture read as "moving the picture".
+ */
+export function dragFile(path: string): Promise<void> {
+  return startDrag({ item: [path], icon: path });
 }
 
 export function picturesReindex(): Promise<IndexReport> {
