@@ -15,6 +15,7 @@ import {
   worldRefresh,
   worldSetFavorite,
   worldSetTags,
+  worldSetNote,
   worldThumbnail,
   worldsDelete,
   worldsRefresh,
@@ -738,6 +739,19 @@ export function WorldsView({
     }
   }
 
+  async function saveNote(id: string, next: string) {
+    if (!claimWorld(id)) {
+      return;
+    }
+    try {
+      replaceWorld(await worldSetNote(id, next));
+    } catch (reason) {
+      setError(messageOf(reason));
+    } finally {
+      releaseWorld(id);
+    }
+  }
+
   /** Union of user tags across the selection, and whether every world has each. */
   const selectionTags = useMemo(() => {
     if (selection.selected.size === 0) {
@@ -1302,6 +1316,7 @@ export function WorldsView({
           onRefresh={(id) => void refreshWorld(id)}
           onDelete={(id) => void removeWorld(id)}
           onTags={(id, next) => void saveTags(id, next)}
+          onNote={(id, next) => void saveNote(id, next)}
           onFilterTag={filterTag}
           onFilterAuthor={() => filterAuthor(selected)}
         />

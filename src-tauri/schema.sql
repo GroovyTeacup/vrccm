@@ -22,7 +22,8 @@ CREATE TABLE IF NOT EXISTS worlds (
     last_refreshed_at TEXT,
     favorited INTEGER NOT NULL DEFAULT 0 CHECK (favorited IN (0, 1)),
     fetch_error TEXT,
-    last_visited_at TEXT
+    last_visited_at TEXT,
+    note TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS tags (
@@ -46,25 +47,26 @@ CREATE VIRTUAL TABLE IF NOT EXISTS worlds_fts USING fts5(
     name,
     description,
     author_name,
+    note,
     content='worlds',
     content_rowid='rowid'
 );
 
 CREATE TRIGGER IF NOT EXISTS worlds_ai AFTER INSERT ON worlds BEGIN
-    INSERT INTO worlds_fts(rowid, name, description, author_name)
-    VALUES (new.rowid, new.name, new.description, new.author_name);
+    INSERT INTO worlds_fts(rowid, name, description, author_name, note)
+    VALUES (new.rowid, new.name, new.description, new.author_name, new.note);
 END;
 
 CREATE TRIGGER IF NOT EXISTS worlds_ad AFTER DELETE ON worlds BEGIN
-    INSERT INTO worlds_fts(worlds_fts, rowid, name, description, author_name)
-    VALUES ('delete', old.rowid, old.name, old.description, old.author_name);
+    INSERT INTO worlds_fts(worlds_fts, rowid, name, description, author_name, note)
+    VALUES ('delete', old.rowid, old.name, old.description, old.author_name, old.note);
 END;
 
 CREATE TRIGGER IF NOT EXISTS worlds_au AFTER UPDATE ON worlds BEGIN
-    INSERT INTO worlds_fts(worlds_fts, rowid, name, description, author_name)
-    VALUES ('delete', old.rowid, old.name, old.description, old.author_name);
-    INSERT INTO worlds_fts(rowid, name, description, author_name)
-    VALUES (new.rowid, new.name, new.description, new.author_name);
+    INSERT INTO worlds_fts(worlds_fts, rowid, name, description, author_name, note)
+    VALUES ('delete', old.rowid, old.name, old.description, old.author_name, old.note);
+    INSERT INTO worlds_fts(rowid, name, description, author_name, note)
+    VALUES (new.rowid, new.name, new.description, new.author_name, new.note);
 END;
 
 CREATE TABLE IF NOT EXISTS saved_filters (

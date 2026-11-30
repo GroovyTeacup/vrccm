@@ -42,6 +42,16 @@ pub struct AppState {
     /// window is destroyed and an emitted event would go nowhere. The path is
     /// parked here instead and the freshly built window claims it on mount.
     pub pending_open: Mutex<Option<String>>,
+    /// Who is signed in, cached so the UI can ask without a round trip.
+    pub account: Mutex<Option<Account>>,
+}
+
+/// The signed-in account, as the UI needs it.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Account {
+    pub user_id: String,
+    pub display_name: String,
 }
 
 /// Drain panel clicks and carry them out.
@@ -126,6 +136,7 @@ pub fn run() {
                 index_done: AtomicBool::new(false),
                 presence: Mutex::new(None),
                 pending_open: Mutex::new(None),
+                account: Mutex::new(None),
             });
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -171,6 +182,7 @@ pub fn run() {
             commands::world_set_favorite,
             commands::world_delete,
             commands::world_set_tags,
+            commands::world_set_note,
             commands::worlds_set_tags,
             commands::worlds_delete,
             commands::worlds_refresh,
@@ -190,6 +202,10 @@ pub fn run() {
                 commands::picture_strip_metadata,
                 commands::picture_upload,
                 commands::own_user_id,
+                commands::auth_login,
+                commands::auth_two_factor,
+                commands::auth_account,
+                commands::auth_logout,
             commands::pictures_reindex,
             commands::pictures_reindex_if_empty,
             commands::presence_get,

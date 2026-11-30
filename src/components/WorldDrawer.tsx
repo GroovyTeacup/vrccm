@@ -28,6 +28,7 @@ type Props = {
   onRefresh: (id: string) => void;
   onDelete: (id: string) => void;
   onTags: (id: string, tags: string[]) => void;
+  onNote: (id: string, note: string) => void;
   onFilterTag: (tag: string, shift: boolean) => void;
   onFilterAuthor: () => void;
   onOpenPicture?: (path: string) => void;
@@ -43,6 +44,7 @@ export function WorldDrawer({
   onRefresh,
   onDelete,
   onTags,
+  onNote,
   onFilterTag,
   onFilterAuthor,
   onOpenPicture,
@@ -206,6 +208,14 @@ export function WorldDrawer({
         />
       </section>
 
+      <NoteField
+        key={`note-${world.id}`}
+        worldId={world.id}
+        note={world.note}
+        busy={busy}
+        onSave={onNote}
+      />
+
       <section>
         <h3>Description</h3>
         <p className="description">{world.description || "No description cached."}</p>
@@ -281,7 +291,7 @@ export function WorldDrawer({
 
       <section className="api-tags-section">
         {world.apiTags.length === 0 ? (
-          <p className="muted">None cached.</p>
+          <p className="muted">No VRChat tags cached.</p>
         ) : (
           <div className="tag-pills">
             {world.apiTags.map((tag) => (
@@ -397,6 +407,72 @@ function WorldShot({ picture, onOpen }: { picture: Picture; onOpen: () => void }
         />
       )}
     </button>
+  );
+}
+
+/**
+ * A local note on a world.
+ *
+ * Saved explicitly rather than on every keystroke: writing through on each
+ * character would put a database write and a full world reload behind the
+ * cursor. Enter saves, Shift+Enter breaks the line, Escape reverts.
+ */
+function NoteField({
+  worldId,
+  note,
+  busy,
+  onSave,
+}: {
+  worldId: string;
+  note: string;
+  busy: boolean;
+  onSave: (id: string, note: string) => void;
+}) {
+  const [draft, setDraft] = useState(note);
+  const [editing, setEditing] = useState(false);
+
+  const dirty = draft !== note;
+
+  function commit() {
+    if (dirty && !busy) {
+      onSave(worldId, draft);
+    }
+    setEditing(false);
+  }
+
+  function cancel() {
+    setDraft(note);
+    setEditing(false);
+  }
+
+  return (
+    <section className="note-field">
+      <h3>Notes</h3>
+      <textarea
+        value={draft}
+        rows={3}
+        spellCheck={false}
+        onFocus={() => setEditing(true)}
+        onChange={(event) => setDraft(event.target.value)}
+        onBlur={commit}
+        onKeyDown={(event) => {
+          if (event.key === "Enter" && !event.shiftKey) {
+            event.preventDefault();
+            commit();
+            event.currentTarget.blur();
+          } else if (event.key === "Escape") {
+            event.preventDefault();
+            cancel();
+            event.currentTarget.blur();
+          }
+        }}
+      />
+      {editing && dirty ? (
+        <p className="hint note-status">
+          Enter saves · Shift+Enter for a new line · Esc discards
+        </p>
+      ) : null}
+    </section>
   );
 }
 

@@ -35,7 +35,7 @@ pub enum TextQuery {
     },
 }
 
-const TEXT_COLUMNS: &str = "{name description author_name}";
+const TEXT_COLUMNS: &str = "{name description author_name note}";
 
 pub fn compile(input: &str) -> Result<TextQuery, String> {
     if input.trim().is_empty() {

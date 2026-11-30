@@ -23,6 +23,8 @@ export type World = {
   favorited: boolean;
   fetchError: string | null;
   lastVisitedAt: string | null;
+  /** Free text the user wrote about this world. Local only. */
+  note: string;
   visitCount: number;
   userTags: string[];
   apiTags: string[];
@@ -153,6 +155,22 @@ export type Settings = {
   pictureFolders: string[];
   autoAddWorlds: boolean;
   loadError: string | null;
+};
+
+/** The signed-in VRChat account. */
+export type Account = {
+  userId: string;
+  displayName: string;
+};
+
+/** What a sign-in attempt came back with. */
+export type LoginResult = {
+  /** Set once signed in. */
+  account: Account | null;
+  /** Outstanding challenges, e.g. `["emailOtp"]`. Empty once signed in. */
+  requiresTwoFactor: string[];
+  /** True when a remembered device cookie meant no challenge was needed. */
+  remembered: boolean;
 };
 
 export type ImportFailure = {

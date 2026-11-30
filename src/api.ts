@@ -3,6 +3,7 @@ import { startDrag } from "@crabnebula/tauri-plugin-drag";
 import { openPath, openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 
 import type {
+  Account,
   AddOutcome,
   ImportReport,
   SavedFilter,
@@ -13,6 +14,7 @@ import type {
   TestResult,
   World,
   IndexReport,
+  LoginResult,
   Picture,
   PictureDetail,
   PictureSort,
@@ -69,6 +71,10 @@ export function worldDelete(id: string): Promise<void> {
 
 export function worldSetTags(id: string, tags: string[]): Promise<World> {
   return invoke("world_set_tags", { id, tags });
+}
+
+export function worldSetNote(id: string, note: string): Promise<World> {
+  return invoke("world_set_note", { id, note });
 }
 
 export function worldsSetTags(ids: string[], add: string[], remove: string[]): Promise<number> {
@@ -160,6 +166,26 @@ export function picturesCount(): Promise<number> {
 /** The signed-in user's id, or an empty string when no cookie is set. */
 export function ownUserId(): Promise<string> {
   return invoke("own_user_id");
+}
+
+/** Who is signed in, or null when there is no usable cookie. */
+export function authAccount(): Promise<Account | null> {
+  return invoke("auth_account");
+}
+
+/** Sign in with a VRChat username and password. Resolves to a 2FA challenge when one is due. */
+export function authLogin(username: string, password: string): Promise<LoginResult> {
+  return invoke("auth_login", { username, password });
+}
+
+/** Answer a 2FA challenge. `kind` is `totp`, `otp` (recovery code) or `emailOtp`. */
+export function authTwoFactor(kind: string, code: string): Promise<LoginResult> {
+  return invoke("auth_two_factor", { kind, code });
+}
+
+/** Invalidate the session and forget the cookie. */
+export function authLogout(): Promise<void> {
+  return invoke("auth_logout");
 }
 
 /** Remove VRChat's metadata from a screenshot's PNG, then re-index it. */

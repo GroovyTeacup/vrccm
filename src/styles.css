@@ -645,6 +645,28 @@ textarea {
   z-index: 2;
 }
 
+/* A note is prose, so it gets the full drawer width and a quiet placeholder. */
+.note-field {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.note-field textarea {
+  min-height: 72px;
+  line-height: 1.45;
+}
+
+.note-field textarea::placeholder {
+  color: var(--muted);
+  opacity: 0.7;
+}
+
+.note-status {
+  margin: 0;
+  font-size: 12px;
+}
+
 .tag-field {
   display: flex;
   flex-direction: column;
@@ -1888,6 +1910,93 @@ button.chip {
   grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) auto;
   gap: 8px;
   align-items: center;
+}
+
+/* Sign-in and account state at the top of Settings. */
+.account {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel);
+}
+
+.account-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.account-dot {
+  width: 8px;
+  height: 8px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+.account-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.account .action-row {
+  margin: 0;
+}
+
+/* Pushed to the bottom of the form so the fields stay the first thing seen. */
+.account-disclaimer {
+  order: 99;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+
+.account-disclaimer p {
+  margin: 0;
+}
+
+.account-disclaimer-title {
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.account-disclaimer .hint {
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+/* Collapsed by default: signing in is the normal path. */
+.manual-cookies {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 10px 14px;
+  background: var(--panel);
+}
+
+.manual-cookies > summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-size: 13px;
+  user-select: none;
+}
+
+.manual-cookies[open] > summary {
+  margin-bottom: 10px;
+}
+
+.manual-cookies > label {
+  margin-top: 10px;
 }
 
 .modal-backdrop {

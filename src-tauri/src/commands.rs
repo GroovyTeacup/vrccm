@@ -10,7 +10,7 @@ use crate::pictures;
 use crate::settings::{self, Config, TagMap};
 use crate::vrcx;
 use crate::worlds::{self, MappedWorld};
-use crate::AppState;
+use crate::{Account, AppState};
 
 #[cfg(feature = "vr")]
 use crate::vr;
@@ -79,7 +79,7 @@ fn cookies_from(config: &Config) -> Cookies {
 }
 
 fn missing_cookie_message() -> String {
-    "No auth cookie saved. Add one in Settings, then refresh.".into()
+    "Sign in to VRChat in Settings first.".into()
 }
 
 #[tauri::command]
@@ -104,9 +104,6 @@ pub async fn world_thumbnail(state: State<'_, AppState>, id: String) -> Result<O
         let config = lock_config(&state)?;
         cookies_from(&config)
     };
-    if cookies.auth.is_empty() {
-        return Ok(None);
-    }
     let world = match state.client.fetch_world(&id, &cookies).await {
         Ok(world) => world,
         Err(_) => return Ok(None),
@@ -153,9 +150,8 @@ pub async fn world_add(state: State<'_, AppState>, input: String) -> Result<AddO
         let config = lock_config(&state)?;
         (cookies_from(&config), config.tag_maps.clone())
     };
-    if cookies.auth.is_empty() {
-        return Err(missing_cookie_message());
-    }
+    // No cookie is required: VRChat serves public worlds anonymously. A cookie
+    // only adds the fields an anonymous response zeroes out.
     let (world, thumbnail) = fetch_world_and_thumb(&state, &id, &cookies)
         .await
         .map_err(|error| error.message())?;
@@ -212,9 +208,6 @@ pub async fn worlds_import(
         let config = lock_config(&state)?;
         (cookies_from(&config), config.tag_maps.clone())
     };
-    if cookies.auth.is_empty() {
-        return Err(missing_cookie_message());
-    }
     let import_tags = tags
         .into_iter()
         .map(|tag| tag.trim().to_string())
@@ -439,6 +432,18 @@ pub fn world_set_tags(
     db::load_world(&connection, &id)?.ok_or_else(|| "That world is not in the library.".to_string())
 }
 
+/// Save a local note on a world. Never sent to VRChat; a refresh cannot clear
+/// it because `save_mapped` does not write the column.
+#[tauri::command]
+pub fn world_set_note(state: State<AppState>, id: String, note: String) -> Result<WorldDto, String> {
+    let connection = lock_db(&state)?;
+    if !db::world_exists(&connection, &id)? {
+        return Err("That world is not in the library.".into());
+    }
+    db::set_note(&connection, &id, &note)?;
+    db::load_world(&connection, &id)?.ok_or_else(|| "That world is not in the library.".to_string())
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RefreshFailure {
@@ -495,8 +500,8 @@ pub fn worlds_delete(state: State<AppState>, ids: Vec<String>) -> Result<usize, 
 
 /// Refresh many worlds from the VRChat API, continuing past individual failures.
 ///
-/// Missing credentials fail the whole call up front, rather than producing one
-/// identical error per world.
+/// No credentials are required: public worlds are readable anonymously. Each
+/// world reports its own failure rather than aborting the whole batch.
 #[tauri::command]
 pub async fn worlds_refresh(
     app: AppHandle,
@@ -507,9 +512,6 @@ pub async fn worlds_refresh(
         let config = lock_config(&state)?;
         (cookies_from(&config), config.tag_maps.clone())
     };
-    if cookies.auth.is_empty() {
-        return Err(missing_cookie_message());
-    }
 
     let total = ids.len() as u32;
     let mut refreshed = 0u32;
@@ -655,19 +657,15 @@ pub async fn settings_test(
         let config = lock_config(&state)?;
         cookies_from(&config)
     };
-    if cookies.auth.is_empty() {
-        return Ok(TestResult {
-            ok: false,
-            code: "unauthorized".into(),
-            message: missing_cookie_message(),
-            name: None,
-        });
-    }
     match state.client.fetch_world(&id, &cookies).await {
         Ok(world) => Ok(TestResult {
             ok: true,
             code: "ok".into(),
-            message: "Cookie can fetch this world.".into(),
+            message: if cookies.auth.is_empty() {
+                "Fetched anonymously.".into()
+            } else {
+                "Signed in as the saved account.".into()
+            },
             name: Some(world.name),
         }),
         Err(error) => Ok(TestResult {
@@ -684,9 +682,6 @@ async fn refresh_existing(state: &State<'_, AppState>, id: &str) -> Result<AddOu
         let config = lock_config(state)?;
         (cookies_from(&config), config.tag_maps.clone())
     };
-    if cookies.auth.is_empty() {
-        return finish_with_error(state, id, "unauthorized", &missing_cookie_message());
-    }
 
     match fetch_world_and_thumb(state, id, &cookies).await {
         Ok((world, thumbnail)) => store_fetched(state, id, &world, thumbnail.as_deref(), &tag_maps),
@@ -791,12 +786,13 @@ pub async fn auto_add_world(app: &AppHandle, id: &str, name: &str) -> bool {
         };
         (cookies_from(&config), config.tag_maps.clone())
     };
-    if !cookies.auth.is_empty() {
-        if let Ok((world, thumbnail)) = fetch_world_and_thumb(&state, id, &cookies).await {
-            if store_fetched(&state, id, &world, thumbnail.as_deref(), &tag_maps).is_ok() {
-                let _ = app.emit("world-added", id);
-                return true;
-            }
+    // No cookie needed: public worlds and their thumbnails are readable
+    // anonymously, so this works signed out and only falls back to a stub when
+    // the world itself is private or the fetch fails.
+    if let Ok((world, thumbnail)) = fetch_world_and_thumb(&state, id, &cookies).await {
+        if store_fetched(&state, id, &world, thumbnail.as_deref(), &tag_maps).is_ok() {
+            let _ = app.emit("world-added", id);
+            return true;
         }
     }
     let stored = match lock_db(&state) {
@@ -985,25 +981,264 @@ pub async fn pictures_reindex_if_empty(
     index_pictures(&app, &state, IndexRun::IfEmpty).await
 }
 
-/// The signed-in user's id, or an empty string when no cookie is set.
+/// The signed-in user's id, or an empty string when there is none to be had.
 ///
 /// Non-public instance ids carry the creator's user id, so launching as invite+
-/// needs this. A missing cookie is not an error here: the caller decides whether
-/// to fall back, and `launch_url` reports the reason separately.
+/// needs this. A missing id is not an error here: the caller decides whether to
+/// fall back, and `launch_url` reports the reason separately.
+///
+/// Order matters. The VRCCM account wins when there is one, because that is the
+/// account the user chose in this app and the one whose prints and library it
+/// acts for. The VRChat log is the fallback: the client prints the id it signed
+/// in as, which costs nothing to read and works with no session at all, so a
+/// launch still builds a valid non-public id for someone who never signed in.
+/// Asking VRChat is the last resort, for the case where neither is available.
 #[tauri::command]
 pub async fn own_user_id(state: State<'_, AppState>) -> Result<String, String> {
+    // A cached account is the VRCCM one and needs no round trip.
+    let cached = state
+        .account
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone())
+        .map(|account| account.user_id);
+    if let Some(id) = cached {
+        return Ok(id);
+    }
+    let cookies = {
+        let config = lock_config(&state)?;
+        cookies_from(&config)
+    };
+    let vrccm_id = if cookies.auth.is_empty() {
+        None
+    } else {
+        match state.client.fetch_own_user(&cookies).await {
+            Ok((id, _)) => Some(id),
+            // A dead cookie must not block the log fallback below.
+            Err(api::FetchError::Unauthorized) => None,
+            Err(error) => return Err(error.message()),
+        }
+    };
+    let from_log = {
+        let connection = lock_db(&state)?;
+        db::meta_get(&connection, crate::watcher::LOCAL_USER_ID_KEY)
+            .ok()
+            .flatten()
+    };
+    Ok(preferred_user_id(vrccm_id, from_log))
+}
+
+/// Which id a non-public launch URL should embed.
+///
+/// The VRCCM account wins when there is one, because that is the account the
+/// user chose in this app. The log is the fallback: it costs nothing and works
+/// with no session at all, so a launch still builds a valid id for someone who
+/// never signed in.
+fn preferred_user_id(vrccm: Option<String>, from_log: Option<String>) -> String {
+    let valid = |id: &String| id.starts_with("usr_");
+    vrccm
+        .filter(valid)
+        .or_else(|| from_log.filter(valid))
+        .unwrap_or_default()
+}
+
+/// What the sign-in flow reports back to the UI.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoginResult {
+    /// Signed in: the account, so the UI can show who it is.
+    pub account: Option<Account>,
+    /// Not signed in yet: the challenges VRChat still wants, e.g. `["emailOtp"]`.
+    pub requires_two_factor: Vec<String>,
+    /// True when a remembered device cookie means no challenge was needed.
+    pub remembered: bool,
+}
+
+impl LoginResult {
+    fn signed_in(state: &AppState, account: Account, remembered: bool) -> Self {
+        if let Ok(mut slot) = state.account.lock() {
+            *slot = Some(account.clone());
+        }
+        Self {
+            account: Some(account),
+            requires_two_factor: Vec::new(),
+            remembered,
+        }
+    }
+
+    fn challenge(requires: Vec<String>) -> Self {
+        Self {
+            account: None,
+            requires_two_factor: requires,
+            remembered: false,
+        }
+    }
+}
+
+/// Store the cookies a successful login produced, keeping everything else.
+fn save_cookies(state: &State<'_, AppState>, auth: &str, two_factor: &str) -> Result<(), String> {
+    if auth.is_empty() {
+        return Ok(());
+    }
+    let mut config = lock_config(state)?;
+    config.auth_cookie = auth.to_string();
+    if !two_factor.is_empty() {
+        config.two_factor_cookie = two_factor.to_string();
+    }
+    settings::save(&state.config_path, &config)?;
+    Ok(())
+}
+
+/// Sign in with a username and password.
+///
+/// This deliberately costs a session slot, so it runs only when the user asks.
+/// The `twoFactorAuth` cookie from a previous sign-in is sent along, which is
+/// what stops an account without app-based 2FA from being email-challenged on
+/// every launch.
+#[tauri::command]
+pub async fn auth_login(
+    state: State<'_, AppState>,
+    username: String,
+    password: String,
+) -> Result<LoginResult, String> {
+    let username = username.trim().to_string();
+    if username.is_empty() || password.is_empty() {
+        return Err("Enter your VRChat username and password.".into());
+    }
+    let outcome = state
+        .client
+        .login(&username, &password)
+        .await
+        .map_err(|error| error.message())?;
+    finish_login(&state, outcome).await
+}
+
+/// Answer a 2FA challenge with a code, finishing the sign-in.
+#[tauri::command]
+pub async fn auth_two_factor(
+    state: State<'_, AppState>,
+    kind: String,
+    code: String,
+) -> Result<LoginResult, String> {
+    let kind = match kind.as_str() {
+        "totp" => "totp",
+        "otp" => "otp",
+        "emailOtp" => "emailotp",
+        other => return Err(format!("Unknown two-factor method: {other}")),
+    };
+    let code = code.trim().to_string();
+    if code.is_empty() {
+        return Err("Enter the code.".into());
+    }
+    let cookies = {
+        let config = lock_config(&state)?;
+        cookies_from(&config)
+    };
+    let outcome = state
+        .client
+        .verify_two_factor(kind, &code, &cookies)
+        .await
+        .map_err(|error| error.message())?;
+    finish_login(&state, outcome).await
+}
+
+/// Persist whatever a login produced and work out whether it is complete.
+async fn finish_login(
+    state: &State<'_, AppState>,
+    outcome: api::LoginOutcome,
+) -> Result<LoginResult, String> {
+    save_cookies(state, &outcome.auth_cookie, &outcome.two_factor_cookie)?;
+    if !outcome.requires_two_factor.is_empty() {
+        // Keep the challenge cookie so the verify call can present it.
+        return Ok(LoginResult::challenge(outcome.requires_two_factor));
+    }
+    let account = if outcome.user_id.is_empty() {
+        // 2FA verification answers `{verified}` rather than a user, so the
+        // account still has to be read once now that the cookie is live. The
+        // name has to come from here too: dropping it leaves the UI with
+        // nothing to show but the raw user id.
+        let cookies = {
+            let config = lock_config(state)?;
+            cookies_from(&config)
+        };
+        let (user_id, display_name) = state
+            .client
+            .fetch_own_user(&cookies)
+            .await
+            .map_err(|error| error.message())?;
+        Account {
+            user_id,
+            display_name,
+        }
+    } else {
+        Account {
+            user_id: outcome.user_id,
+            display_name: outcome.display_name,
+        }
+    };
+    Ok(LoginResult::signed_in(state, account, false))
+}
+
+/// Sign out, freeing the session slot VRChat was holding.
+#[tauri::command]
+pub async fn auth_logout(state: State<'_, AppState>) -> Result<(), String> {
+    let cookies = {
+        let config = lock_config(&state)?;
+        cookies_from(&config)
+    };
+    if !cookies.auth.is_empty() {
+        // A failure here still clears the local cookie: the user asked to sign
+        // out, and leaving the token behind would be worse than a live session.
+        let _ = state.client.logout(&cookies).await;
+    }
+    {
+        let mut config = lock_config(&state)?;
+        config.auth_cookie.clear();
+    }
+    settings::save(&state.config_path, &*lock_config(&state)?)?;
+    if let Ok(mut slot) = state.account.lock() {
+        *slot = None;
+    }
+    Ok(())
+}
+
+/// Who is signed in, checking VRChat once at startup and caching the answer.
+///
+/// Returns `None` when there is no cookie or VRChat no longer accepts it, which
+/// is the signal for the UI to offer a sign-in.
+#[tauri::command]
+pub async fn auth_account(state: State<'_, AppState>) -> Result<Option<Account>, String> {
+    if let Some(account) = state.account.lock().ok().and_then(|slot| slot.clone()) {
+        return Ok(Some(account));
+    }
     let cookies = {
         let config = lock_config(&state)?;
         cookies_from(&config)
     };
     if cookies.auth.is_empty() {
-        return Ok(String::new());
+        return Ok(None);
     }
-    state
-        .client
-        .fetch_own_user(&cookies)
-        .await
-        .map_err(|error| error.message())
+    match state.client.fetch_own_user(&cookies).await {
+        Ok((user_id, display_name)) => {
+            let account = Account {
+                user_id,
+                display_name,
+            };
+            if let Ok(mut slot) = state.account.lock() {
+                *slot = Some(account.clone());
+            }
+            Ok(Some(account))
+        }
+        Err(api::FetchError::Unauthorized) => {
+            // The cookie is dead. Clear it so the UI stops offering stale state.
+            if let Ok(mut config) = lock_config(&state) {
+                config.auth_cookie.clear();
+                let _ = settings::save(&state.config_path, &config);
+            }
+            Ok(None)
+        }
+        Err(error) => Err(error.message()),
+    }
 }
 
 #[tauri::command]
@@ -1454,5 +1689,37 @@ mod bulk_tests {
         assert_eq!(value["refreshed"], 2);
         assert_eq!(value["failed"][0]["id"], "wrld_x");
         assert_eq!(value["failed"][0]["message"], "network down");
+    }
+
+    /// The account chosen in VRCCM is the one launches should act as, so it
+    /// wins over whatever the VRChat client happens to be signed in as.
+    #[test]
+    fn the_vrccm_account_wins_over_the_log() {
+        assert_eq!(
+            preferred_user_id(Some("usr_vrccm".into()), Some("usr_log".into())),
+            "usr_vrccm"
+        );
+    }
+
+    /// Without a VRCCM session the log still supplies a usable id, which is
+    /// what keeps non-public launches working when nobody has signed in.
+    #[test]
+    fn the_log_is_used_when_there_is_no_vrccm_account() {
+        assert_eq!(
+            preferred_user_id(None, Some("usr_log".into())),
+            "usr_log"
+        );
+        assert_eq!(preferred_user_id(None, None), "");
+    }
+
+    /// A malformed value must not be embedded in a launch URL, where VRChat
+    /// would reject the whole instance id.
+    #[test]
+    fn a_malformed_id_is_ignored() {
+        assert_eq!(
+            preferred_user_id(Some("nonsense".into()), Some("usr_log".into())),
+            "usr_log"
+        );
+        assert_eq!(preferred_user_id(Some("nonsense".into()), None), "");
     }
 }

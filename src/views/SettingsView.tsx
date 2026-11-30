@@ -4,7 +4,9 @@ import { pageScrollKey } from "../keyboardScroll";
 
 import { settingsGet, settingsSet, settingsTest } from "../api";
 import { ImportDialog } from "../components/ImportDialog";
+import { AccountPanel } from "../components/AccountPanel";
 import { VrcxPanel } from "../components/VrcxPanel";
+import { resetOwnUserId } from "../useOwnUserId";
 import type { TagMap } from "../types";
 
 type MapRow = TagMap & { key: number };
@@ -29,6 +31,8 @@ export function SettingsView({ active }: { active: boolean }) {
   const [status, setStatus] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
+  /** The cookie boxes are an escape hatch, not the normal path. */
+  const [manualCookies, setManualCookies] = useState(false);
 
   useEffect(() => {
     if (!active) {
@@ -91,9 +95,25 @@ export function SettingsView({ active }: { active: boolean }) {
     }
   }
 
-  async function testCookie() {
+  /**
+   * Rust writes the cookie when a sign-in succeeds, so the local copy has to be
+   * re-read. The cached user id is dropped too: it is what non-public launch
+   * URLs are built from, and it would otherwise still be the old account's.
+   */
+  async function refreshAfterSignIn() {
+    resetOwnUserId();
+    try {
+      const settings = await settingsGet();
+      setAuthCookie(settings.authCookie);
+      setTwoFactorCookie(settings.twoFactorCookie);
+    } catch {
+      // The panel reports its own errors; a stale copy here is harmless.
+    }
+  }
+
+  async function testFetch() {
     if (!worldId.trim()) {
-      setStatus("Enter a world id to test the cookie.");
+      setStatus("Enter a world id to test.");
       return;
     }
     setBusy(true);
@@ -115,32 +135,42 @@ export function SettingsView({ active }: { active: boolean }) {
   return (
     <section className="settings" ref={panelRef}>
       <h1>Settings</h1>
-      <p className="hint">
-        Paste the auth cookie from a browser logged into vrchat.com. VRCCM sends it only when you add, refresh, import,
-        or test a world.
-      </p>
-      {loadError ? <p className="banner">{loadError}</p> : null}
+      <AccountPanel onSignedIn={() => void refreshAfterSignIn()} />
 
-      <label>
-        Auth cookie
-        <textarea
-          value={authCookie}
-          spellCheck={false}
-          autoComplete="off"
-          rows={4}
-          onChange={(event) => setAuthCookie(event.target.value)}
-        />
-      </label>
-      <label>
-        twoFactorAuth cookie
-        <textarea
-          value={twoFactorCookie}
-          spellCheck={false}
-          autoComplete="off"
-          rows={3}
-          onChange={(event) => setTwoFactorCookie(event.target.value)}
-        />
-      </label>
+      <details
+        className="manual-cookies"
+        open={manualCookies}
+        onToggle={(event) => setManualCookies((event.target as HTMLDetailsElement).open)}
+      >
+        <summary>Advanced: paste a cookie instead</summary>
+        <p className="hint">
+          Only needed if signing in with a username and password is not possible or desirable.
+        </p>
+        <label>
+          Auth cookie
+          <textarea
+            value={authCookie}
+            spellCheck={false}
+            autoComplete="off"
+            rows={4}
+            onChange={(event) => setAuthCookie(event.target.value)}
+          />
+        </label>
+        <label>
+          twoFactorAuth cookie
+          <textarea
+            value={twoFactorCookie}
+            spellCheck={false}
+            autoComplete="off"
+            rows={3}
+            onChange={(event) => setTwoFactorCookie(event.target.value)}
+          />
+        </label>
+        <button type="button" className="secondary" disabled={busy} onClick={() => void save()}>
+          Save cookies
+        </button>
+      </details>
+      {loadError ? <p className="banner">{loadError}</p> : null}
 
       <h2>Auto-map tags</h2>
       <p className="hint">
@@ -234,14 +264,14 @@ export function SettingsView({ active }: { active: boolean }) {
         </button>
       </div>
 
-      <h2>Test the cookie</h2>
+      <h2>Test the connection</h2>
       <p className="hint">Fetches one world and does not add it to the library.</p>
       <label>
         World id or link
         <input value={worldId} onChange={(event) => setWorldId(event.target.value)} />
       </label>
-      <button type="button" className="secondary" disabled={busy} onClick={() => void testCookie()}>
-        Test cookie
+      <button type="button" className="secondary" disabled={busy} onClick={() => void testFetch()}>
+        Test
       </button>
       {status ? <p className="notice">{status}</p> : null}
 

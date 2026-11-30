@@ -328,6 +328,11 @@ fn dispatch(app: &AppHandle, cmd: &str, args: &Value) -> Result<Value, String> {
             arg!(args, "id"),
             arg!(args, "tags"),
         )?),
+        "world_set_note" => to_value(commands::world_set_note(
+            state,
+            arg!(args, "id"),
+            arg!(args, "note"),
+        )?),
         "worlds_set_tags" => to_value(commands::worlds_set_tags(
             state,
             arg!(args, "ids"),
@@ -379,6 +384,22 @@ fn dispatch(app: &AppHandle, cmd: &str, args: &Value) -> Result<Value, String> {
             arg!(args, "path"),
         ))?),
         "own_user_id" => to_value(tauri::async_runtime::block_on(commands::own_user_id(
+            state,
+        ))?),
+        "auth_login" => to_value(tauri::async_runtime::block_on(commands::auth_login(
+            state,
+            arg!(args, "username"),
+            arg!(args, "password"),
+        ))?),
+        "auth_two_factor" => to_value(tauri::async_runtime::block_on(commands::auth_two_factor(
+            state,
+            arg!(args, "kind"),
+            arg!(args, "code"),
+        ))?),
+        "auth_account" => to_value(tauri::async_runtime::block_on(commands::auth_account(
+            state,
+        ))?),
+        "auth_logout" => to_value(tauri::async_runtime::block_on(commands::auth_logout(
             state,
         ))?),
         "pictures_reindex" => to_value(tauri::async_runtime::block_on(commands::pictures_reindex(app.clone(), state))?),

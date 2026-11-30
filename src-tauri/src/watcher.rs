@@ -28,6 +28,9 @@ const STALE_SESSION: Duration = Duration::from_secs(20 * 60);
 /// `app_meta` key holding the visit in progress. Persisted rather than kept in
 /// memory so a restart can still close the visit the log never closed.
 const OPEN_VISIT_KEY: &str = "open_visit";
+/// The account the VRChat client is signed in as, learned from its log.
+pub const LOCAL_USER_ID_KEY: &str = "local_user_id";
+pub const LOCAL_USER_NAME_KEY: &str = "local_user_name";
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -96,6 +99,10 @@ enum LogEvent {
     /// Leaving the room, with the log's stamp so the visit can be timed.
     Left { at: String },
     Screenshot { path: String },
+    /// The client logged in as this account. Printed once per session, and it
+    /// carries both the name and the id, so the local user id is available
+    /// without asking VRChat for it.
+    SignedIn { user_id: String, display_name: String },
 }
 
 pub fn spawn(app: AppHandle) {
@@ -164,6 +171,23 @@ fn poll(app: &AppHandle, mut files: HashMap<String, FileCursor>, caught_up: bool
     // written line are both real evidence of when the visit ended.
     let mut leaves: Vec<(String, String, String)> = Vec::new();
     let mut screenshots = Vec::new();
+    // Who the client is signed in as, when this tick saw the login line.
+    let mut signed_in: Option<(String, String)> = None;
+    // The login line is printed once, near the start of a session, so a log
+    // already read past it would never surrender the account. On startup it is
+    // looked for directly instead, which is what makes the launch URL's user id
+    // available without a sign-in or a network round trip.
+    if !caught_up {
+        if let Some(path) = newest.as_deref() {
+            let known = {
+                let connection = state.db.lock().map_err(|_| "database lock".to_string())?;
+                db::meta_get(&connection, LOCAL_USER_ID_KEY).ok().flatten()
+            };
+            if known.is_none() {
+                signed_in = scan_login(Path::new(path));
+            }
+        }
+    }
     // The visit in progress, restored from the database so a restart can still
     // close a visit whose leave line was never written.
     let mut open_visit = load_open_visit(&state);
@@ -304,6 +328,12 @@ fn poll(app: &AppHandle, mut files: HashMap<String, FileCursor>, caught_up: bool
                 Some(LogEvent::Screenshot { path }) if caught_up || recent => {
                     screenshots.push(PathBuf::from(path));
                 }
+                Some(LogEvent::SignedIn {
+                    user_id,
+                    display_name,
+                }) => {
+                    signed_in = Some((user_id, display_name));
+                }
                 _ => {}
             }
         }
@@ -340,6 +370,12 @@ fn poll(app: &AppHandle, mut files: HashMap<String, FileCursor>, caught_up: bool
             .and_then(|open| serde_json::to_string(open).ok())
             .as_deref(),
     )?;
+    if let Some((user_id, display_name)) = &signed_in {
+        // A misspelt login line is cheap to record and saves an /auth/user
+        // round trip, which is what the launch URL needs the id for.
+        db::meta_set(&connection, LOCAL_USER_ID_KEY, Some(user_id))?;
+        db::meta_set(&connection, LOCAL_USER_NAME_KEY, Some(display_name))?;
+    }
     if let Some(presence) = &mut current {
         presence.in_library = db::world_exists(&connection, &presence.world_id)?;
     }
@@ -705,6 +741,51 @@ fn parse_line(line: &str, pending_name: &mut String) -> Option<LogEvent> {
             return Some(LogEvent::Screenshot { path: path.to_string() });
         }
     }
+    if let Some(rest) = after(line, "Preforming post login checks for ") {
+        if let Some(signed_in) = parse_post_login(rest) {
+            return Some(signed_in);
+        }
+    }
+    None
+}
+
+/// `User (usr_00000000-0000-4000-8000-0000000000b7)` after the marker.
+/// The name is user-chosen and may itself contain parentheses, so the id is
+/// taken from the last `(` rather than the first. VRChat misspells "Performing"
+/// in this line, and the misspelling is what is matched.
+fn parse_post_login(rest: &str) -> Option<LogEvent> {
+    let rest = rest.trim();
+    let open = rest.rfind('(')?;
+    let close = rest[open..].find(')')? + open;
+    let user_id = rest[open + 1..close].trim();
+    if !user_id.starts_with("usr_") {
+        return None;
+    }
+    Some(LogEvent::SignedIn {
+        user_id: user_id.to_string(),
+        display_name: rest[..open].trim().to_string(),
+    })
+}
+
+/// Read a whole log looking for the login line.
+///
+/// Used once at startup, because the watcher's own read positions may already
+/// be past it. Stops at the first hit: VRChat prints the line once per session.
+fn scan_login(path: &Path) -> Option<(String, String)> {
+    let bytes = std::fs::read(path).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    for line in text.lines() {
+        let Some(rest) = after(line, "Preforming post login checks for ") else {
+            continue;
+        };
+        if let Some(LogEvent::SignedIn {
+            user_id,
+            display_name,
+        }) = parse_post_login(rest)
+        {
+            return Some((user_id, display_name));
+        }
+    }
     None
 }
 
@@ -828,6 +909,40 @@ mod tests {
             Some(LogEvent::EnteredRoom {
                 world_name: "VRChat Home".into(),
                 at: "2020-10-31T23:36:35".into(),
+            })
+        );
+    }
+
+    /// The login line is the one place the log names the signed-in account, so
+    /// it is what the launch URL takes its user id from.
+    #[test]
+    fn the_login_line_yields_the_signed_in_account() {
+        let mut name = String::new();
+        assert_eq!(
+            parse_line(
+                "2026.11.29 00:11:58 Debug      -  [Authentication - abc] Preforming post login checks for User (usr_00000000-0000-4000-8000-0000000000b7)",
+                &mut name,
+            ),
+            Some(LogEvent::SignedIn {
+                user_id: "usr_00000000-0000-4000-8000-0000000000b7".into(),
+                display_name: "User".into(),
+            })
+        );
+    }
+
+    /// A display name may itself contain parentheses, so the id is taken from
+    /// the last one rather than the first.
+    #[test]
+    fn a_display_name_with_parentheses_still_parses() {
+        let mut name = String::new();
+        assert_eq!(
+            parse_line(
+                "2026.11.29 00:11:58 Debug      -  [Authentication] Preforming post login checks for Tea (cat) (usr_00000000-0000-4000-8000-0000000000b7)",
+                &mut name,
+            ),
+            Some(LogEvent::SignedIn {
+                user_id: "usr_00000000-0000-4000-8000-0000000000b7".into(),
+                display_name: "Tea (cat)".into(),
             })
         );
     }

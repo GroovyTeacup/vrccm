@@ -13,7 +13,7 @@ w.capacity, w.recommended_capacity, w.release_status, \
 w.image_url, w.thumbnail_image_url, w.thumbnail_path, \
 w.created_at, w.updated_at, w.publication_date, w.labs_publication_date, \
 w.visits, w.api_favorite_count, w.preview_youtube_id, w.platforms, \
-w.added_at, w.last_refreshed_at, w.favorited, w.fetch_error, w.last_visited_at";
+w.added_at, w.last_refreshed_at, w.favorited, w.fetch_error, w.last_visited_at, w.note";
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -42,6 +42,9 @@ pub struct WorldDto {
     pub favorited: bool,
     pub fetch_error: Option<String>,
     pub last_visited_at: Option<String>,
+    /// Free text the user wrote about this world. Local only: it is never sent
+    /// to VRChat and survives a refresh.
+    pub note: String,
     pub visit_count: i64,
     pub user_tags: Vec<String>,
     pub api_tags: Vec<String>,
@@ -129,8 +132,11 @@ pub fn init(connection: &Connection) -> Result<(), String> {
         connection
             .execute_batch(SCHEMA)
             .map_err(|error| error.to_string())?;
+        // Stamp the latest version: `schema.sql` already contains every later
+        // column, so a lower stamp replays migrations against columns that
+        // exist and fails on the first non-idempotent `ALTER TABLE ... ADD`.
         connection
-            .pragma_update(None, "user_version", 9_i64)
+            .pragma_update(None, "user_version", 11_i64)
             .map_err(|error| error.to_string())?;
     } else if version < 2 {
         connection
@@ -325,6 +331,48 @@ pub fn init(connection: &Connection) -> Result<(), String> {
             .pragma_update(None, "user_version", 10_i64)
             .map_err(|error| error.to_string())?;
     }
+    if version != 0 && version < 11 {
+        // A free-text note on a world, written by the user and stored only
+        // here. It is folded into the search index so a note is as findable as
+        // a name, which means the index has to be rebuilt: the triggers below
+        // only fire on rows that change, and existing notes start empty.
+        connection
+            .execute_batch(
+                "ALTER TABLE worlds ADD COLUMN note TEXT NOT NULL DEFAULT '';
+                 DROP TRIGGER IF EXISTS worlds_ai;
+                 DROP TRIGGER IF EXISTS worlds_ad;
+                 DROP TRIGGER IF EXISTS worlds_au;
+                 DROP TABLE IF EXISTS worlds_fts;
+                 CREATE VIRTUAL TABLE worlds_fts USING fts5(
+                     name,
+                     description,
+                     author_name,
+                     note,
+                     content='worlds',
+                     content_rowid='rowid'
+                 );
+                 CREATE TRIGGER worlds_ai AFTER INSERT ON worlds BEGIN
+                     INSERT INTO worlds_fts(rowid, name, description, author_name, note)
+                     VALUES (new.rowid, new.name, new.description, new.author_name, new.note);
+                 END;
+                 CREATE TRIGGER worlds_ad AFTER DELETE ON worlds BEGIN
+                     INSERT INTO worlds_fts(worlds_fts, rowid, name, description, author_name, note)
+                     VALUES ('delete', old.rowid, old.name, old.description, old.author_name, old.note);
+                 END;
+                 CREATE TRIGGER worlds_au AFTER UPDATE ON worlds BEGIN
+                     INSERT INTO worlds_fts(worlds_fts, rowid, name, description, author_name, note)
+                     VALUES ('delete', old.rowid, old.name, old.description, old.author_name, old.note);
+                     INSERT INTO worlds_fts(rowid, name, description, author_name, note)
+                     VALUES (new.rowid, new.name, new.description, new.author_name, new.note);
+                 END;
+                 INSERT INTO worlds_fts(rowid, name, description, author_name, note)
+                     SELECT rowid, name, description, author_name, note FROM worlds;",
+            )
+            .map_err(|error| error.to_string())?;
+        connection
+            .pragma_update(None, "user_version", 11_i64)
+            .map_err(|error| error.to_string())?;
+    }
     Ok(())
 }
 
@@ -508,6 +556,18 @@ pub fn set_user_tags(connection: &Connection, id: &str, tags: &[String]) -> Resu
         .map_err(|error| error.to_string())?;
     write_user_tags(&transaction, id, tags)?;
     transaction.commit().map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+/// Replace the note on a world. The FTS index follows automatically through
+/// the `worlds_au` trigger, so a note is searchable as soon as it is saved.
+pub fn set_note(connection: &Connection, id: &str, note: &str) -> Result<(), String> {
+    connection
+        .execute(
+            "UPDATE worlds SET note = ?2 WHERE id = ?1",
+            params![id, note],
+        )
+        .map_err(|error| error.to_string())?;
     Ok(())
 }
 
@@ -1063,6 +1123,7 @@ fn read_world(row: &rusqlite::Row<'_>) -> Result<WorldDto, String> {
         favorited: favorited != 0,
         fetch_error: row.get(22).map_err(|error| error.to_string())?,
         last_visited_at: row.get(23).map_err(|error| error.to_string())?,
+        note: row.get(24).map_err(|error| error.to_string())?,
         visit_count: 0,
         user_tags: Vec::new(),
         api_tags: Vec::new(),
@@ -1359,7 +1420,7 @@ mod tests {
         let version: i64 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 10);
+        assert_eq!(version, 11);
     }
 
     #[test]
@@ -1411,7 +1472,7 @@ mod tests {
         let version: i64 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 10);
+        assert_eq!(version, 11);
         // The existing visit survives with an unknown duration and a log
         // origin, which is the only way it could have been recorded.
         let (duration, source): (Option<i64>, String) = connection
@@ -1507,6 +1568,48 @@ mod tests {
             .api_tags
             .iter()
             .any(|tag| tag == "author_tag_idle"));
+    }
+
+    #[test]
+    fn a_note_survives_a_refresh_and_is_searchable() {
+        let connection = open_memory().unwrap();
+        let mapped = sample();
+        save_mapped(&connection, &mapped, None, "2026-11-26T01:00:00Z").unwrap();
+
+        set_note(&connection, &mapped.id, "bring the projection lens").unwrap();
+        assert_eq!(
+            load_world(&connection, &mapped.id).unwrap().unwrap().note,
+            "bring the projection lens"
+        );
+
+        // A refresh rewrites every API-owned column; the note is not one of
+        // them, so it has to come through untouched.
+        save_mapped(&connection, &mapped, None, "2026-11-26T02:00:00Z").unwrap();
+        assert_eq!(
+            load_world(&connection, &mapped.id).unwrap().unwrap().note,
+            "bring the projection lens"
+        );
+
+        // The note is in the FTS index, so a word only it contains finds the
+        // world. Nothing else in the sample row says "projection".
+        let query = SearchQuery {
+            query: "projection".into(),
+            tags: Vec::new(),
+            platforms: Vec::new(),
+            release_statuses: Vec::new(),
+            favorited_only: false,
+            never_visited: false,
+            author_id: String::new(),
+            author_name: String::new(),
+            sort: default_sort(),
+        };
+        let found = search(&connection, &query).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, mapped.id);
+
+        // Clearing it must also clear it from the index.
+        set_note(&connection, &mapped.id, "").unwrap();
+        assert!(search(&connection, &query).unwrap().is_empty());
     }
 
     #[test]
