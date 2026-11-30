@@ -435,12 +435,28 @@ function nestTags(tags: TagCount[]): TagNode[] {
   return roots;
 }
 
+/** True when the label's first letter is lowercase (digits/symbols are not). */
+function isLowerStart(label: string): boolean {
+  const first = label.trimStart().charAt(0);
+  return first !== "" && first === first.toLowerCase() && first !== first.toUpperCase();
+}
+
+/**
+ * Order siblings: tags starting lowercase sink below the rest, so a rail full of
+ * capitalised tags reads as a "Categories" block at the bottom. Within each
+ * case bucket parents stay above leaves, then alphabetical.
+ */
 function sortNodes(nodes: TagNode[]) {
   nodes.sort((left, right) => {
+    const leftLower = isLowerStart(left.label) ? 1 : 0;
+    const rightLower = isLowerStart(right.label) ? 1 : 0;
     const leftBranch = left.children.length > 0 ? 0 : 1;
     const rightBranch = right.children.length > 0 ? 0 : 1;
     return (
-      leftBranch - rightBranch || left.label.localeCompare(right.label, undefined, { sensitivity: "base" })
+      leftLower - rightLower ||
+      leftBranch - rightBranch ||
+      left.label.localeCompare(right.label, undefined, { sensitivity: "base" }) ||
+      left.label.localeCompare(right.label)
     );
   });
   for (const node of nodes) {
