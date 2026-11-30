@@ -62,12 +62,28 @@ use super::{load_thumbnail, to_overlay_bytes, Receipt};
 /// The grab maths lives in [`super::affine`], which tests it without a headset.
 type HmdMatrix34 = Matrix34;
 
-const VR_APPLICATION_OVERLAY: i32 = 2;
+/// `EVRApplicationType::VRApplication_Background`.
+///
+/// Deliberately *not* `VRApplication_Overlay` (2). The application type decides
+/// whether `VR_InitInternal` is allowed to boot SteamVR: with `Overlay` the
+/// runtime happily launches `vrserver.exe` for us, which means merely starting
+/// VRCCM would pull SteamVR up. `Background` is the type that means "attach if a
+/// session already exists, never start one" — it reports
+/// [`VR_INIT_ERROR_NO_SERVER_FOR_BACKGROUND_APP`] instead. Overlay creation works
+/// the same either way; the type only describes what the process wants from the
+/// runtime.
+const VR_APPLICATION_BACKGROUND: i32 = 3;
 
 /// `VRInitError_None`
 const VR_INIT_ERROR_NONE: i32 = 0;
 /// `VRInitError_Init_HmdNotFound`
 const VR_INIT_ERROR_HMD_NOT_FOUND: i32 = 108;
+/// `VRInitError_Init_NoServerForBackgroundApp`: SteamVR is not running.
+///
+/// Only a background application gets this instead of the runtime being started
+/// underneath it, which is the whole reason this module initialises as one.
+/// Verified against `openvr.h`: `SettingsInitFailed` is 118, this is 121.
+const VR_INIT_ERROR_NO_SERVER_FOR_BACKGROUND_APP: i32 = 121;
 
 /// `VR_IVROverlay_FnTable` indices, from `openvr_capi.h`.
 mod overlay_index {
@@ -281,8 +297,12 @@ const SYSTEM_INTERFACE: &str = "FnTable:IVRSystem_022";
 pub enum Status {
     /// No SteamVR runtime found on this machine.
     Unavailable { detail: String },
-    /// The runtime is up but no headset is attached. Seen when the app starts
-    /// before SteamVR, and when SteamVR restarts underneath a running app: an
+    /// No SteamVR session to attach to. VRCCM never starts one — the overlay
+    /// waits here until SteamVR is running, whether that is at app start or
+    /// later, so opening the app cannot launch SteamVR as a side effect.
+    WaitingForSteamVR,
+    /// The runtime is up but no headset is attached. Seen when SteamVR runs
+    /// without an HMD, and when SteamVR restarts underneath a running app: an
     /// error that needs SteamVR restarted resets this back to "no session".
     WaitingForHeadset,
     /// The overlay exists and is being fed.
@@ -294,19 +314,19 @@ pub enum Status {
 static STATUS: OnceLock<Mutex<Status>> = OnceLock::new();
 
 fn status_slot() -> &'static Mutex<Status> {
-    STATUS.get_or_init(|| Mutex::new(Status::WaitingForHeadset))
+    STATUS.get_or_init(|| Mutex::new(Status::WaitingForSteamVR))
 }
 
 pub fn status() -> Status {
     status_slot()
         .lock()
         .map(|status| status.clone())
-        .unwrap_or(Status::WaitingForHeadset)
+        .unwrap_or(Status::WaitingForSteamVR)
 }
 
 fn set_status(next: Status) {
-    // The status is also the log's record of the overlay's life: "waiting for a
-    // headset" every couple of seconds would be noise, so only changes are
+    // The status is also the log's record of the overlay's life: "waiting for
+    // SteamVR" every couple of seconds would be noise, so only changes are
     // reported, and a headset appearing is an `info` rather than a `warn`.
     let changed = status_slot()
         .lock()
@@ -317,6 +337,7 @@ fn set_status(next: Status) {
     }
     match &next {
         Status::Ready => log::info!("SteamVR overlay connected"),
+        Status::WaitingForSteamVR => log::debug!("no SteamVR session; waiting without starting one"),
         Status::WaitingForHeadset => log::debug!("no headset attached yet"),
         Status::Unavailable { detail } => log::warn!("overlay unavailable: {detail}"),
         Status::Failed { detail } => log::error!("overlay failed: {detail}"),
@@ -412,9 +433,11 @@ pub fn forget() {
 
 /// Start the VR thread. Idempotent: a second call is a no-op.
 ///
-/// The thread starts immediately and waits for a headset, so the overlay is
-/// ready the moment one appears. It costs nothing while idle — one retry tick
-/// every couple of seconds, no polling loop, no webview.
+/// The thread starts immediately and waits for SteamVR, so the overlay is ready
+/// the moment a session appears. It never starts SteamVR itself: it initialises
+/// as a background application, which reports "no server" instead of launching
+/// one. It costs nothing while idle — one retry tick every couple of seconds, no
+/// polling loop, no webview.
 pub fn spawn() {
     let mut slot = match command_slot().lock() {
         Ok(slot) => slot,
@@ -501,14 +524,33 @@ pub fn runtime_available() -> bool {
     runtime_path().is_some()
 }
 
+/// Whether a panel would actually reach a headset right now.
+///
+/// The command channel accepting a panel only means the VR thread is alive, not
+/// that anything is on screen: with no SteamVR session the panel is queued and
+/// silently waits. Callers use this to tell "showing in your headset" from
+/// "rendered, but nowhere to put it".
+pub fn has_session() -> bool {
+    status() == Status::Ready
+}
+
 /// Render a receipt and submit it to the overlay.
 ///
 /// Rendering happens on the calling thread, not the VR thread, so a slow PNG
 /// decode cannot delay a headset connection. The picture and the chrome are
 /// rendered as two textures so the overlay can dim the caption on its own; see
-/// [`super::panel::chrome_layer`]. Returns the rendered panel, or `None` when the
-/// VR thread is not running.
+/// [`super::panel::chrome_layer`]. Returns the rendered panel, or `None` when
+/// there is no session to show it in.
+///
+/// The session check is deliberate rather than cosmetic: since the overlay never
+/// starts SteamVR, "no session" is the normal state for a desktop-only user, and
+/// reporting a panel as shown when it is only queued would hide the PNG that is
+/// the only way to see it.
 pub fn publish(receipt: &Receipt, photo: Option<&Path>, transient: bool) -> Option<Pixmap> {
+    if !has_session() {
+        log::debug!("no SteamVR session, so the receipt was not submitted");
+        return None;
+    }
     let thumb = photo.and_then(load_thumbnail);
     let picture = super::panel::picture_layer(thumb.as_ref());
     let chrome = super::panel::chrome_layer(receipt);
@@ -616,16 +658,24 @@ impl Runtime {
 
     /// Try to initialise OpenVR and create the overlay.
     ///
-    /// Returns `Status::WaitingForHeadset` when SteamVR was launched without a
-    /// headset attached, which is the state a retry can clear once SteamVR is
-    /// restarted with one. `&self` rather than `self` so a failed attempt does not
-    /// unload the DLL: retries happen every couple of seconds, and reloading a
-    /// library that is not going to change is wasted work.
+    /// Initialises as a background application, so the runtime attaches to an
+    /// existing SteamVR session and never starts one. Returns
+    /// `Status::WaitingForSteamVR` when nothing is running, and
+    /// `Status::WaitingForHeadset` when SteamVR is up but was launched without a
+    /// headset attached. Both are states a retry can clear. `&self` rather than
+    /// `self` so a failed attempt does not unload the DLL: retries happen every
+    /// couple of seconds, and reloading a library that is not going to change is
+    /// wasted work.
     fn open(self: &Arc<Self>) -> Result<Session, Status> {
         let mut error: i32 = 0;
         // SAFETY: `init` is VR_InitInternal from the loaded runtime.
-        let context = unsafe { (self.init)(&mut error, VR_APPLICATION_OVERLAY) };
+        let context = unsafe { (self.init)(&mut error, VR_APPLICATION_BACKGROUND) };
         if context.is_null() || error != VR_INIT_ERROR_NONE {
+            if error == VR_INIT_ERROR_NO_SERVER_FOR_BACKGROUND_APP {
+                // SteamVR is not running. Not an error: starting it is the
+                // user's call, not ours, and the next retry picks it up.
+                return Err(Status::WaitingForSteamVR);
+            }
             if error == VR_INIT_ERROR_HMD_NOT_FOUND {
                 return Err(Status::WaitingForHeadset);
             }
@@ -2785,8 +2835,9 @@ fn run(receiver: Receiver<Command>) {
                         }
                     }
                     Err(status) => {
-                        // `WaitingForHeadset` means SteamVR is not ready for an
-                        // overlay yet, which is expected rather than a problem.
+                        // `WaitingForSteamVR` and `WaitingForHeadset` both mean
+                        // there is nothing to attach to yet, which is expected
+                        // rather than a problem.
                         set_status(status);
                         if matches!(command, Some(Command::Shutdown)) {
                             break;
@@ -2937,7 +2988,7 @@ fn run(receiver: Receiver<Command>) {
     // function pointer outlives the library.
     drop(session);
     drop(runtime);
-    set_status(Status::WaitingForHeadset);
+    set_status(Status::WaitingForSteamVR);
 }
 
 #[cfg(test)]
@@ -2981,6 +3032,9 @@ mod tests {
 
     #[test]
     fn status_reports_as_tagged_json() {
+        let json = serde_json::to_string(&Status::WaitingForSteamVR).unwrap();
+        assert_eq!(json, r#"{"state":"waitingForSteamVR"}"#);
+
         let json = serde_json::to_string(&Status::WaitingForHeadset).unwrap();
         assert_eq!(json, r#"{"state":"waitingForHeadset"}"#);
 
@@ -2990,6 +3044,37 @@ mod tests {
         .unwrap();
         assert!(json.contains("\"state\":\"unavailable\""));
         assert!(json.contains("no dll"));
+    }
+
+    /// The overlay must never be the reason SteamVR starts.
+    ///
+    /// `VRApplication_Overlay` lets `VR_InitInternal` launch `vrserver.exe`, so
+    /// initialising as one made merely opening VRCCM bring SteamVR up. The
+    /// background type refuses with `NoServerForBackgroundApp` instead, and that
+    /// error has to be treated as "waiting" rather than a failure. Both the enum
+    /// values and the call site are pinned here, because either one regressing
+    /// silently restores the launch.
+    #[test]
+    fn initialising_never_starts_steamvr() {
+        // `EVRApplicationType`: Background is 3, Overlay is 2.
+        assert_eq!(VR_APPLICATION_BACKGROUND, 3);
+        // 121 is `NoServerForBackgroundApp`; 118 is `SettingsInitFailed`.
+        assert_eq!(VR_INIT_ERROR_NO_SERVER_FOR_BACKGROUND_APP, 121);
+
+        let source = include_str!("openvr.rs");
+        // Built at run time so this test's own text does not count as a use.
+        let overlay_type = concat!("VR_APPLICATION_", "OVERLAY");
+        assert!(
+            !source.contains(overlay_type),
+            "the overlay must not initialise as an overlay application: that starts SteamVR"
+        );
+        let init = source
+            .find("(self.init)(")
+            .expect("the runtime init call is missing");
+        assert!(
+            source[init..].starts_with("(self.init)(&mut error, VR_APPLICATION_BACKGROUND)"),
+            "VR_InitInternal must be called as a background application"
+        );
     }
 
     /// Every overlay drawn over the picture must be placed with the panel.

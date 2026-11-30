@@ -266,6 +266,8 @@ export type ReceiptPreview = {
 
 export type OverlayStatus =
   | { state: "unavailable"; detail: string }
+  /** No SteamVR session to attach to. The app never starts SteamVR itself. */
+  | { state: "waitingForSteamVR" }
   | { state: "waitingForHeadset" }
   | { state: "ready" }
   | { state: "failed"; detail: string };
