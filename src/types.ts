@@ -99,6 +99,8 @@ export type SearchArgs = {
   favoritedOnly: boolean;
   /** Only worlds with no entry in the visit history. */
   neverVisited: boolean;
+  /** Only worlds with no user tags; VRChat's own tags do not count. */
+  untagged: boolean;
   authorId: string;
   authorName: string;
   sort: SortKey;
@@ -138,6 +140,8 @@ export type SavedFilter = {
   favoritedOnly: boolean;
   /** Only worlds with no entry in the visit history. */
   neverVisited: boolean;
+  /** Only worlds with no user tags; VRChat's own tags do not count. */
+  untagged: boolean;
   authorId: string;
   authorName: string;
   sort: SortKey;

@@ -8,6 +8,8 @@ import {
   savedFiltersDelete,
   savedFiltersList,
   savedFiltersSave,
+  tagsDelete,
+  tagsRename,
   tagsSummary,
   worldAdd,
   worldDelete,
@@ -83,6 +85,7 @@ export function WorldsView({
   const [releaseStatuses, setReleaseStatuses] = useState<string[]>([]);
   const [favoritedOnly, setFavoritedOnly] = useState(false);
   const [neverVisited, setNeverVisited] = useState(false);
+  const [untagged, setUntagged] = useState(false);
   const [authorId, setAuthorId] = useState("");
   const [authorName, setAuthorName] = useState("");
   const [sort, setSort] = useState<SortKey>("added");
@@ -125,6 +128,7 @@ export function WorldsView({
     releaseStatuses.length > 0 ||
     favoritedOnly ||
     neverVisited ||
+    untagged ||
     authorId.length > 0 ||
     authorName.length > 0 ||
     queryDraft.trim().length > 0;
@@ -136,7 +140,7 @@ export function WorldsView({
 
   useEffect(() => {
     let cancelled = false;
-    worldsSearch({ query, tags, platforms, releaseStatuses, favoritedOnly, neverVisited, authorId, authorName, sort })
+    worldsSearch({ query, tags, platforms, releaseStatuses, favoritedOnly, neverVisited, untagged, authorId, authorName, sort })
       .then((rows) => {
         if (!cancelled) {
           setWorlds(rows);
@@ -156,7 +160,7 @@ export function WorldsView({
     return () => {
       cancelled = true;
     };
-  }, [query, tags, platforms, releaseStatuses, favoritedOnly, neverVisited, authorId, authorName, sort, revision, visitTick]);
+  }, [query, tags, platforms, releaseStatuses, favoritedOnly, neverVisited, untagged, authorId, authorName, sort, revision, visitTick]);
 
   useEffect(() => {
     if (revision === 0) {
@@ -578,6 +582,7 @@ export function WorldsView({
     setReleaseStatuses(filter.releaseStatuses);
     setFavoritedOnly(filter.favoritedOnly);
     setNeverVisited(filter.neverVisited);
+    setUntagged(filter.untagged);
     setAuthorId(filter.authorId);
     setAuthorName(filter.authorName);
     setSort(nextSort);
@@ -591,6 +596,7 @@ export function WorldsView({
     setReleaseStatuses([]);
     setFavoritedOnly(false);
     setNeverVisited(false);
+    setUntagged(false);
     setAuthorId("");
     setAuthorName("");
   }
@@ -615,6 +621,7 @@ export function WorldsView({
       releaseStatuses,
       favoritedOnly,
       neverVisited,
+      untagged,
       authorId,
       authorName,
       sort,
@@ -625,6 +632,77 @@ export function WorldsView({
   async function deleteSavedFilter(id: number) {
     await savedFiltersDelete(id);
     await refreshMeta();
+  }
+
+  /** The tag list's active filter with a rename applied to its own entries. */
+  function renamedFilterTags(from: string, to: string, current: string[]): string[] {
+    const prefix = from.toLowerCase();
+    const next: string[] = [];
+    for (const tag of current) {
+      const value = tag.toLowerCase();
+      const mapped = value === prefix || value.startsWith(`${prefix}/`) ? `${to}${tag.slice(from.length)}` : tag;
+      if (!next.some((item) => item.toLowerCase() === mapped.toLowerCase())) {
+        next.push(mapped);
+      }
+    }
+    return next;
+  }
+
+  async function renameTag(from: string, to: string) {
+    setError(null);
+    const nextTags = renamedFilterTags(from, to, tags);
+    try {
+      const changed = await tagsRename(from, to);
+      setTags(nextTags);
+      await reloadLibrary(nextTags);
+      setNotice(`Renamed ${changed} ${changed === 1 ? "world" : "worlds"}`);
+    } catch (reason) {
+      setError(messageOf(reason));
+    }
+  }
+
+  async function deleteTag(name: string) {
+    setError(null);
+    const gone = name.toLowerCase();
+    const nextTags = tags.filter((tag) => {
+      const value = tag.toLowerCase();
+      return value !== gone && !value.startsWith(`${gone}/`);
+    });
+    try {
+      const changed = await tagsDelete(name);
+      setTags(nextTags);
+      await reloadLibrary(nextTags);
+      setNotice(`Removed ${name} from ${changed} ${changed === 1 ? "world" : "worlds"}`);
+    } catch (reason) {
+      setError(messageOf(reason));
+    }
+  }
+
+  /** Re-run the current search and refresh the tag catalogue and open drawer. */
+  async function reloadLibrary(activeTags: string[] = tags) {
+    const rows = await worldsSearch({
+      query,
+      tags: activeTags,
+      platforms,
+      releaseStatuses,
+      favoritedOnly,
+      neverVisited,
+      untagged,
+      authorId,
+      authorName,
+      sort,
+    });
+    setWorlds(rows);
+    await refreshMeta();
+    if (selectedId) {
+      try {
+        const world = await worldGet(selectedId);
+        setSelected(world);
+        setWorlds((current) => current.map((item) => (item.id === world.id ? world : item)));
+      } catch {
+        // The drawer already shows what it had; a missing world is not worth an error here.
+      }
+    }
   }
 
   function replaceWorld(world: World) {
@@ -682,6 +760,7 @@ export function WorldsView({
         releaseStatuses,
         favoritedOnly,
         neverVisited,
+        untagged,
         authorId,
         authorName,
         sort,
@@ -786,7 +865,7 @@ export function WorldsView({
     try {
       await worldsSetTags([...selection.selected], add, remove);
       setWorlds(
-        await worldsSearch({ query, tags, platforms, releaseStatuses, favoritedOnly, neverVisited, authorId, authorName, sort }),
+        await worldsSearch({ query, tags, platforms, releaseStatuses, favoritedOnly, neverVisited, untagged, authorId, authorName, sort }),
       );
       await refreshMeta();
     } catch (reason) {
@@ -822,7 +901,7 @@ export function WorldsView({
         );
       }
       setWorlds(
-        await worldsSearch({ query, tags, platforms, releaseStatuses, favoritedOnly, neverVisited, authorId, authorName, sort }),
+        await worldsSearch({ query, tags, platforms, releaseStatuses, favoritedOnly, neverVisited, untagged, authorId, authorName, sort }),
       );
       await refreshMeta();
     } catch (reason) {
@@ -856,7 +935,7 @@ export function WorldsView({
       setSelectedId(null);
       setNotice(`Removed ${removed} ${removed === 1 ? "world" : "worlds"}`);
       setWorlds(
-        await worldsSearch({ query, tags, platforms, releaseStatuses, favoritedOnly, neverVisited, authorId, authorName, sort }),
+        await worldsSearch({ query, tags, platforms, releaseStatuses, favoritedOnly, neverVisited, untagged, authorId, authorName, sort }),
       );
       await refreshMeta();
     } catch (reason) {
@@ -1029,10 +1108,25 @@ export function WorldsView({
               >
                 Unvisited
               </button>
+              <button
+                type="button"
+                className={untagged ? "chip on" : "chip"}
+                aria-pressed={untagged}
+                onClick={() => setUntagged((value) => !value)}
+                title="Worlds with none of your tags"
+              >
+                Untagged
+              </button>
             </div>
           </div>
         </div>
-        <TagRail tags={tagCounts} selected={tags} onSelect={filterTag} />
+        <TagRail
+          tags={tagCounts}
+          selected={tags}
+          onSelect={filterTag}
+          onRename={renameTag}
+          onDelete={deleteTag}
+        />
       </aside>
       <section className="library">
         <div className="search-row">

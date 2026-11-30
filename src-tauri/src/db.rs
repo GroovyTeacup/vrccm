@@ -92,6 +92,10 @@ pub struct SearchQuery {
     /// counter: useful for finding what is in the library but never played.
     #[serde(default)]
     pub never_visited: bool,
+    /// Only worlds with no user tags. VRChat's own tags do not count: almost
+    /// every world carries some, so counting them would find nothing.
+    #[serde(default)]
+    pub untagged: bool,
     #[serde(default)]
     pub author_id: String,
     #[serde(default)]
@@ -136,7 +140,7 @@ pub fn init(connection: &Connection) -> Result<(), String> {
         // column, so a lower stamp replays migrations against columns that
         // exist and fails on the first non-idempotent `ALTER TABLE ... ADD`.
         connection
-            .pragma_update(None, "user_version", 11_i64)
+            .pragma_update(None, "user_version", 12_i64)
             .map_err(|error| error.to_string())?;
     } else if version < 2 {
         connection
@@ -371,6 +375,47 @@ pub fn init(connection: &Connection) -> Result<(), String> {
             .map_err(|error| error.to_string())?;
         connection
             .pragma_update(None, "user_version", 11_i64)
+            .map_err(|error| error.to_string())?;
+    }
+    if version != 0 && version < 12 {
+        // Saved filters gain the "untagged" flag, alongside "never visited".
+        // Guarded the same way, so an install that already has the column (a
+        // fresh schema run) is left alone.
+        connection
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS saved_filters (
+                    id INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+                    query TEXT NOT NULL DEFAULT '',
+                    tags TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(tags)),
+                    platforms TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(platforms)),
+                    release_statuses TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(release_statuses)),
+                    favorited_only INTEGER NOT NULL DEFAULT 0 CHECK (favorited_only IN (0, 1)),
+                    never_visited INTEGER NOT NULL DEFAULT 0 CHECK (never_visited IN (0, 1)),
+                    untagged INTEGER NOT NULL DEFAULT 0 CHECK (untagged IN (0, 1)),
+                    sort TEXT NOT NULL DEFAULT 'added',
+                    author_id TEXT NOT NULL DEFAULT '',
+                    author_name TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                );",
+            )
+            .map_err(|error| error.to_string())?;
+        let columns: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('saved_filters') WHERE name = 'untagged'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        if columns == 0 {
+            connection
+                .execute_batch(
+                    "ALTER TABLE saved_filters ADD COLUMN untagged INTEGER NOT NULL DEFAULT 0;",
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        connection
+            .pragma_update(None, "user_version", 12_i64)
             .map_err(|error| error.to_string())?;
     }
     Ok(())
@@ -626,6 +671,243 @@ pub fn set_user_tags_many(
     Ok(changed)
 }
 
+/// Rename a user tag, rewriting its whole subtree: renaming `Vibe` also turns
+/// `Vibe/Dark` into `Mood/Dark`.
+///
+/// Only `source = 'user'` rows move. The `tags` table is keyed on the name and
+/// shared with VRChat's tags, so a row that also carries API rows keeps its
+/// name and the user rows move to a sibling instead; otherwise a refresh would
+/// be the only thing that puts the VRChat tag back.
+///
+/// Renaming onto a name that already exists merges the worlds into it, and
+/// saved filters are rewritten in the same transaction so none of them end up
+/// filtering on a name that no longer exists. Returns how many worlds had one
+/// of the tags.
+pub fn rename_user_tag(connection: &Connection, from: &str, to: &str) -> Result<usize, String> {
+    let from = normalize_user_tag(from.trim()).ok_or_else(|| "A tag needs a name.".to_string())?;
+    let to = normalize_user_tag(to.trim()).ok_or_else(|| "A tag needs a name.".to_string())?;
+    if from == to {
+        return Ok(0);
+    }
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(|error| error.to_string())?;
+    // Read the subtree before touching anything: a rename must not see rows it
+    // has already rewritten.
+    let rows: Vec<(i64, String)> = {
+        let mut statement = transaction
+            .prepare(
+                // Deepest first, so a parent that lands inside its own subtree
+                // does not swallow the children that have not moved yet.
+                "SELECT id, name FROM tags WHERE name = ?1 OR name LIKE ?2 ESCAPE '\\'
+                 ORDER BY LENGTH(name) DESC, name COLLATE NOCASE",
+            )
+            .map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map(params![from, like_prefix(&from)], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|error| error.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?;
+        rows
+    };
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let mut affected: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for (id, _) in &rows {
+        let mut statement = transaction
+            .prepare(
+                "SELECT DISTINCT world_id FROM world_tags WHERE tag_id = ?1 AND source = 'user'",
+            )
+            .map_err(|error| error.to_string())?;
+        let worlds = statement
+            .query_map(params![id], |row| row.get::<_, String>(0))
+            .map_err(|error| error.to_string())?;
+        for world in worlds {
+            affected.insert(world.map_err(|error| error.to_string())?);
+        }
+    }
+    for (id, name) in &rows {
+        let Some(new_name) = rewrite_tag_path(name, &from, &to) else {
+            continue;
+        };
+        if new_name == *name {
+            continue;
+        }
+        let shared = tag_has_api_rows(&transaction, *id)?;
+        let target = ensure_tag(&transaction, &new_name)?;
+        if target == *id && !shared {
+            // A case-only change stays on the same row: the name is UNIQUE
+            // NOCASE, so no second row could hold it anyway.
+            transaction
+                .execute(
+                    "UPDATE tags SET name = ?2 WHERE id = ?1",
+                    params![id, new_name],
+                )
+                .map_err(|error| error.to_string())?;
+        } else if target == *id {
+            return Err(
+                "That tag is also used by VRChat, so its spelling cannot be changed.".into(),
+            );
+        } else {
+            transaction
+                .execute(
+                    "INSERT OR IGNORE INTO world_tags (world_id, tag_id, source)
+                     SELECT world_id, ?2, 'user' FROM world_tags
+                     WHERE tag_id = ?1 AND source = 'user'",
+                    params![id, target],
+                )
+                .map_err(|error| error.to_string())?;
+            transaction
+                .execute(
+                    "DELETE FROM world_tags WHERE tag_id = ?1 AND source = 'user'",
+                    params![id],
+                )
+                .map_err(|error| error.to_string())?;
+        }
+    }
+    prune_orphan_tags(&transaction)?;
+    for filter in list_saved_filters(&transaction)? {
+        let next: Vec<String> = filter
+            .tags
+            .iter()
+            .map(|tag| rewrite_tag_path(tag, &from, &to).unwrap_or_else(|| tag.clone()))
+            .collect();
+        if next != filter.tags {
+            save_filter(&transaction, &SavedFilter { tags: next, ..filter })?;
+        }
+    }
+    transaction.commit().map_err(|error| error.to_string())?;
+    Ok(affected.len())
+}
+
+/// Delete a user tag and its subtree. VRChat's tags are untouched. Returns how
+/// many worlds lost a tag.
+pub fn delete_user_tag(connection: &Connection, name: &str) -> Result<usize, String> {
+    let name = normalize_user_tag(name.trim()).ok_or_else(|| "A tag needs a name.".to_string())?;
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(|error| error.to_string())?;
+    let ids: Vec<i64> = {
+        let mut statement = transaction
+            .prepare("SELECT id FROM tags WHERE name = ?1 OR name LIKE ?2 ESCAPE '\\'")
+            .map_err(|error| error.to_string())?;
+        let ids = statement
+            .query_map(params![name, like_prefix(&name)], |row| row.get::<_, i64>(0))
+            .map_err(|error| error.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?;
+        ids
+    };
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let mut affected: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for id in &ids {
+        let mut statement = transaction
+            .prepare(
+                "SELECT DISTINCT world_id FROM world_tags WHERE tag_id = ?1 AND source = 'user'",
+            )
+            .map_err(|error| error.to_string())?;
+        let worlds = statement
+            .query_map(params![id], |row| row.get::<_, String>(0))
+            .map_err(|error| error.to_string())?;
+        for world in worlds {
+            affected.insert(world.map_err(|error| error.to_string())?);
+        }
+        transaction
+            .execute(
+                "DELETE FROM world_tags WHERE tag_id = ?1 AND source = 'user'",
+                params![id],
+            )
+            .map_err(|error| error.to_string())?;
+    }
+    prune_orphan_tags(&transaction)?;
+    for filter in list_saved_filters(&transaction)? {
+        let next: Vec<String> = filter
+            .tags
+            .iter()
+            .filter(|tag| !tag_path_matches(tag, &name))
+            .cloned()
+            .collect();
+        if next != filter.tags {
+            save_filter(&transaction, &SavedFilter { tags: next, ..filter })?;
+        }
+    }
+    transaction.commit().map_err(|error| error.to_string())?;
+    Ok(affected.len())
+}
+
+fn tag_has_api_rows(connection: &Connection, id: i64) -> Result<bool, String> {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM world_tags WHERE tag_id = ?1 AND source = 'api')",
+            params![id],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|exists| exists != 0)
+        .map_err(|error| error.to_string())
+}
+
+/// Drop tag rows nothing points at any more, so a rename or delete does not
+/// leave a ghost name behind in the catalogue or the autocomplete.
+fn prune_orphan_tags(connection: &Connection) -> Result<(), String> {
+    connection
+        .execute(
+            "DELETE FROM tags WHERE NOT EXISTS (SELECT 1 FROM world_tags WHERE tag_id = tags.id)",
+            [],
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+/// A `LIKE` pattern matching everything under `name`, with the wildcards in the
+/// name itself escaped. `LIKE` folds ASCII case the same way `COLLATE NOCASE`
+/// does, so this finds `Vibe/Dark` from `vibe`.
+fn like_prefix(name: &str) -> String {
+    let mut escaped = String::new();
+    for ch in name.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped.push_str("/%");
+    escaped
+}
+
+/// Whether `name` is `from` itself or sits under it (`from/Dark`).
+fn tag_path_matches(name: &str, from: &str) -> bool {
+    split_at_prefix(name, from).is_some()
+}
+
+/// `name` with `from` swapped for `to`, or None when it is not under `from`.
+fn rewrite_tag_path(name: &str, from: &str, to: &str) -> Option<String> {
+    let split = split_at_prefix(name, from)?;
+    Some(format!("{}{}", to, &name[split..]))
+}
+
+/// The byte offset in `name` just past `prefix`, when `name` is `prefix` itself
+/// or `prefix` followed by a `/`. Byte lengths can differ from the prefix's own
+/// when the case differs outside ASCII, so this walks characters rather than
+/// slicing on `prefix.len()`.
+fn split_at_prefix(name: &str, prefix: &str) -> Option<usize> {
+    let mut chars = name.char_indices();
+    for _ in 0..prefix.chars().count() {
+        chars.next()?;
+    }
+    let split = chars.next().map(|(index, _)| index).unwrap_or(name.len());
+    if !name[..split].eq_ignore_ascii_case(prefix) {
+        return None;
+    }
+    match name[split..].chars().next() {
+        None | Some('/') => Some(split),
+        Some(_) => None,
+    }
+}
+
 fn ensure_tag(connection: &Connection, name: &str) -> Result<i64, String> {
     connection
         .execute(
@@ -698,6 +980,8 @@ pub struct SavedFilter {
     pub favorited_only: bool,
     #[serde(default)]
     pub never_visited: bool,
+    #[serde(default)]
+    pub untagged: bool,
     pub sort: String,
     #[serde(default)]
     pub author_id: String,
@@ -789,7 +1073,7 @@ pub fn list_saved_filters(connection: &Connection) -> Result<Vec<SavedFilter>, S
     let mut statement = connection
         .prepare(
             "SELECT id, name, query, tags, platforms, release_statuses, favorited_only,
-                    never_visited, sort, author_id, author_name
+                    never_visited, sort, author_id, author_name, untagged
              FROM saved_filters
              ORDER BY name COLLATE NOCASE",
         )
@@ -815,8 +1099,8 @@ pub fn save_filter(connection: &Connection, filter: &SavedFilter) -> Result<Save
         .execute(
             "INSERT INTO saved_filters (
                 name, query, tags, platforms, release_statuses, favorited_only,
-                never_visited, sort, author_id, author_name, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                never_visited, sort, author_id, author_name, created_at, untagged
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(name) DO UPDATE SET
                 query = excluded.query,
                 tags = excluded.tags,
@@ -826,7 +1110,8 @@ pub fn save_filter(connection: &Connection, filter: &SavedFilter) -> Result<Save
                 never_visited = excluded.never_visited,
                 sort = excluded.sort,
                 author_id = excluded.author_id,
-                author_name = excluded.author_name",
+                author_name = excluded.author_name,
+                untagged = excluded.untagged",
             params![
                 name,
                 filter.query,
@@ -843,13 +1128,14 @@ pub fn save_filter(connection: &Connection, filter: &SavedFilter) -> Result<Save
                 filter.author_id.trim(),
                 filter.author_name.trim(),
                 worlds::now_iso(),
+                if filter.untagged { 1 } else { 0 },
             ],
         )
         .map_err(|error| error.to_string())?;
     connection
         .query_row(
             "SELECT id, name, query, tags, platforms, release_statuses, favorited_only,
-                    never_visited, sort, author_id, author_name
+                    never_visited, sort, author_id, author_name, untagged
              FROM saved_filters WHERE name = ?1",
             params![name],
             read_saved_filter,
@@ -882,6 +1168,7 @@ fn read_saved_filter(row: &rusqlite::Row<'_>) -> rusqlite::Result<SavedFilter> {
         sort: row.get(8)?,
         author_id: row.get(9)?,
         author_name: row.get(10)?,
+        untagged: row.get::<_, i64>(11)? != 0,
     })
 }
 
@@ -1001,6 +1288,14 @@ pub fn search(connection: &Connection, query: &SearchQuery) -> Result<Vec<WorldD
     // install existed is not unvisited.
     if query.never_visited {
         sql.push_str(" AND NOT EXISTS (SELECT 1 FROM world_visits v WHERE v.world_id = w.id)");
+    }
+
+    // Only user tags count: VRChat tags every world with a pile of `author_tag_`
+    // and `admin_` labels, so counting those would leave nothing untagged.
+    if query.untagged {
+        sql.push_str(
+            " AND NOT EXISTS (SELECT 1 FROM world_tags wt WHERE wt.world_id = w.id AND wt.source = 'user')",
+        );
     }
 
     let author_id = query.author_id.trim();
@@ -1420,7 +1715,7 @@ mod tests {
         let version: i64 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 11);
+        assert_eq!(version, 12);
     }
 
     #[test]
@@ -1472,7 +1767,7 @@ mod tests {
         let version: i64 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 11);
+        assert_eq!(version, 12);
         // The existing visit survives with an unknown duration and a log
         // origin, which is the only way it could have been recorded.
         let (duration, source): (Option<i64>, String) = connection
@@ -1599,6 +1894,7 @@ mod tests {
             release_statuses: Vec::new(),
             favorited_only: false,
             never_visited: false,
+            untagged: false,
             author_id: String::new(),
             author_name: String::new(),
             sort: default_sort(),
@@ -1656,6 +1952,7 @@ mod tests {
                 release_statuses: vec![],
                 favorited_only: false,
                 never_visited: false,
+                untagged: false,
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "added".into(),
@@ -1674,6 +1971,7 @@ mod tests {
                 release_statuses: vec![],
                 favorited_only: false,
                 never_visited: false,
+                untagged: false,
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "name".into(),
@@ -1692,6 +1990,7 @@ mod tests {
                 release_statuses: vec![],
                 favorited_only: false,
                 never_visited: false,
+                untagged: false,
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "name".into(),
@@ -1709,6 +2008,7 @@ mod tests {
                 release_statuses: vec![],
                 favorited_only: false,
                 never_visited: false,
+                untagged: false,
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "added".into(),
@@ -1726,6 +2026,7 @@ mod tests {
                 release_statuses: vec!["private".into()],
                 favorited_only: false,
                 never_visited: false,
+                untagged: false,
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "visits".into(),
@@ -1746,6 +2047,7 @@ mod tests {
                 release_statuses: vec!["Private".into(), "Hidden".into()],
                 favorited_only: false,
                 never_visited: false,
+                untagged: false,
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "visits".into(),
@@ -1764,6 +2066,7 @@ mod tests {
                 release_statuses: vec![],
                 favorited_only: true,
                 never_visited: false,
+                untagged: false,
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "updated".into(),
@@ -1782,6 +2085,7 @@ mod tests {
                 release_statuses: vec![],
                 favorited_only: false,
                 never_visited: false,
+                untagged: false,
                 author_id: "usr_1".into(),
                 author_name: String::new(),
                 sort: "added".into(),
@@ -1800,6 +2104,7 @@ mod tests {
                 release_statuses: vec![],
                 favorited_only: false,
                 never_visited: false,
+                untagged: false,
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "added".into(),
@@ -1817,6 +2122,7 @@ mod tests {
                 release_statuses: vec![],
                 favorited_only: false,
                 never_visited: false,
+                untagged: false,
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "name".into(),
@@ -1834,6 +2140,7 @@ mod tests {
                 release_statuses: vec![],
                 favorited_only: false,
                 never_visited: false,
+                untagged: false,
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "added".into(),
@@ -1852,6 +2159,7 @@ mod tests {
                 release_statuses: vec![],
                 favorited_only: false,
                 never_visited: false,
+                untagged: false,
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "name".into(),
@@ -1870,6 +2178,7 @@ mod tests {
                 release_statuses: vec![],
                 favorited_only: false,
                 never_visited: false,
+                untagged: false,
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "added".into(),
@@ -1888,6 +2197,7 @@ mod tests {
                 release_statuses: vec![],
                 favorited_only: false,
                 never_visited: false,
+                untagged: false,
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "added".into(),
@@ -1927,6 +2237,7 @@ mod tests {
                 release_statuses: vec![],
                 favorited_only: false,
                 never_visited: false,
+                untagged: false,
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "timespent".into(),
@@ -1945,6 +2256,7 @@ mod tests {
                 release_statuses: vec![],
                 favorited_only: false,
                 never_visited: true,
+                untagged: false,
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "added".into(),
@@ -1967,6 +2279,7 @@ mod tests {
                 release_statuses: vec![],
                 favorited_only: false,
                 never_visited: true,
+                untagged: false,
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "added".into(),
@@ -1975,6 +2288,65 @@ mod tests {
         .unwrap();
         assert_eq!(unvisited.len(), 1);
         assert_eq!(unvisited[0].id, fresh.id);
+    }
+
+    /// "Untagged" counts only the user's own tags: VRChat labels almost every
+    /// world with `author_tag_` and `admin_` tags, so counting those would
+    /// report nothing as untagged.
+    #[test]
+    fn search_filters_worlds_with_no_user_tags() {
+        let connection = open_memory().unwrap();
+        let forge = sample();
+        save_mapped(&connection, &forge, None, "2026-11-26T01:00:00Z").unwrap();
+        replace_api_tags(&connection, &forge.id, &forge.api_tags).unwrap();
+        set_user_tags(&connection, &forge.id, &["chill".into()]).unwrap();
+
+        let mut bare = forge.clone();
+        bare.id = "wrld_aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".into();
+        bare.name = "Bare Room".into();
+        save_mapped(&connection, &bare, None, "2026-11-26T02:00:00Z").unwrap();
+        // Only VRChat's tags: still untagged as far as the user is concerned.
+        replace_api_tags(&connection, &bare.id, &bare.api_tags).unwrap();
+        assert!(!bare.api_tags.is_empty());
+
+        let untagged = search(
+            &connection,
+            &SearchQuery {
+                query: String::new(),
+                tags: vec![],
+                platforms: vec![],
+                release_statuses: vec![],
+                favorited_only: false,
+                never_visited: false,
+                untagged: true,
+                author_id: String::new(),
+                author_name: String::new(),
+                sort: "added".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(untagged.len(), 1);
+        assert_eq!(untagged[0].id, bare.id);
+
+        // Clearing the only user tag makes the first world untagged too.
+        set_user_tags(&connection, &forge.id, &[]).unwrap();
+        let untagged = search(
+            &connection,
+            &SearchQuery {
+                query: String::new(),
+                tags: vec![],
+                platforms: vec![],
+                release_statuses: vec![],
+                favorited_only: false,
+                never_visited: false,
+                untagged: true,
+                author_id: String::new(),
+                author_name: String::new(),
+                sort: "added".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(untagged.len(), 2);
     }
 
     /// An unknown length stays unknown: a visit with no leave line is never
@@ -2072,6 +2444,7 @@ mod tests {
                 release_statuses: vec![],
                 favorited_only: false,
                 never_visited: false,
+                untagged: false,
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "added".into(),
@@ -2090,6 +2463,7 @@ mod tests {
                 release_statuses: vec![],
                 favorited_only: false,
                 never_visited: false,
+                untagged: false,
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "added".into(),
@@ -2107,6 +2481,7 @@ mod tests {
                 release_statuses: vec![],
                 favorited_only: false,
                 never_visited: false,
+                untagged: false,
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "added".into(),
@@ -2126,6 +2501,7 @@ mod tests {
                 release_statuses: vec!["public".into()],
                 favorited_only: true,
                 never_visited: false,
+                untagged: true,
                 sort: "name".into(),
                 author_id: "usr_1".into(),
                 author_name: "Someone".into(),
@@ -2138,6 +2514,7 @@ mod tests {
         assert_eq!(listed[0].query, "sample OR #filming");
         assert_eq!(listed[0].tags, vec!["chill".to_string()]);
         assert!(listed[0].favorited_only);
+        assert!(listed[0].untagged);
         assert_eq!(listed[0].author_id, "usr_1");
         assert_eq!(listed[0].author_name, "Someone");
         delete_saved_filter(&connection, saved.id).unwrap();
@@ -2305,6 +2682,7 @@ mod tests {
                 release_statuses: Vec::new(),
                 favorited_only: false,
                 never_visited: false,
+                untagged: false,
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "myvisits".into(),
@@ -2353,6 +2731,157 @@ mod tests {
         .unwrap();
         assert_eq!(changed, 1);
         assert!(user_tags_of(&connection, "wrld_missing").unwrap().is_empty());
+    }
+
+    #[test]
+    fn rename_user_tag_moves_the_subtree_and_merges() {
+        let connection = open_memory().unwrap();
+        ensure_stub(&connection, "wrld_a", "A", "2026-11-26T00:00:00Z").unwrap();
+        ensure_stub(&connection, "wrld_b", "B", "2026-11-26T00:00:00Z").unwrap();
+        ensure_stub(&connection, "wrld_c", "C", "2026-11-26T00:00:00Z").unwrap();
+        set_user_tags(
+            &connection,
+            "wrld_a",
+            &["Vibe".into(), "Vibe/Dark".into()],
+        )
+        .unwrap();
+        set_user_tags(&connection, "wrld_b", &["Mood/Dark".into()]).unwrap();
+        set_user_tags(&connection, "wrld_c", &["unrelated".into()]).unwrap();
+
+        // Renaming the parent takes the child along, and the child lands on a
+        // name that already exists: the two worlds merge into one tag. Only
+        // wrld_a's own tag set changes; wrld_b already had `Mood/Dark`.
+        let worlds = rename_user_tag(&connection, "Vibe", "Mood").unwrap();
+        assert_eq!(worlds, 1);
+        assert_eq!(
+            user_tags_of(&connection, "wrld_a").unwrap(),
+            vec!["Mood".to_string(), "Mood/Dark".to_string()]
+        );
+        assert_eq!(
+            user_tags_of(&connection, "wrld_b").unwrap(),
+            vec!["Mood/Dark".to_string()]
+        );
+        assert_eq!(
+            user_tags_of(&connection, "wrld_c").unwrap(),
+            vec!["unrelated".to_string()]
+        );
+
+        let counts = tag_summary(&connection).unwrap();
+        assert!(counts.iter().all(|tag| !tag.name.starts_with("Vibe")));
+        assert_eq!(
+            counts
+                .iter()
+                .find(|tag| tag.name == "Mood/Dark" && tag.source == "user")
+                .unwrap()
+                .count,
+            2
+        );
+    }
+
+    #[test]
+    fn rename_user_tag_leaves_the_vrchat_tag_of_the_same_name_alone() {
+        let connection = open_memory().unwrap();
+        let forge = sample();
+        save_mapped(&connection, &forge, None, "2026-11-26T01:00:00Z").unwrap();
+        replace_api_tags(&connection, &forge.id, &["chill".into()]).unwrap();
+        set_user_tags(&connection, &forge.id, &["chill".into()]).unwrap();
+
+        rename_user_tag(&connection, "chill", "relax").unwrap();
+        assert_eq!(
+            user_tags_of(&connection, &forge.id).unwrap(),
+            vec!["relax".to_string()]
+        );
+        let loaded = load_world(&connection, &forge.id).unwrap().unwrap();
+        assert_eq!(loaded.api_tags, vec!["chill".to_string()]);
+    }
+
+    #[test]
+    fn rename_user_tag_accepts_a_case_only_change() {
+        let connection = open_memory().unwrap();
+        ensure_stub(&connection, "wrld_a", "A", "2026-11-26T00:00:00Z").unwrap();
+        set_user_tags(&connection, "wrld_a", &["vibe".into(), "vibe/dark".into()]).unwrap();
+
+        rename_user_tag(&connection, "vibe", "Vibe").unwrap();
+        assert_eq!(
+            user_tags_of(&connection, "wrld_a").unwrap(),
+            vec!["Vibe".to_string(), "Vibe/dark".to_string()]
+        );
+        // Nothing is left behind under the old spelling.
+        assert_eq!(
+            list_user_tags(&connection).unwrap(),
+            vec!["Vibe".to_string(), "Vibe/dark".to_string()]
+        );
+    }
+
+    #[test]
+    fn delete_user_tag_removes_the_subtree_and_prunes_orphans() {
+        let connection = open_memory().unwrap();
+        let forge = sample();
+        save_mapped(&connection, &forge, None, "2026-11-26T01:00:00Z").unwrap();
+        replace_api_tags(&connection, &forge.id, &["author_tag_idle".into()]).unwrap();
+        set_user_tags(
+            &connection,
+            &forge.id,
+            &["Vibe".into(), "Vibe/Dark".into(), "keep".into()],
+        )
+        .unwrap();
+
+        let worlds = delete_user_tag(&connection, "vibe").unwrap();
+        assert_eq!(worlds, 1);
+        assert_eq!(
+            user_tags_of(&connection, &forge.id).unwrap(),
+            vec!["keep".to_string()]
+        );
+        assert_eq!(
+            list_user_tags(&connection).unwrap(),
+            vec!["keep".to_string()]
+        );
+        // The API tag is a different row and survives.
+        assert_eq!(
+            load_world(&connection, &forge.id).unwrap().unwrap().api_tags,
+            vec!["author_tag_idle".to_string()]
+        );
+        let orphans: i64 = connection
+            .query_row("SELECT COUNT(*) FROM tags WHERE name LIKE 'Vibe%'", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(orphans, 0);
+    }
+
+    #[test]
+    fn tag_rename_and_delete_rewrite_saved_filters() {
+        let connection = open_memory().unwrap();
+        ensure_stub(&connection, "wrld_a", "A", "2026-11-26T00:00:00Z").unwrap();
+        set_user_tags(&connection, "wrld_a", &["Vibe/Dark".into(), "keep".into()]).unwrap();
+        save_filter(
+            &connection,
+            &SavedFilter {
+                id: 0,
+                name: "dark".into(),
+                query: String::new(),
+                tags: vec!["Vibe/Dark".into(), "keep".into()],
+                platforms: Vec::new(),
+                release_statuses: Vec::new(),
+                favorited_only: false,
+                never_visited: false,
+                untagged: false,
+                sort: "added".into(),
+                author_id: String::new(),
+                author_name: String::new(),
+            },
+        )
+        .unwrap();
+
+        rename_user_tag(&connection, "Vibe", "Mood").unwrap();
+        assert_eq!(
+            list_saved_filters(&connection).unwrap()[0].tags,
+            vec!["Mood/Dark".to_string(), "keep".to_string()]
+        );
+
+        delete_user_tag(&connection, "Mood").unwrap();
+        assert_eq!(
+            list_saved_filters(&connection).unwrap()[0].tags,
+            vec!["keep".to_string()]
+        );
     }
 
     #[test]

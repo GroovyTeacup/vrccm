@@ -78,6 +78,7 @@ CREATE TABLE IF NOT EXISTS saved_filters (
     release_statuses TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(release_statuses)),
     favorited_only INTEGER NOT NULL DEFAULT 0 CHECK (favorited_only IN (0, 1)),
     never_visited INTEGER NOT NULL DEFAULT 0 CHECK (never_visited IN (0, 1)),
+    untagged INTEGER NOT NULL DEFAULT 0 CHECK (untagged IN (0, 1)),
     sort TEXT NOT NULL DEFAULT 'added',
     author_id TEXT NOT NULL DEFAULT '',
     author_name TEXT NOT NULL DEFAULT '',

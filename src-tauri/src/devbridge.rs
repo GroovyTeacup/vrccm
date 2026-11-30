@@ -345,6 +345,12 @@ fn dispatch(app: &AppHandle, cmd: &str, args: &Value) -> Result<Value, String> {
         )?),
         "tags_list" => to_value(commands::tags_list(state)?),
         "tags_summary" => to_value(commands::tags_summary(state)?),
+        "tags_rename" => to_value(commands::tags_rename(
+            state,
+            arg!(args, "from"),
+            arg!(args, "to"),
+        )?),
+        "tags_delete" => to_value(commands::tags_delete(state, arg!(args, "name"))?),
         "saved_filters_list" => to_value(commands::saved_filters_list(state)?),
         "saved_filters_save" => to_value(commands::saved_filters_save(state, arg!(args, "filter"))?),
         "saved_filters_delete" => {

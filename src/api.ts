@@ -97,6 +97,16 @@ export function tagsSummary(): Promise<TagCount[]> {
   return invoke("tags_summary");
 }
 
+/** Rename a user tag and its subtree, merging into an existing name. Resolves to worlds changed. */
+export function tagsRename(from: string, to: string): Promise<number> {
+  return invoke("tags_rename", { from, to });
+}
+
+/** Delete a user tag and its subtree. Resolves to worlds changed. */
+export function tagsDelete(name: string): Promise<number> {
+  return invoke("tags_delete", { name });
+}
+
 export function savedFiltersList(): Promise<SavedFilter[]> {
   return invoke("saved_filters_list");
 }

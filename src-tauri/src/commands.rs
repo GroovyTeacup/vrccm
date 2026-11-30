@@ -575,6 +575,22 @@ pub fn tags_summary(state: State<AppState>) -> Result<Vec<db::TagCount>, String>
     db::tag_summary(&connection)
 }
 
+/// Rename a user tag and its subtree, merging into an existing name.
+/// Returns how many worlds changed.
+#[tauri::command]
+pub fn tags_rename(state: State<AppState>, from: String, to: String) -> Result<usize, String> {
+    let connection = lock_db(&state)?;
+    db::rename_user_tag(&connection, &from, &to)
+}
+
+/// Delete a user tag and its subtree. VRChat's tags are untouched.
+/// Returns how many worlds lost a tag.
+#[tauri::command]
+pub fn tags_delete(state: State<AppState>, name: String) -> Result<usize, String> {
+    let connection = lock_db(&state)?;
+    db::delete_user_tag(&connection, &name)
+}
+
 #[tauri::command]
 pub fn saved_filters_list(state: State<AppState>) -> Result<Vec<db::SavedFilter>, String> {
     let connection = lock_db(&state)?;

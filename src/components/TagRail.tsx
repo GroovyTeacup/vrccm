@@ -1,19 +1,73 @@
-import { useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 
 import type { TagCount } from "../types";
 
-export function TagRail({
-  tags,
-  selected,
-  onSelect,
-}: {
+type Props = {
   tags: TagCount[];
   selected: string[];
   onSelect: (tag: string, shift: boolean) => void;
-}) {
+  /** Rename a user tag and its subtree, merging into an existing name. */
+  onRename: (from: string, to: string) => Promise<void>;
+  /** Delete a user tag and its subtree. */
+  onDelete: (name: string) => Promise<void>;
+};
+
+/** The row a context menu was opened on, and where it should appear. */
+type MenuState = { path: string; label: string; x: number; y: number };
+
+export function TagRail({ tags, selected, onSelect, onRename, onDelete }: Props) {
   const [apiOpen, setApiOpen] = useState(false);
+  const [menu, setMenu] = useState<MenuState | null>(null);
+  const [confirming, setConfirming] = useState(false);
+  // The tag being renamed lives separately from the menu: choosing Rename
+  // closes the menu, so reading the target off `menu` would lose it.
+  const [renaming, setRenaming] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
   const tree = useMemo(() => buildTagTree(tags), [tags]);
   const userTags = tree.user.length > 0;
+
+  function openMenu(event: React.MouseEvent, path: string, label: string) {
+    event.preventDefault();
+    event.stopPropagation();
+    setConfirming(false);
+    setMenu({ path, label, x: event.clientX, y: event.clientY });
+  }
+
+  function closeMenu() {
+    setMenu(null);
+    setConfirming(false);
+  }
+
+  async function remove() {
+    if (!menu || busy) {
+      return;
+    }
+    setBusy(true);
+    try {
+      await onDelete(menu.path);
+      closeMenu();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function rename(next: string) {
+    const from = renaming;
+    setRenaming(null);
+    if (!from || busy) {
+      return;
+    }
+    const trimmed = next.trim();
+    if (!trimmed || trimmed.toLowerCase() === from.toLowerCase()) {
+      return;
+    }
+    setBusy(true);
+    try {
+      await onRename(from, trimmed);
+    } finally {
+      setBusy(false);
+    }
+  }
 
   return (
     <div className="tag-body">
@@ -30,7 +84,19 @@ export function TagRail({
           <p className="tag-empty">Tag a world to start a category.</p>
         ) : null}
         {tree.user.map((node) => (
-          <TagRows key={node.path} node={node} depth={0} nested={false} selected={selected} onSelect={onSelect} />
+          <TagRows
+            key={node.path}
+            node={node}
+            depth={0}
+            nested={false}
+            selected={selected}
+            onSelect={onSelect}
+            onMenu={openMenu}
+            renaming={renaming}
+            busy={busy}
+            onRenameChange={setRenaming}
+            onRenameCommit={(next) => void rename(next)}
+          />
         ))}
         {tree.api.length > 0 ? (
           <>
@@ -44,12 +110,119 @@ export function TagRail({
             </button>
             {apiOpen
               ? tree.api.map((node) => (
-                  <TagRows key={node.path} node={node} depth={1} nested={false} selected={selected} onSelect={onSelect} />
+                  <TagRows
+                    key={node.path}
+                    node={node}
+                    depth={1}
+                    nested={false}
+                    selected={selected}
+                    onSelect={onSelect}
+                  />
                 ))
               : null}
           </>
         ) : null}
       </div>
+      {menu ? (
+        <TagMenu
+          menu={menu}
+          confirming={confirming}
+          busy={busy}
+          onClose={closeMenu}
+          onRename={() => {
+            setRenaming(menu.path);
+            closeMenu();
+          }}
+          onDelete={() => {
+            if (confirming) {
+              void remove();
+            } else {
+              setConfirming(true);
+            }
+          }}
+        />
+      ) : null}
+    </div>
+  );
+}
+
+/**
+ * The right-click menu for a user tag.
+ *
+ * Rendered fixed at the pointer rather than inside the row, so the rail's
+ * scroll container cannot clip it. Positioned after mount because its size is
+ * only known once it is in the document.
+ */
+function TagMenu({
+  menu,
+  confirming,
+  busy,
+  onClose,
+  onRename,
+  onDelete,
+}: {
+  menu: MenuState;
+  confirming: boolean;
+  busy: boolean;
+  onClose: () => void;
+  onRename: () => void;
+  onDelete: () => void;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [position, setPosition] = useState({ left: menu.x, top: menu.y });
+
+  useLayoutEffect(() => {
+    const element = ref.current;
+    if (!element) {
+      return;
+    }
+    const margin = 8;
+    const { width, height } = element.getBoundingClientRect();
+    setPosition({
+      left: Math.min(menu.x, window.innerWidth - width - margin),
+      top: Math.min(menu.y, window.innerHeight - height - margin),
+    });
+  }, [menu.x, menu.y, confirming]);
+
+  useEffect(() => {
+    function onPointer(event: PointerEvent) {
+      if (!ref.current?.contains(event.target as Node)) {
+        onClose();
+      }
+    }
+    function onKey(event: globalThis.KeyboardEvent) {
+      if (event.key === "Escape") {
+        onClose();
+      }
+    }
+    document.addEventListener("pointerdown", onPointer);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("pointerdown", onPointer);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [onClose]);
+
+  return (
+    <div
+      ref={ref}
+      className="tag-ctx"
+      style={{ left: position.left, top: position.top }}
+      role="menu"
+      aria-label={`Actions for ${menu.label}`}
+    >
+      <button type="button" role="menuitem" className="tag-ctx-row" disabled={busy} onClick={onRename}>
+        Rename…
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        className={confirming ? "tag-ctx-row danger" : "tag-ctx-row"}
+        disabled={busy}
+        onClick={onDelete}
+      >
+        {confirming ? "Confirm delete" : "Delete"}
+      </button>
     </div>
   );
 }
@@ -60,12 +233,23 @@ function TagRows({
   nested,
   selected,
   onSelect,
+  onMenu,
+  renaming,
+  busy = false,
+  onRenameChange,
+  onRenameCommit,
 }: {
   node: TagNode;
   depth: number;
   nested: boolean;
   selected: string[];
   onSelect: (tag: string, shift: boolean) => void;
+  /** Only user rows get a context menu; API rows pass nothing. */
+  onMenu?: (event: React.MouseEvent, path: string, label: string) => void;
+  renaming?: string | null;
+  busy?: boolean;
+  onRenameChange?: (path: string | null) => void;
+  onRenameCommit?: (next: string) => void;
 }) {
   const on = selected.some((item) => item.toLowerCase() === node.path.toLowerCase());
   const hasChildren = node.children.length > 0;
@@ -77,33 +261,46 @@ function TagRows({
   const className = ["tag-row", on ? "on" : "", nested ? "nested" : "", hasChildren ? "parent" : ""]
     .filter(Boolean)
     .join(" ");
+  const editing = renaming === node.path;
+
   return (
     <>
-      <button
-        type="button"
-        className={className}
-        style={{ paddingLeft: 10 + depth * 18 }}
-        aria-pressed={on}
-        aria-expanded={hasChildren ? open : undefined}
-        onClick={(event) => onSelect(node.path, event.shiftKey)}
-      >
-        {hasChildren ? (
-          <span className="tag-main">
-            <span className="tag-twist" aria-hidden="true">
-              {open ? "▾" : "▸"}
+      {editing ? (
+        <RenameRow
+          node={node}
+          depth={depth}
+          busy={busy}
+          onCancel={() => onRenameChange?.(null)}
+          onCommit={(next) => onRenameCommit?.(next)}
+        />
+      ) : (
+        <button
+          type="button"
+          className={className}
+          style={{ paddingLeft: 10 + depth * 18 }}
+          aria-pressed={on}
+          aria-expanded={hasChildren ? open : undefined}
+          onClick={(event) => onSelect(node.path, event.shiftKey)}
+          onContextMenu={onMenu ? (event) => onMenu(event, node.path, node.label) : undefined}
+        >
+          {hasChildren ? (
+            <span className="tag-main">
+              <span className="tag-twist" aria-hidden="true">
+                {open ? "▾" : "▸"}
+              </span>
+              <span className="tag-label">{node.label}</span>
             </span>
+          ) : nested ? (
+            <span className="tag-main">
+              <span className="tag-nest" aria-hidden="true" />
+              <span className="tag-label">{node.label}</span>
+            </span>
+          ) : (
             <span className="tag-label">{node.label}</span>
-          </span>
-        ) : nested ? (
-          <span className="tag-main">
-            <span className="tag-nest" aria-hidden="true" />
-            <span className="tag-label">{node.label}</span>
-          </span>
-        ) : (
-          <span className="tag-label">{node.label}</span>
-        )}
-        <span className="tag-count">{node.count}</span>
-      </button>
+          )}
+          <span className="tag-count">{node.count}</span>
+        </button>
+      )}
       {open
         ? node.children.map((child) => (
             <TagRows
@@ -113,10 +310,84 @@ function TagRows({
               nested
               selected={selected}
               onSelect={onSelect}
+              onMenu={onMenu}
+              renaming={renaming}
+              busy={busy}
+              onRenameChange={onRenameChange}
+              onRenameCommit={onRenameCommit}
             />
           ))
         : null}
     </>
+  );
+}
+
+/**
+ * A tag row swapped for an input.
+ *
+ * Prefilled with the whole path, not just the last segment, because renaming a
+ * parent renames everything under it; the operation is subtree-wide, so the
+ * field has to show what will actually be written.
+ */
+function RenameRow({
+  node,
+  depth,
+  busy,
+  onCancel,
+  onCommit,
+}: {
+  node: TagNode;
+  depth: number;
+  busy: boolean;
+  onCancel: () => void;
+  onCommit: (next: string) => void;
+}) {
+  const [draft, setDraft] = useState(node.path);
+  const inputRef = useRef<HTMLInputElement>(null);
+  // Escape must not also blur-commit, so the cancel path sets this first.
+  const cancelled = useRef(false);
+
+  useEffect(() => {
+    inputRef.current?.focus();
+    inputRef.current?.select();
+  }, []);
+
+  function onKey(event: KeyboardEvent<HTMLInputElement>) {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      onCommit(draft);
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      cancelled.current = true;
+      onCancel();
+    }
+  }
+
+  return (
+    <div className="tag-row renaming" style={{ paddingLeft: 10 + depth * 18 }}>
+      <input
+        ref={inputRef}
+        className="tag-rename"
+        value={draft}
+        aria-label={`Rename ${node.path}`}
+        disabled={busy}
+        spellCheck={false}
+        onChange={(event) => setDraft(event.target.value)}
+        onKeyDown={onKey}
+        onBlur={() => {
+          if (cancelled.current) {
+            return;
+          }
+          const next = draft.trim();
+          if (next && next !== node.path) {
+            onCommit(next);
+          } else {
+            onCancel();
+          }
+        }}
+      />
+    </div>
   );
 }
 

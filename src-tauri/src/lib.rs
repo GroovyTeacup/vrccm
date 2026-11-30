@@ -188,6 +188,8 @@ pub fn run() {
             commands::worlds_refresh,
             commands::tags_list,
             commands::tags_summary,
+            commands::tags_rename,
+            commands::tags_delete,
             commands::saved_filters_list,
             commands::saved_filters_save,
             commands::saved_filters_delete,

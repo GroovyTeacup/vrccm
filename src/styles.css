@@ -260,6 +260,17 @@ textarea {
   font-size: 13px;
 }
 
+/* The toggle row holds three chips; at the rail's width they need slightly
+   tighter padding and gaps to stay on one line rather than orphaning the
+   third. */
+.rail-chip-row {
+  gap: 3px;
+}
+
+.rail-chips .chip {
+  padding: 0 4px;
+}
+
 .rail-tools .menu > button {
   width: 100%;
 }
@@ -356,6 +367,57 @@ textarea {
   font-variant-numeric: tabular-nums;
 }
 
+/* The row swapped for an input while renaming; same height so the rail does
+   not jump when the menu hands over to the field. */
+.tag-row.renaming {
+  display: flex;
+  align-items: center;
+  min-height: 36px;
+}
+
+.tag-rename {
+  width: 100%;
+  min-height: 0;
+  height: 28px;
+  padding: 0 8px;
+  font: inherit;
+}
+
+/* Right-click menu, fixed at the pointer so the rail's scroll container cannot
+   clip it. */
+.tag-ctx {
+  position: fixed;
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  min-width: 160px;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #182433;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.45);
+}
+
+.tag-ctx-row {
+  display: flex;
+  align-items: center;
+  min-height: 32px;
+  padding: 0 10px;
+  text-align: left;
+  background: transparent;
+  border-color: transparent;
+  border-radius: 6px;
+}
+
+.tag-ctx-row:hover:not(:disabled),
+.tag-ctx-row:focus-visible {
+  background: var(--chip-on);
+}
+
+.tag-ctx-row.danger {
+  color: var(--danger);
+}
+
 .tag-divider {
   margin-top: 8px;
   border-top: 1px solid var(--line);
@@ -370,8 +432,7 @@ textarea {
 
 .tag-empty {
   margin: 8px 4px;
-  color: var(--muted);
-}
+  color: var(--muted);}
 
 .main,
 .workspace,
