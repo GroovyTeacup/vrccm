@@ -4,7 +4,8 @@
  *
  *   node scripts/check.mjs           # frontend typecheck + build, then cargo check
  *   node scripts/check.mjs --test    # also run the Rust test suite
- *   node scripts/check.mjs --vr      # include the vr feature
+ *
+ * The overlay is part of every Rust build. `--vr` is accepted and ignored.
  *
  * The inline version was a chain of `cd`, `npm run build`, `cargo check` and
  * `Select-String` with pipes between them, which made a failure easy to miss in
@@ -17,7 +18,6 @@ import { fileURLToPath } from "node:url";
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const argv = process.argv.slice(2);
 const withTests = argv.includes("--test");
-const features = argv.includes("--vr") ? ["--features", "vr"] : [];
 
 const npm = process.platform === "win32" ? "npm" : "npm";
 const cargo = process.platform === "win32" ? "cargo.exe" : "cargo";
@@ -46,9 +46,9 @@ function step(name, command, args, cwd, useShell = false) {
 
 const results = [];
 results.push(step("frontend build", npm, ["run", "build"], root, true));
-results.push(step("cargo check", cargo, ["check", ...features], join(root, "src-tauri")));
+results.push(step("cargo check", cargo, ["check"], join(root, "src-tauri")));
 if (withTests) {
-  results.push(step("cargo test", cargo, ["test", ...features, "--lib"], join(root, "src-tauri")));
+  results.push(step("cargo test", cargo, ["test", "--lib"], join(root, "src-tauri")));
 }
 
 const failed = results.filter((result) => !result.ok).length;

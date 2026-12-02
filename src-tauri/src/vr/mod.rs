@@ -54,19 +54,40 @@ pub struct ReceiptPreview {
 pub const WIDTH: u32 = theme::WIDTH;
 pub const HEIGHT: u32 = theme::HEIGHT;
 
-/// Scale a decoded screenshot to exactly the panel size.
+/// Pixel size of the panel for a screenshot of `source_w` × `source_h`.
+///
+/// The long edge stays at [`WIDTH`]. The short edge follows the source, so a
+/// portrait capture becomes a tall panel and a 16:9 landscape one stays
+/// [`WIDTH`]×[`HEIGHT`]. Rounding is to the nearest pixel; the scaler then
+/// cover-crops at most a fraction of a pixel, which is not a visible crop.
+pub fn panel_pixels(source_w: u32, source_h: u32) -> (u32, u32) {
+    if source_w == 0 || source_h == 0 {
+        return (WIDTH, HEIGHT);
+    }
+    let long = WIDTH as u64;
+    if source_w >= source_h {
+        let height = (long * source_h as u64 + source_w as u64 / 2) / source_w as u64;
+        (WIDTH, height.max(1) as u32)
+    } else {
+        let width = (long * source_w as u64 + source_h as u64 / 2) / source_h as u64;
+        (width.max(1) as u32, WIDTH)
+    }
+}
+
+/// Scale a decoded screenshot to the panel size for its aspect.
 ///
 /// Screenshots are typically 1920x1080 or larger and there can be several
 /// waiting at once, so this is a box filter rather than a resampling one: it
 /// averages each source block instead of interpolating, which is both cheaper
 /// and closer to what a downscale should look like.
 ///
-/// The output is exactly `WIDTH` x `HEIGHT` because the picture is drawn
-/// full-bleed across the panel. Sources that are not 16:9 are scaled to cover
-/// and centre-cropped, which matches how the gallery crops its thumbnails, so
-/// nothing is ever stretched.
+/// The output matches the source aspect ([`panel_pixels`]) and is drawn
+/// full-bleed. A source whose aspect is a fraction of a pixel off that size is
+/// scaled to cover and centre-cropped by that fraction, so nothing is stretched
+/// and a portrait frame is not cut down to 16:9.
 pub fn thumbnail_from(source: &Pixmap) -> Pixmap {
-    let (target_w, target_h) = (WIDTH as usize, HEIGHT as usize);
+    let (target_w, target_h) = panel_pixels(source.width(), source.height());
+    let (target_w, target_h) = (target_w as usize, target_h as usize);
     let (sw, sh) = (source.width() as usize, source.height() as usize);
 
     // Cover the panel: scale by the larger ratio so nothing letterboxes, then
@@ -91,7 +112,7 @@ pub fn thumbnail_from(source: &Pixmap) -> Pixmap {
     let ys: Vec<(usize, usize)> = (0..target_h).map(|y| span(y, offset_y, sh)).collect();
 
     let src = source.data();
-    let mut out = Pixmap::new(WIDTH, HEIGHT).expect("panel size is non-zero");
+    let mut out = Pixmap::new(target_w as u32, target_h as u32).expect("panel size is non-zero");
     let dst = out.data_mut();
 
     for (y, &(sy0, sy1)) in ys.iter().enumerate() {
@@ -197,11 +218,12 @@ mod tests {
     }
 
     #[test]
-    fn portrait_sources_are_cropped_to_the_panel_ratio() {
+    fn portrait_sources_keep_their_aspect() {
         let source = sample(1080, 1920, Color::from_rgba8(10, 20, 30, 255));
         let thumb = thumbnail_from(&source);
-        assert_eq!(thumb.width(), WIDTH);
-        assert_eq!(thumb.height(), HEIGHT);
+        assert_eq!(thumb.width(), HEIGHT);
+        assert_eq!(thumb.height(), WIDTH);
+        assert!(thumb.height() > thumb.width());
     }
 
     #[test]
@@ -209,7 +231,7 @@ mod tests {
         let source = sample(4, 3, Color::from_rgba8(200, 100, 50, 255));
         let thumb = thumbnail_from(&source);
         assert_eq!(thumb.width(), WIDTH);
-        assert_eq!(thumb.height(), HEIGHT);
+        assert_eq!(thumb.height(), WIDTH * 3 / 4);
     }
 
     #[test]
@@ -275,7 +297,7 @@ mod tests {
         }
         let thumb = load_thumbnail(&sample);
         let picture = panel::picture_layer(thumb.as_ref());
-        let mut chrome = panel::chrome_layer(&receipt());
+        let mut chrome = panel::chrome_layer(&receipt(), picture.width(), picture.height());
         // Scale the chrome's alpha the way the overlay does at rest.
         let data = chrome.data_mut();
         let rest = openvr::CHROME_REST_ALPHA;
@@ -309,7 +331,7 @@ mod tests {
 
         let thumb = load_thumbnail(&sample);
         let picture = panel::picture_layer(thumb.as_ref());
-        let mut chrome = panel::chrome_layer(&receipt());
+        let mut chrome = panel::chrome_layer(&receipt(), picture.width(), picture.height());
         let rest = openvr::CHROME_REST_ALPHA;
         for pixel in chrome.data_mut().chunks_exact_mut(4) {
             for channel in 0..4 {
@@ -323,10 +345,11 @@ mod tests {
             ("grabbed", Feedback::Grabbed),
             ("pinned", Feedback::Pinned),
         ];
-        let mut strip = Pixmap::new(WIDTH * states.len() as u32, HEIGHT).unwrap();
+        let mut strip =
+            Pixmap::new(picture.width() * states.len() as u32, picture.height()).unwrap();
         for (index, (name, state)) in states.iter().enumerate() {
             let mut frame = base.clone();
-            let border = panel::border_layer();
+            let border = panel::border_layer(picture.width(), picture.height());
             let (red, green, blue, alpha) = state.color().expect("state has a colour");
             // Reproduce `SetOverlayColor` (multiply) and `SetOverlayAlpha`.
             let tinted = {
@@ -351,7 +374,7 @@ mod tests {
                 None,
             );
             strip.draw_pixmap(
-                (index * WIDTH as usize) as i32,
+                (index * picture.width() as usize) as i32,
                 0,
                 frame.as_ref(),
                 &PixmapPaint::default(),
@@ -393,21 +416,44 @@ mod tests {
                 distinct.insert(pixmap.pixel(x, y).map(|pixel| pixel.red()).unwrap_or(0));
             }
         }
-        assert!(distinct.len() > 20, "picture looks flat: {} values", distinct.len());
+        assert!(
+            distinct.len() > 20,
+            "picture looks flat: {} values",
+            distinct.len()
+        );
     }
 
-    /// A portrait capture must not stretch: it is scaled to cover the 16:9
-    /// panel and centre-cropped.
+    /// A portrait capture must keep both ends of the frame. Cropping it into
+    /// the landscape panel used to throw away most of the shot.
     #[test]
-    fn portrait_thumbnail_is_cropped_not_stretched() {
+    fn portrait_thumbnail_keeps_the_top_and_bottom() {
         let mut source = Pixmap::new(1080, 1920).unwrap();
         source.fill(Color::from_rgba8(90, 40, 200, 255));
+        let data = source.data_mut();
+        for x in 0..1080 {
+            let top = (x * 4) as usize;
+            data[top] = 240;
+            data[top + 1] = 20;
+            data[top + 2] = 20;
+            let bottom = ((1919 * 1080 + x) * 4) as usize;
+            data[bottom] = 20;
+            data[bottom + 1] = 20;
+            data[bottom + 2] = 240;
+        }
         let thumb = thumbnail_from(&source);
-        assert_eq!(thumb.width(), WIDTH);
-        assert_eq!(thumb.height(), HEIGHT);
-        // The crop is horizontal, so the middle of the result is still the fill.
-        let pixel = thumb.pixel(WIDTH / 2, HEIGHT / 2).unwrap();
-        assert_eq!((pixel.red(), pixel.green(), pixel.blue()), (90, 40, 200));
+        assert!(thumb.height() > thumb.width(), "portrait panel should be tall");
+        let top = thumb.pixel(thumb.width() / 2, 0).unwrap();
+        let bottom = thumb
+            .pixel(thumb.width() / 2, thumb.height() - 1)
+            .unwrap();
+        assert!(
+            top.red() > top.blue() && top.red() > 150,
+            "top of the portrait was cropped away: {top:?}"
+        );
+        assert!(
+            bottom.blue() > bottom.red() && bottom.blue() > 150,
+            "bottom of the portrait was cropped away: {bottom:?}"
+        );
     }
 
     /// The reference implementation of the cover-crop box filter, written the
@@ -416,7 +462,7 @@ mod tests {
     /// is what "optimised, not changed" means. A rewrite that quietly altered
     /// the sampling would be caught here rather than noticed in the headset.
     fn reference_thumbnail(source: &Pixmap) -> Pixmap {
-        let (target_w, target_h) = (WIDTH, HEIGHT);
+        let (target_w, target_h) = panel_pixels(source.width(), source.height());
         let (sw, sh) = (source.width(), source.height());
         let scale = (target_w as f32 / sw as f32).max(target_h as f32 / sh as f32);
         let offset_x = (sw as f32 * scale - target_w as f32) / 2.0;
@@ -471,8 +517,8 @@ mod tests {
 
     #[test]
     fn the_optimised_scaler_matches_the_reference_exactly() {
-        // Landscape, portrait and square, because each takes a different crop
-        // branch: only the landscape one crops vertically.
+        // Landscape, portrait and square, because each takes a different panel
+        // size: only an off-ratio source crops, and then by less than a pixel.
         for (width, height) in [(1920, 1080), (1080, 1920), (1200, 1200), (1920, 1080 + 1)] {
             let source = gradient(width, height);
             let optimised = thumbnail_from(&source);
@@ -535,12 +581,16 @@ mod tests {
                 distinct.insert(pixmap.pixel(x, y).map(|pixel| pixel.red()).unwrap_or(0));
             }
         }
-        assert!(distinct.len() > 20, "picture looks flat: {} values", distinct.len());
+        assert!(
+            distinct.len() > 20,
+            "picture looks flat: {} values",
+            distinct.len()
+        );
         assert_eq!(pixmap.pixel(0, 0).unwrap().alpha(), 0);
     }
 
     /// Print the panel as coarse ASCII so the layout can be checked in a
-    /// terminal. `cargo test --features vr ascii -- --nocapture`
+    /// terminal. `cargo test ascii -- --nocapture`
     #[test]
     fn ascii_dump_for_layout_review() {
         let pixmap = render(&receipt(), None);
@@ -550,13 +600,17 @@ mod tests {
         for row in 0..rows {
             let mut line = String::with_capacity(cols);
             for col in 0..cols {
-                let pixel = pixmap.pixel((col * 8 + 4) as u32, (row * 8 + 4) as u32).unwrap();
+                let pixel = pixmap
+                    .pixel((col * 8 + 4) as u32, (row * 8 + 4) as u32)
+                    .unwrap();
                 let value = if pixel.alpha() == 0 {
                     0.0
                 } else {
-                    (pixel.red() as f32 + pixel.green() as f32 + pixel.blue() as f32) / (3.0 * 255.0)
+                    (pixel.red() as f32 + pixel.green() as f32 + pixel.blue() as f32)
+                        / (3.0 * 255.0)
                 };
-                let index = ((value * (ramp.len() - 1) as f32).round() as usize).min(ramp.len() - 1);
+                let index =
+                    ((value * (ramp.len() - 1) as f32).round() as usize).min(ramp.len() - 1);
                 line.push(ramp[index] as char);
             }
             println!("{line}");
@@ -579,7 +633,10 @@ mod tests {
                 }
             }
         }
-        assert!(bright > 400, "expected title glyphs, found {bright} bright pixels");
+        assert!(
+            bright > 400,
+            "expected title glyphs, found {bright} bright pixels"
+        );
     }
 
     #[test]

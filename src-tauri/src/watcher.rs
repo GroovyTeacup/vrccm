@@ -528,7 +528,6 @@ async fn index_ready(app: &AppHandle, pending: &mut Vec<PendingShot>) {
     //
     // This decodes a full-resolution PNG and composites it, which is far too
     // much work for the async runtime's worker, so it gets a blocking thread.
-    #[cfg(feature = "vr")]
     if let Some(path) = shot_path {
         if crate::vr::openvr::status() == crate::vr::openvr::Status::Ready {
             let handle = app.clone();

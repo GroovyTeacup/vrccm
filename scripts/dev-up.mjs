@@ -7,8 +7,9 @@
  * polling loop over `Get-NetTCPConnection`, and its quoting broke repeatedly.
  *
  *   node scripts/dev-up.mjs            # start, wait, print the URL
- *   node scripts/dev-up.mjs --vr       # with the SteamVR overlay
  *   node scripts/dev-up.mjs --fresh    # stop anything already running first
+ *
+ * The SteamVR overlay is part of every build. `--vr` is accepted and ignored.
  *
  * Exits non-zero if the bridge does not come up within the timeout, and prints
  * the tail of the dev log so the reason is visible without hunting for it.
@@ -74,9 +75,9 @@ if (existing && (await probe(existing.token))) {
 
 mkdirSync(dirname(logFile), { recursive: true });
 const log = openSync(logFile, "a");
-const args = ["run", "dev:bridge", ...(argv.includes("--vr") ? ["--", "--vr"] : [])];
+const args = ["run", "dev:bridge"];
 const child = spawn(
-  process.platform === "win32" ? `npm run dev:bridge${argv.includes("--vr") ? " -- --vr" : ""}` : "npm",
+  process.platform === "win32" ? "npm run dev:bridge" : "npm",
   process.platform === "win32" ? [] : args,
   {
     cwd: root,

@@ -315,7 +315,7 @@ export type OverlayStatus =
 
 /** What the running build can do. */
 export type Capabilities = {
-  /** Whether the SteamVR overlay is compiled in. */
+  /** Always true: the SteamVR overlay is part of every build. */
   vr: boolean;
   /** Whether the SteamVR runtime was found. False still allows PNG previews. */
   steamvr: boolean;

@@ -15,16 +15,13 @@ mod vrcx;
 mod watcher;
 mod worlds;
 
-#[cfg(feature = "vr")]
 mod vr;
 
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
 
-use tauri::{Emitter, Manager};
-#[cfg(feature = "vr")]
-use tauri::AppHandle;
+use tauri::{AppHandle, Emitter, Manager};
 
 pub struct AppState {
     pub db: Mutex<rusqlite::Connection>,
@@ -68,7 +65,6 @@ pub struct Account {
 /// dedicated thread blocks on the channel because clicks are rare and a thread
 /// waiting on a channel costs nothing — polling from the async runtime would
 /// wake it every frame for an event that happens once.
-#[cfg(feature = "vr")]
 fn spawn_panel_actions(app: AppHandle) {
     let (sender, receiver) = std::sync::mpsc::channel();
     vr::openvr::set_intent_sender(sender);
@@ -181,11 +177,8 @@ pub fn run() {
             watcher::spawn(app.handle().clone());
             #[cfg(feature = "devbridge")]
             devbridge::spawn(app.handle().clone());
-            #[cfg(feature = "vr")]
-            {
-                vr::openvr::spawn();
-                spawn_panel_actions(app.handle().clone());
-            }
+            vr::openvr::spawn();
+            spawn_panel_actions(app.handle().clone());
             if let Err(error) = tray::init(app.handle()) {
                 log::error!("tray could not be initialised: {error}");
                 return Err(error.into());

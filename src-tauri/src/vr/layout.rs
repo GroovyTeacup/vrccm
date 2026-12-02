@@ -68,6 +68,11 @@ pub struct Layout {
     pub status: Rect,
     pub open: Rect,
     pub close: Rect,
+    /// Texture size these rects were laid out in. Hit testing converts UV with
+    /// these rather than a fixed 16:9, so a portrait panel still hits its
+    /// own close button.
+    pub width: f32,
+    pub height: f32,
 }
 
 impl Layout {
@@ -76,11 +81,10 @@ impl Layout {
     /// The close target is checked first because it sits above the image and a
     /// near miss must not fall through to anything else.
     pub fn hit(&self, u: f32, v: f32) -> Option<Action> {
-        let (width, height) = (super::WIDTH as f32, super::HEIGHT as f32);
-        if self.close.contains_uv(u, v, width, height) {
+        if self.close.contains_uv(u, v, self.width, self.height) {
             return Some(Action::Dismiss);
         }
-        if self.open.contains_uv(u, v, width, height) {
+        if self.open.contains_uv(u, v, self.width, self.height) {
             return Some(Action::Primary);
         }
         None
@@ -94,10 +98,19 @@ impl Layout {
 /// screen: the panel exists to show the shot, and the caption is there only to
 /// answer "which world, and is it saved".
 pub fn receipt() -> Layout {
-    use super::theme::{CLOSE_INSET, CLOSE_SIZE, HEIGHT, PAD, PILL_H, WIDTH};
+    receipt_sized(super::WIDTH, super::HEIGHT)
+}
 
-    let width = WIDTH as f32;
-    let height = HEIGHT as f32;
+/// The same receipt laid out for a panel of `width` × `height` pixels.
+///
+/// Portrait and square shots use a panel that matches the photo, so the caption
+/// and the close button have to be placed against that size rather than a
+/// fixed 16:9 texture.
+pub fn receipt_sized(width: u32, height: u32) -> Layout {
+    use super::theme::{CLOSE_INSET, CLOSE_SIZE, PAD, PILL_H};
+
+    let width = width.max(1) as f32;
+    let height = height.max(1) as f32;
 
     let image = Rect::new(0.0, 0.0, width, height);
 
@@ -112,7 +125,7 @@ pub fn receipt() -> Layout {
     let status = Rect::new(open.x - 14.0 - status_w, row_y, status_w, PILL_H);
 
     // Name above the detail line, both ending before the status marker.
-    let caption_w = status.x - 18.0 - PAD;
+    let caption_w = (status.x - 18.0 - PAD).max(0.0);
     let sub = Rect::new(PAD, row_bottom - 18.0, caption_w, 18.0);
     let title = Rect::new(PAD, sub.y - 23.0, caption_w, 23.0);
 
@@ -130,6 +143,8 @@ pub fn receipt() -> Layout {
         status,
         open,
         close,
+        width,
+        height,
     }
 }
 
@@ -163,6 +178,18 @@ mod tests {
     }
 
     #[test]
+    fn a_portrait_panel_is_tall_and_still_clickable() {
+        let layout = receipt_sized(576, 1024);
+        assert_eq!(layout.image.w, 576.0);
+        assert_eq!(layout.image.h, 1024.0);
+        assert!(layout.title.y > layout.height * 0.8);
+        let (u, v) = uv(layout.close, layout.width, layout.height);
+        assert_eq!(layout.hit(u, v), Some(Action::Dismiss));
+        let (u, v) = uv(layout.open, layout.width, layout.height);
+        assert_eq!(layout.hit(u, v), Some(Action::Primary));
+    }
+
+    #[test]
     fn the_image_fills_the_whole_panel() {
         let layout = receipt();
         assert_eq!(layout.image.x, 0.0);
@@ -189,7 +216,13 @@ mod tests {
     #[test]
     fn controls_do_not_overlap() {
         let layout = receipt();
-        let controls = [layout.title, layout.sub, layout.status, layout.open, layout.close];
+        let controls = [
+            layout.title,
+            layout.sub,
+            layout.status,
+            layout.open,
+            layout.close,
+        ];
         for (index, first) in controls.iter().enumerate() {
             for second in &controls[index + 1..] {
                 let overlaps = first.x < second.right()
@@ -234,7 +267,9 @@ mod tests {
         let layout = receipt();
         let (width, height) = (super::super::WIDTH as f32, super::super::HEIGHT as f32);
         // The close button's own corner is inside the image rect by definition.
-        assert!(layout.image.contains(layout.close.x + 1.0, layout.close.y + 1.0));
+        assert!(layout
+            .image
+            .contains(layout.close.x + 1.0, layout.close.y + 1.0));
         let (u, v) = uv(layout.close, width, height);
         assert_eq!(layout.hit(u, v), Some(Action::Dismiss));
     }

@@ -117,7 +117,9 @@ impl Feedback {
 /// be driven per frame — but previews and tests want the whole thing in one
 /// image, and that is what this gives them.
 pub fn render(receipt: &Receipt, photo: Option<&Pixmap>) -> Pixmap {
-    composite(&picture_layer(photo), &chrome_layer(receipt))
+    let picture = picture_layer(photo);
+    let chrome = chrome_layer(receipt, picture.width(), picture.height());
+    composite(&picture, &chrome)
 }
 
 /// Draw `chrome` over `picture` and return the result.
@@ -145,23 +147,31 @@ pub fn composite(picture: &Pixmap, chrome: &Pixmap) -> Pixmap {
 /// re-uploading this. That matters: this texture is 2.3 MB, and re-uploading it
 /// to change a caption's opacity is what used to make the picture flash.
 pub fn picture_layer(photo: Option<&Pixmap>) -> Pixmap {
-    let layout = super::layout::receipt();
-    let mut pixmap = Pixmap::new(WIDTH, HEIGHT).expect("panel size is non-zero");
+    let (width, height) = photo
+        .map(|image| (image.width(), image.height()))
+        .unwrap_or((WIDTH, HEIGHT));
+    let layout = super::layout::receipt_sized(width, height);
+    let mut pixmap = Pixmap::new(width, height).expect("panel size is non-zero");
     pixmap.fill(Color::TRANSPARENT);
 
     draw_picture(&mut pixmap, &layout, photo);
 
     // The picture is drawn to the panel's edges, so the rounded corners have to
     // be cut last, after everything else has been composited on top.
-    let mut mask = tiny_skia::Mask::new(WIDTH, HEIGHT).expect("panel size is non-zero");
-    mask.fill_path(&frame_path(), FillRule::Winding, true, Transform::identity());
+    let mut mask = tiny_skia::Mask::new(width, height).expect("panel size is non-zero");
+    mask.fill_path(
+        &frame_path(width, height),
+        FillRule::Winding,
+        true,
+        Transform::identity(),
+    );
     pixmap.apply_mask(&mask);
 
     // A hairline border reads as a frame rather than a floating cut-out. Kept
     // to one pixel and very low contrast so it does not eat into the picture.
     pixmap.stroke_path(
         &rounded(
-            Rect::new(0.5, 0.5, WIDTH as f32 - 1.0, HEIGHT as f32 - 1.0),
+            Rect::new(0.5, 0.5, width as f32 - 1.0, height as f32 - 1.0),
             theme::RADIUS,
         ),
         &paint(Color::from_rgba8(255, 255, 255, 18)),
@@ -182,9 +192,9 @@ pub fn picture_layer(photo: Option<&Pixmap>) -> Pixmap {
 /// `SetOverlayAlpha` instead of a texture upload. The overlay shows it at less
 /// than full opacity while the panel is ignored and brings it up when the
 /// pointer arrives, so the chrome stops competing with the photograph.
-pub fn chrome_layer(receipt: &Receipt) -> Pixmap {
-    let layout = super::layout::receipt();
-    let mut pixmap = Pixmap::new(WIDTH, HEIGHT).expect("panel size is non-zero");
+pub fn chrome_layer(receipt: &Receipt, width: u32, height: u32) -> Pixmap {
+    let layout = super::layout::receipt_sized(width, height);
+    let mut pixmap = Pixmap::new(width, height).expect("panel size is non-zero");
     pixmap.fill(Color::TRANSPARENT);
 
     draw_close(&mut pixmap, &layout);
@@ -195,16 +205,24 @@ pub fn chrome_layer(receipt: &Receipt) -> Pixmap {
 
     // The same rounded frame as the picture, so no control can ever spill past
     // the panel's corners even if one is moved outwards later.
-    let mut mask = tiny_skia::Mask::new(WIDTH, HEIGHT).expect("panel size is non-zero");
-    mask.fill_path(&frame_path(), FillRule::Winding, true, Transform::identity());
+    let mut mask = tiny_skia::Mask::new(width, height).expect("panel size is non-zero");
+    mask.fill_path(
+        &frame_path(width, height),
+        FillRule::Winding,
+        true,
+        Transform::identity(),
+    );
     pixmap.apply_mask(&mask);
 
     pixmap
 }
 
 /// The panel's outline: a full-size rectangle with rounded corners.
-fn frame_path() -> Path {
-    rounded(Rect::new(0.0, 0.0, WIDTH as f32, HEIGHT as f32), theme::RADIUS)
+fn frame_path(width: u32, height: u32) -> Path {
+    rounded(
+        Rect::new(0.0, 0.0, width as f32, height as f32),
+        theme::RADIUS,
+    )
 }
 
 /// Return the border layer as a white rounded outline on transparency.
@@ -212,25 +230,20 @@ fn frame_path() -> Path {
 /// The colour is applied at runtime with `SetOverlayColor`, which multiplies
 /// the texture. Drawing it white means one texture serves every feedback state,
 /// so switching between "in range" and "grabbed" never re-uploads anything.
-pub fn border_layer() -> Pixmap {
-    let mut pixmap = Pixmap::new(WIDTH, HEIGHT).expect("panel size is non-zero");
+pub fn border_layer(width: u32, height: u32) -> Pixmap {
+    let mut pixmap = Pixmap::new(width, height).expect("panel size is non-zero");
     pixmap.fill(Color::TRANSPARENT);
 
-    let width = BORDER_WIDTH;
-    let inset = width / 2.0;
+    let stroke = BORDER_WIDTH;
+    let inset = stroke / 2.0;
     pixmap.stroke_path(
         &rounded(
-            Rect::new(
-                inset,
-                inset,
-                WIDTH as f32 - width,
-                HEIGHT as f32 - width,
-            ),
+            Rect::new(inset, inset, width as f32 - stroke, height as f32 - stroke),
             theme::RADIUS,
         ),
         &paint(Color::WHITE),
         &tiny_skia::Stroke {
-            width,
+            width: stroke,
             ..Default::default()
         },
         Transform::identity(),
@@ -322,8 +335,8 @@ fn draw_picture(pixmap: &mut Pixmap, layout: &Layout, photo: Option<&Pixmap>) {
         Some(image) => {
             // Cover the panel: scale by the larger ratio so there are never
             // letterbox bars, then centre. A 16:9 source lands exactly.
-            let scale = (layout.image.w / image.width() as f32)
-                .max(layout.image.h / image.height() as f32);
+            let scale =
+                (layout.image.w / image.width() as f32).max(layout.image.h / image.height() as f32);
             let drawn_w = image.width() as f32 * scale;
             let drawn_h = image.height() as f32 * scale;
             let offset_x = layout.image.x + (layout.image.w - drawn_w) / 2.0;
@@ -367,20 +380,25 @@ fn draw_close(pixmap: &mut Pixmap, layout: &Layout) {
     };
     // A multiplication sign is the closest thing to an X in a text face and
     // avoids hand-drawing two strokes.
-        text::draw_centered(
-            pixmap,
-            &fonts.regular,
-            "×",
-            rect.x,
-            rect.w,
-            text::baseline_in(rect, 24.0),
-            24.0,
-            theme::text(),
-        );
+    text::draw_centered(
+        pixmap,
+        &fonts.regular,
+        "×",
+        rect.x,
+        rect.w,
+        text::baseline_in(rect, 24.0),
+        24.0,
+        theme::text(),
+    );
 }
 
 fn draw_caption(pixmap: &mut Pixmap, layout: &Layout, receipt: &Receipt, fonts: &text::Fonts) {
-    let title = text::fit(&fonts.bold, receipt.title(), theme::TITLE_PX, layout.title.w);
+    let title = text::fit(
+        &fonts.bold,
+        receipt.title(),
+        theme::TITLE_PX,
+        layout.title.w,
+    );
     text::draw_shadowed(
         pixmap,
         &fonts.bold,
@@ -487,7 +505,12 @@ fn draw_pills(pixmap: &mut Pixmap, layout: &Layout, receipt: &Receipt, fonts: &t
     text::draw_centered(
         pixmap,
         &fonts.regular,
-        &text::fit(&fonts.regular, &receipt.action, theme::PILL_PX, rect.w - 24.0),
+        &text::fit(
+            &fonts.regular,
+            &receipt.action,
+            theme::PILL_PX,
+            rect.w - 24.0,
+        ),
         rect.x,
         rect.w,
         text::baseline_in(rect, theme::PILL_PX),
@@ -519,14 +542,23 @@ fn rounded(rect: Rect, radius: f32) -> Path {
     builder.line_to(right - r, top);
     builder.cubic_to(right - r + k, top, right, top + r - k, right, top + r);
     builder.line_to(right, bottom - r);
-    builder.cubic_to(right, bottom - r + k, right - r + k, bottom, right - r, bottom);
+    builder.cubic_to(
+        right,
+        bottom - r + k,
+        right - r + k,
+        bottom,
+        right - r,
+        bottom,
+    );
     builder.line_to(left + r, bottom);
     builder.cubic_to(left + r - k, bottom, left, bottom - r + k, left, bottom - r);
     builder.line_to(left, top + r);
     builder.cubic_to(left, top + r - k, left + r - k, top, left + r, top);
     builder.close();
 
-    builder.finish().expect("rounded rect has at least two segments")
+    builder
+        .finish()
+        .expect("rounded rect has at least two segments")
 }
 
 fn paint(color: Color) -> Paint<'static> {
@@ -553,8 +585,10 @@ mod tests {
     }
 
     fn photo() -> Pixmap {
-        let mut pixmap = Pixmap::new(1920, 1080).unwrap();
+        let mut pixmap = Pixmap::new(WIDTH, HEIGHT).unwrap();
         // A recognisable non-panel colour so "picture present" is testable.
+        // Already at panel size: the overlay scales before it draws, and the
+        // layer uses the pixmap's own dimensions.
         pixmap.fill(Color::from_rgba8(200, 60, 40, 255));
         pixmap
     }
@@ -571,9 +605,27 @@ mod tests {
     #[test]
     fn corners_are_transparent_for_rounded_edges() {
         let pixmap = render(&receipt(), Some(&photo()));
-        for (x, y) in [(0, 0), (WIDTH - 1, 0), (0, HEIGHT - 1), (WIDTH - 1, HEIGHT - 1)] {
+        for (x, y) in [
+            (0, 0),
+            (WIDTH - 1, 0),
+            (0, HEIGHT - 1),
+            (WIDTH - 1, HEIGHT - 1),
+        ] {
             assert_eq!(pixmap.pixel(x, y).unwrap().alpha(), 0, "corner {x},{y}");
         }
+    }
+
+    #[test]
+    fn a_portrait_photo_fills_a_tall_panel() {
+        let mut pixmap = Pixmap::new(576, 1024).unwrap();
+        pixmap.fill(Color::from_rgba8(200, 60, 40, 255));
+        let rendered = render(&receipt(), Some(&pixmap));
+        assert_eq!(rendered.width(), 576);
+        assert_eq!(rendered.height(), 1024);
+        let top = rendered.pixel(288, 8).unwrap();
+        let bottom = rendered.pixel(288, 700).unwrap();
+        assert_eq!(top.red(), 200, "the top of a portrait shot was cropped");
+        assert_eq!(bottom.red(), 200, "the middle of a portrait shot was cropped");
     }
 
     #[test]
@@ -584,7 +636,10 @@ mod tests {
         let pixel = pixmap.pixel(WIDTH / 2, 6).unwrap();
         assert_eq!(pixel.alpha(), 255);
         // The source is red-dominant; the scrim only covers the bottom.
-        assert!(pixel.red() > pixel.blue(), "expected picture, got {pixel:?}");
+        assert!(
+            pixel.red() > pixel.blue(),
+            "expected picture, got {pixel:?}"
+        );
     }
 
     #[test]
@@ -633,7 +688,7 @@ mod tests {
     /// dimming it never dims the picture underneath.
     #[test]
     fn the_chrome_layer_holds_the_caption_and_leaves_the_picture_clear() {
-        let chrome = chrome_layer(&receipt());
+        let chrome = chrome_layer(&receipt(), WIDTH, HEIGHT);
         let layout = crate::vr::layout::receipt();
 
         // The middle of the picture is untouched by the chrome.
@@ -649,7 +704,10 @@ mod tests {
                 }
             }
         }
-        assert!(ink > 500, "expected caption and controls, found {ink} pixels");
+        assert!(
+            ink > 500,
+            "expected caption and controls, found {ink} pixels"
+        );
     }
 
     /// Compositing the two layers must give exactly the same panel as rendering
@@ -661,7 +719,7 @@ mod tests {
         let combined = render(&receipt, Some(&photo));
         let layered = composite(
             &picture_layer(Some(&photo)),
-            &chrome_layer(&receipt),
+            &chrome_layer(&receipt, WIDTH, HEIGHT),
         );
         assert_eq!(combined.data(), layered.data());
     }
@@ -674,7 +732,7 @@ mod tests {
         let picture = picture_layer(Some(&photo));
         let before = picture.data().to_vec();
         // Rendering the chrome is independent of the picture entirely.
-        let _ = chrome_layer(&receipt());
+        let _ = chrome_layer(&receipt(), WIDTH, HEIGHT);
         assert_eq!(picture.data(), before.as_slice());
     }
 
@@ -683,7 +741,7 @@ mod tests {
     /// the test looks for the edge's own alpha rather than a bright line.
     #[test]
     fn the_border_layer_tints_the_edge() {
-        let layer = border_layer();
+        let layer = border_layer(WIDTH, HEIGHT);
         // Sample down the left edge, inside the rounded corner.
         let mut visible = 0;
         for y in 60..HEIGHT - 60 {
@@ -691,13 +749,16 @@ mod tests {
                 visible += 1;
             }
         }
-        assert!(visible > 100, "expected an edge border, {visible} pixels found");
+        assert!(
+            visible > 100,
+            "expected an edge border, {visible} pixels found"
+        );
     }
 
     /// A 2 px border must not creep inwards: the picture's edge is the point.
     #[test]
     fn the_border_stays_within_two_pixels_of_the_edge() {
-        let layer = border_layer();
+        let layer = border_layer(WIDTH, HEIGHT);
         let y = HEIGHT / 2;
         assert!(
             layer.pixel(1, y).unwrap().alpha() > 100,
@@ -712,7 +773,7 @@ mod tests {
 
     #[test]
     fn the_border_layer_leaves_the_centre_clear() {
-        let layer = border_layer();
+        let layer = border_layer(WIDTH, HEIGHT);
         let centre = layer.pixel(WIDTH / 2, HEIGHT / 2).unwrap();
         assert_eq!(centre.alpha(), 0, "the border must not cover the picture");
     }
@@ -755,7 +816,10 @@ mod tests {
     fn the_cursor_layer_is_a_solid_dot() {
         let layer = cursor_layer();
         let centre = layer.pixel(32, 32).unwrap();
-        assert!(centre.alpha() > 200, "cursor centre should be solid, got {centre:?}");
+        assert!(
+            centre.alpha() > 200,
+            "cursor centre should be solid, got {centre:?}"
+        );
         // A corner is outside the circle, so the overlay is not a square.
         assert_eq!(layer.pixel(0, 0).unwrap().alpha(), 0);
     }
@@ -772,7 +836,10 @@ mod tests {
                 ring_pixels += 1;
             }
         }
-        assert!(ring_pixels >= 4, "expected a ring, found {ring_pixels} pixels");
+        assert!(
+            ring_pixels >= 4,
+            "expected a ring, found {ring_pixels} pixels"
+        );
         assert_eq!(
             layer.pixel(32, 32).unwrap().alpha(),
             0,

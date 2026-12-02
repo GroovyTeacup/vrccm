@@ -12,7 +12,6 @@ use crate::vrcx;
 use crate::worlds::{self, MappedWorld};
 use crate::{Account, AppState};
 
-#[cfg(feature = "vr")]
 use crate::vr;
 
 #[derive(Debug, Serialize)]
@@ -1568,15 +1567,10 @@ pub fn visits_recent(state: State<AppState>, limit: Option<usize>) -> Result<Vec
 /// `path` renders a specific picture instead of the newest one, which is what
 /// the gallery passes when previewing a chosen shot.
 ///
-/// With the `vr` feature the panel is rendered, written beside the database for
-/// inspection, and pushed to OpenVR. The PNG is always written; `overlay` says
-/// whether a headset accepted it, so the UI can tell the difference between
-/// "rendered" and "showing in your headset".
-///
-/// A stub exists without the `vr` feature so the command is always registered:
-/// the frontend should not have to know which features were compiled in, and a
-/// clear error beats an opaque "command not found".
-#[cfg(feature = "vr")]
+/// The panel is rendered, written beside the database for inspection, and
+/// pushed to OpenVR. The PNG is written when no headset accepts the panel;
+/// `overlay` says whether one did, so the UI can tell "rendered" from "showing
+/// in your headset".
 #[tauri::command]
 pub fn vr_receipt_preview(
     state: State<AppState>,
@@ -1593,7 +1587,6 @@ pub fn vr_receipt_preview(
     result
 }
 
-#[cfg(feature = "vr")]
 fn vr_receipt_preview_inner(
     state: &AppState,
     path: Option<String>,
@@ -1678,7 +1671,6 @@ fn vr_receipt_preview_inner(
 /// panel is already in front of you when you lower the camera. Runs on the
 /// caller's thread — rendering is the expensive part and it must not happen on
 /// the VR thread.
-#[cfg(feature = "vr")]
 pub fn vr_show_receipt(app: &AppHandle, path: &str, transient: bool) {
     let state = app.state::<AppState>();
     let receipt = {
@@ -1709,12 +1701,6 @@ pub fn vr_show_receipt(app: &AppHandle, path: &str, transient: bool) {
     }
 }
 
-#[cfg(not(feature = "vr"))]
-#[tauri::command]
-pub fn vr_receipt_preview(_state: State<AppState>, _path: Option<String>) -> Result<(), String> {
-    Err("This build was compiled without the `vr` feature.".to_string())
-}
-
 /// Carry out a click on the panel's action pill.
 ///
 /// The VR thread cannot touch the database or the filesystem, so it reports the
@@ -1730,7 +1716,6 @@ pub fn vr_receipt_preview(_state: State<AppState>, _path: Option<String>) -> Res
 /// The add is a full API fetch, so it needs a cookie. Without one the failure is
 /// reported back onto the panel rather than swallowed: the click visibly did
 /// something, and the panel says why it did not work.
-#[cfg(feature = "vr")]
 pub async fn vr_panel_action(app: &AppHandle) {
     let Some(current) = vr::openvr::current() else {
         log::warn!("a panel action arrived with no panel on screen");
@@ -1802,7 +1787,6 @@ pub async fn vr_panel_action(app: &AppHandle) {
 ///
 /// A no-op when no headset has the panel, which is the normal case: the click
 /// only arrives from a headset that is showing it.
-#[cfg(feature = "vr")]
 fn republish(receipt: &vr::Receipt, photo: Option<&std::path::Path>) {
     if vr::openvr::republish(receipt, photo).is_none() {
         log::debug!("no headset took the updated panel");
@@ -1811,13 +1795,13 @@ fn republish(receipt: &vr::Receipt, photo: Option<&std::path::Path>) {
 
 /// What this build can do, so the UI can hide actions that would fail.
 ///
-/// The `vr` cargo feature is off by default, which means `vr_receipt_preview`
-/// resolves to a stub that always errors. Reporting capabilities up front is
-/// better than showing a button whose only outcome is "Couldn't render".
+/// The overlay is always compiled in, so `vr` is always true. `steamvr` is
+/// whether the runtime was found on this machine. A missing runtime still
+/// leaves the PNG preview.
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Capabilities {
-    /// Whether the SteamVR overlay is compiled in.
+    /// Always true: the SteamVR overlay is part of every build.
     pub vr: bool,
     /// Whether the SteamVR runtime was found on this machine. False does not
     /// stop the PNG preview from working.
@@ -1826,19 +1810,9 @@ pub struct Capabilities {
 
 #[tauri::command]
 pub fn capabilities() -> Capabilities {
-    #[cfg(feature = "vr")]
-    {
-        Capabilities {
-            vr: true,
-            steamvr: vr::openvr::runtime_available(),
-        }
-    }
-    #[cfg(not(feature = "vr"))]
-    {
-        Capabilities {
-            vr: false,
-            steamvr: false,
-        }
+    Capabilities {
+        vr: true,
+        steamvr: vr::openvr::runtime_available(),
     }
 }
 
@@ -1849,16 +1823,9 @@ pub fn logs_open(app: AppHandle) -> Result<String, String> {
 }
 
 /// How the SteamVR overlay is doing, for a status line in the UI.
-#[cfg(feature = "vr")]
 #[tauri::command]
 pub fn vr_overlay_status() -> vr::openvr::Status {
     vr::openvr::status()
-}
-
-#[cfg(not(feature = "vr"))]
-#[tauri::command]
-pub fn vr_overlay_status() -> String {
-    "unavailable".to_string()
 }
 
 pub async fn index_pictures_startup(app: &AppHandle, state: &AppState) -> Result<pictures::IndexReport, String> {

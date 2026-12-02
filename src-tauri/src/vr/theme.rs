@@ -6,8 +6,9 @@
 //! but only a little: the picture is the subject, and the caption is a footnote
 //! to it.
 //!
-//! The panel is 16:9 because its subject is a 16:9 screenshot: the picture is
-//! the panel, and everything else is a caption over it.
+//! [`WIDTH`] is the panel's long edge. A 16:9 screenshot is [`WIDTH`]×[`HEIGHT`];
+//! any other aspect, including a portrait capture, keeps this long edge and
+//! takes its short edge from the photo so the frame is shown whole.
 
 use tiny_skia::Color;
 

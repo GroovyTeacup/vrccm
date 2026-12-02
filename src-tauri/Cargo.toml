@@ -15,9 +15,9 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 flate2 = "1"
-# Optional: the VR overlay renderer. Off by default so a plain `cargo check`
-# never needs the OpenVR C++ build.
-fontdue = { version = "0.9", optional = true }
+# Text on the SteamVR receipt. The overlay is always compiled in; a machine
+# without SteamVR gets "unavailable" at runtime rather than a slimmer binary.
+fontdue = "0.9"
 # Decodes the originals for the thumbnail pipeline. Default features are off and
 # only the formats VRChat and VRCX can produce are enabled, so no stray image
 # codec (and no `rayon`-style dependency) comes along for the ride.
@@ -30,7 +30,7 @@ fast_image_resize = "6"
 # SteamVR installed gets a clean "unavailable" rather than a link error. The
 # FnTable function-pointer indices are verified against `openvr_capi.h` and
 # documented in `src/vr/openvr.rs`.
-libloading = { version = "0.8", optional = true }
+libloading = "0.8"
 log = "0.4"
 reqwest = { version = "0.12", default-features = false, features = ["charset", "http2", "native-tls", "multipart"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
@@ -45,7 +45,7 @@ tauri-plugin-log = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-single-instance = "2"
 tokio = { version = "1", features = ["sync", "time"] }
-tiny-skia = { version = "0.12", optional = true }
+tiny-skia = "0.12"
 url = "2"
 tauri-plugin-drag = "2.1.1"
 
@@ -54,21 +54,6 @@ default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
 # Serves the command surface over loopback HTTP so the frontend can be opened in
 # an ordinary browser (and driven by browser tooling) instead of only inside the
-# WebView2 window. Dev only: off by default, and `devbridge` never implies `vr`.
+# WebView2 window. Dev only, and off by default. The overlay is not a feature:
+# it is part of every build.
 devbridge = ["dep:tiny_http"]
-# Renders the SteamVR overlay panel and submits it to OpenVR. The OpenVR runtime
-# is loaded dynamically at runtime, so this feature adds no C++ build step.
-vr = ["dep:fontdue", "dep:tiny-skia", "dep:libloading"]
-
-# A dev-profile `npx tauri dev` build was measured at 605 ms per screenshot
-# against 25 ms in release. Dependencies alone were not enough: with only
-# `[profile.dev.package."*"]` set, the same benchmark still took 337 ms, because
-# the decode loop, the downscale wrapper and the JPEG encode all live in this
-# crate. Optimising the crate itself is what makes a dev build usable against a
-# 17k-picture library; debug symbols stay on, so stepping through code is
-# unaffected.
-[profile.dev]
-opt-level = 2
-
-[profile.dev.package."*"]
-opt-level = 3

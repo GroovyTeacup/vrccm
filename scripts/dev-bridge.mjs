@@ -10,7 +10,6 @@
  * running app without anyone having to copy the token around.
  *
  *   node scripts/dev-bridge.mjs            # start the app + bridge
- *   node scripts/dev-bridge.mjs --vr       # ... with the SteamVR overlay
  *   node scripts/dev-bridge.mjs --ui-only  # frontend only, app already running
  *   node scripts/dev-bridge.mjs --status   # is it up? prints the token
  *
@@ -84,7 +83,7 @@ if (statusOnly) {
   process.exit(0);
 }
 
-const features = ["devbridge", ...(argv.includes("--vr") ? ["vr"] : [])].join(",");
+const features = "devbridge";
 
 const env = {
   ...process.env,

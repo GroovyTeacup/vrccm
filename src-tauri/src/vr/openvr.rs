@@ -7,7 +7,7 @@
 //! `FnTable`. Two reasons:
 //!
 //! 1. No CMake or C++ toolchain in the build. `openvr_sys_bindings` compiles
-//!    OpenVR from source, which would make `cargo build --features vr` depend on
+//!    OpenVR from source, which would make `cargo build` depend on
 //!    a Visual Studio install; this does not.
 //! 2. A machine without SteamVR gets a clean "unavailable" instead of a link
 //!    error. The runtime is loaded at run time, so whether SteamVR happens to be
@@ -128,9 +128,24 @@ const GRIP_BUTTON_MASK: u64 = 1 << 2;
 /// stay distinct: squeezing to hold the panel can never also press a button.
 /// The enum value is the bit index (33), not the mask.
 const TRIGGER_BUTTON_MASK: u64 = 1 << 33;
-/// How wide the panel is drawn, in metres. Its height follows from the 16:9
-/// panel size, and the grab bounds are derived from both.
+/// How wide the panel's long edge is, in metres. A landscape panel is this
+/// wide; a portrait one is this tall, and the other edge follows the photo.
+/// The grab bounds are derived from both.
 const PANEL_WIDTH_METERS: f32 = 0.5;
+
+/// Width in metres for a texture of `width` × `height`, keeping the long edge
+/// at [`PANEL_WIDTH_METERS`]. OpenVR takes a width and derives the height from
+/// the texture, so a portrait texture has to be given a narrower width or the
+/// panel becomes nearly a metre tall.
+fn panel_width_meters(width: u32, height: u32) -> f32 {
+    let width = width.max(1) as f32;
+    let height = height.max(1) as f32;
+    if width >= height {
+        PANEL_WIDTH_METERS
+    } else {
+        PANEL_WIDTH_METERS * width / height
+    }
+}
 
 /// How wide the pointer decorations are drawn, in metres.
 ///
@@ -225,9 +240,8 @@ fn aim_trim() -> f32 {
     }
 }
 
-/// The panel size in metres, as a matrix-ready height.
-const PANEL_HEIGHT_METERS: f32 =
-    PANEL_WIDTH_METERS * super::HEIGHT as f32 / super::WIDTH as f32;
+/// Landscape panel height in metres. Portrait panels compute their own.
+const PANEL_HEIGHT_METERS: f32 = PANEL_WIDTH_METERS * super::HEIGHT as f32 / super::WIDTH as f32;
 
 /// `TrackedDevicePose_t`, as far as the grab needs it.
 ///
@@ -337,7 +351,9 @@ fn set_status(next: Status) {
     }
     match &next {
         Status::Ready => log::info!("SteamVR overlay connected"),
-        Status::WaitingForSteamVR => log::debug!("no SteamVR session; waiting without starting one"),
+        Status::WaitingForSteamVR => {
+            log::debug!("no SteamVR session; waiting without starting one")
+        }
         Status::WaitingForHeadset => log::debug!("no headset attached yet"),
         Status::Unavailable { detail } => log::warn!("overlay unavailable: {detail}"),
         Status::Failed { detail } => log::error!("overlay failed: {detail}"),
@@ -553,7 +569,7 @@ pub fn publish(receipt: &Receipt, photo: Option<&Path>, transient: bool) -> Opti
     }
     let thumb = photo.and_then(load_thumbnail);
     let picture = super::panel::picture_layer(thumb.as_ref());
-    let chrome = super::panel::chrome_layer(receipt);
+    let chrome = super::panel::chrome_layer(receipt, picture.width(), picture.height());
     let (width, height) = (picture.width(), picture.height());
     let submitted = show(
         width,
@@ -579,7 +595,7 @@ pub fn publish(receipt: &Receipt, photo: Option<&Path>, transient: bool) -> Opti
 pub fn republish(receipt: &Receipt, photo: Option<&Path>) -> Option<Pixmap> {
     let thumb = photo.and_then(load_thumbnail);
     let picture = super::panel::picture_layer(thumb.as_ref());
-    let chrome = super::panel::chrome_layer(receipt);
+    let chrome = super::panel::chrome_layer(receipt, picture.width(), picture.height());
     let (width, height) = (picture.width(), picture.height());
     let submitted = update(
         width,
@@ -622,11 +638,10 @@ impl Runtime {
 
         // SAFETY: loading a library runs its initialisers. This is the official
         // SteamVR runtime, located from SteamVR's own registry file.
-        let library = unsafe { libloading::Library::new(&path) }.map_err(|error| {
-            Status::Unavailable {
+        let library =
+            unsafe { libloading::Library::new(&path) }.map_err(|error| Status::Unavailable {
                 detail: format!("Could not load {}: {error}", path.display()),
-            }
-        })?;
+            })?;
 
         // SAFETY: these are the documented exports of openvr_api.dll. They are
         // copied into owned function pointers, and `_library` is kept alive in
@@ -789,6 +804,9 @@ impl Runtime {
             aim_trim: aim_trim(),
             trigger_down: None,
             layout: layout::receipt(),
+            tex_width: super::WIDTH,
+            tex_height: super::HEIGHT,
+            width_meters: PANEL_WIDTH_METERS,
             parent: None,
             offset: IDENTITY,
             home: None,
@@ -1075,8 +1093,8 @@ struct Pointer {
 
 impl Pointer {
     /// The hit in panel pixels, for placing the cursor layer.
-    fn pixels(&self) -> (f32, f32) {
-        (self.u * super::WIDTH as f32, self.v * super::HEIGHT as f32)
+    fn pixels(&self, width: f32, height: f32) -> (f32, f32) {
+        (self.u * width, self.v * height)
     }
 }
 
@@ -1345,8 +1363,16 @@ struct Session {
     /// with the left hand while the right trigger is held would read as a
     /// fresh press the moment the pointer switched hands.
     trigger_down: Option<u32>,
-    /// The panel's hit regions. Static, so it is resolved once.
+    /// The panel's hit regions, for the texture currently showing.
     layout: Layout,
+    /// Pixel size of the texture on screen, and the width it is drawn at.
+    ///
+    /// A portrait receipt is taller than it is wide. The long edge stays
+    /// [`PANEL_WIDTH_METERS`]; `width_meters` is the OpenVR width that produces
+    /// that, and the grab rectangle and the pointer both read these.
+    tex_width: u32,
+    tex_height: u32,
+    width_meters: f32,
     /// The device the panel is currently parented to, and its offset from that
     /// device. Kept so a drag can update the offset without losing the anchor.
     parent: Option<u32>,
@@ -1555,7 +1581,7 @@ impl Session {
             return;
         };
 
-        let (x, y) = pointer.pixels();
+        let (x, y) = pointer.pixels(self.tex_width as f32, self.tex_height as f32);
         let local = self.panel_local(x, y, CURSOR_OFFSET_Z);
         self.place_local(self.cursor, &translation(local[0], local[1], local[2]));
         self.set_layer_visible(Layer::Cursor, true);
@@ -1566,15 +1592,9 @@ impl Session {
         self.set_layer_visible(Layer::Focus, over);
         if over {
             let rect = self.layout.close;
-            let centre = self.panel_local(
-                rect.x + rect.w / 2.0,
-                rect.y + rect.h / 2.0,
-                FOCUS_OFFSET_Z,
-            );
-            self.place_local(
-                self.focus,
-                &translation(centre[0], centre[1], centre[2]),
-            );
+            let centre =
+                self.panel_local(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0, FOCUS_OFFSET_Z);
+            self.place_local(self.focus, &translation(centre[0], centre[1], centre[2]));
         }
     }
 
@@ -1600,9 +1620,9 @@ impl Session {
         let mut local = super::affine::pixels_to_local(
             x,
             y,
-            super::WIDTH as f32,
-            super::HEIGHT as f32,
-            PANEL_WIDTH_METERS,
+            self.tex_width as f32,
+            self.tex_height as f32,
+            self.width_meters,
         );
         local[2] = z;
         local
@@ -1717,7 +1737,7 @@ impl Session {
             return Frame::Idle;
         }
 
-        let (x, y) = pointer.pixels();
+        let (x, y) = pointer.pixels(self.tex_width as f32, self.tex_height as f32);
         log::debug!("panel click at ({x:.0}, {y:.0}) px resolved to {action:?}");
 
         // Any click means the user is engaging with this panel, so it stops
@@ -1759,20 +1779,10 @@ impl Session {
     /// Separate from [`Self::upload`] because a feedback redraw must not move
     /// the panel: calling this again would reset the anchor to the default hand
     /// position, which is what made the picture jump on every border change.
-    fn prepare(&mut self) -> Result<(), String> {
-        // 0.5 m wide makes a 16:9 panel about 0.28 m tall: roughly the size of
-        // a postcard held at arm's length, which is the scale a receipt wants.
-        // SAFETY: slot 21 is SetOverlayWidthInMeters(handle, float).
-        let sized = unsafe {
-            let set_width: unsafe extern "C" fn(u64, f32) -> i32 =
-                slot(self.overlay, overlay_index::SET_OVERLAY_WIDTH_IN_METERS);
-            set_width(self.handle, 0.5)
-        };
-        if sized != 0 {
-            return Err(format!(
-                "SetOverlayWidthInMeters failed with error {sized}."
-            ));
-        }
+    fn prepare(&mut self, width: u32, height: u32) -> Result<(), String> {
+        // Size first, then anchor. A portrait texture is narrower in metres so
+        // its long edge stays the same postcard scale as a landscape one.
+        self.adopt_size(width, height)?;
 
         // Hold the receipt in the left hand, falling back to the right, so it
         // reads like a printed photo. If neither controller is tracked the
@@ -1889,63 +1899,59 @@ impl Session {
         // SetOverlayTransformAbsolute(handle, ETrackingUniverseOrigin, HmdMatrix34_t*).
         unsafe {
             let set_transform: unsafe extern "C" fn(u64, i32, *const Matrix34) -> i32 =
-                slot(
-                    self.overlay,
-                    overlay_index::SET_OVERLAY_TRANSFORM_ABSOLUTE,
-                );
+                slot(self.overlay, overlay_index::SET_OVERLAY_TRANSFORM_ABSOLUTE);
             set_transform(handle, TRACKING_ORIGIN_STANDING, world)
         }
     }
 
     /// Decide where a new panel should be anchored.
-///
-/// Three cases, in priority order:
-///
-/// 1. **A remembered controller home wins.** If the user dragged the panel
-///    somewhere, or it was released onto a hand, that placement is theirs and a
-///    new screenshot must appear in the same spot rather than snapping back to
-///    the default pose.
-/// 2. **A tracked controller beats a remembered HMD fallback.** An HMD anchor is
-///    often not a choice: the first panel of a session can appear before SteamVR
-///    reports a controller. Pinning the receipt to the wearer's face forever
-///    because of that would be worse than the snap-back this fixes.
-/// 3. **Otherwise fall back**, preferring a controller and using the HMD only
-///    when nothing else is available.
-///
-/// Pure so the precedence can be tested without a headset: getting this wrong
-/// produces a panel that teleports on every screenshot, which is exactly the
-/// bug it exists to prevent.
-fn next_home(
-    remembered: Option<(u32, Matrix34)>,
-    controller: Option<u32>,
-    hand: Matrix34,
-    head: Matrix34,
-) -> (u32, Matrix34) {
-    match remembered {
-        Some((home, offset)) if home != HMD_DEVICE_INDEX => (home, offset),
-        Some((home, offset)) => match controller {
-            Some(index) => (index, hand),
-            None => (home, offset),
-        },
-        None => match controller {
-            Some(index) => (index, hand),
-            None => (HMD_DEVICE_INDEX, head),
-        },
+    ///
+    /// Three cases, in priority order:
+    ///
+    /// 1. **A remembered controller home wins.** If the user dragged the panel
+    ///    somewhere, or it was released onto a hand, that placement is theirs and a
+    ///    new screenshot must appear in the same spot rather than snapping back to
+    ///    the default pose.
+    /// 2. **A tracked controller beats a remembered HMD fallback.** An HMD anchor is
+    ///    often not a choice: the first panel of a session can appear before SteamVR
+    ///    reports a controller. Pinning the receipt to the wearer's face forever
+    ///    because of that would be worse than the snap-back this fixes.
+    /// 3. **Otherwise fall back**, preferring a controller and using the HMD only
+    ///    when nothing else is available.
+    ///
+    /// Pure so the precedence can be tested without a headset: getting this wrong
+    /// produces a panel that teleports on every screenshot, which is exactly the
+    /// bug it exists to prevent.
+    fn next_home(
+        remembered: Option<(u32, Matrix34)>,
+        controller: Option<u32>,
+        hand: Matrix34,
+        head: Matrix34,
+    ) -> (u32, Matrix34) {
+        match remembered {
+            Some((home, offset)) if home != HMD_DEVICE_INDEX => (home, offset),
+            Some((home, offset)) => match controller {
+                Some(index) => (index, hand),
+                None => (home, offset),
+            },
+            None => match controller {
+                Some(index) => (index, hand),
+                None => (HMD_DEVICE_INDEX, head),
+            },
+        }
     }
-}
 
-/// Parent one overlay handle to a tracked device.
+    /// Parent one overlay handle to a tracked device.
     ///
     /// Returns OpenVR's error code, or 0 on success.
     fn place(&self, handle: u64, device: u32, offset: &Matrix34) -> i32 {
         // SAFETY: slot 34 is
         // SetOverlayTransformTrackedDeviceRelative(handle, device, HmdMatrix34_t*).
         unsafe {
-            let set_transform: unsafe extern "C" fn(u64, u32, *const Matrix34) -> i32 =
-                slot(
-                    self.overlay,
-                    overlay_index::SET_OVERLAY_TRANSFORM_TRACKED_DEVICE_RELATIVE,
-                );
+            let set_transform: unsafe extern "C" fn(u64, u32, *const Matrix34) -> i32 = slot(
+                self.overlay,
+                overlay_index::SET_OVERLAY_TRANSFORM_TRACKED_DEVICE_RELATIVE,
+            );
             set_transform(handle, device, offset)
         }
     }
@@ -1982,7 +1988,8 @@ fn next_home(
                 // The border has its own state-driven opacity, so a fade scales
                 // it rather than taking it over.
                 set(self.border, alpha * self.feedback_alpha);
-            }            if self.cursor != 0 {
+            }
+            if self.cursor != 0 {
                 set(self.cursor, alpha * CURSOR_ALPHA);
             }
             if self.focus != 0 {
@@ -2094,7 +2101,7 @@ fn next_home(
         if self.border == 0 {
             return Ok(());
         }
-        let layer = super::panel::border_layer();
+        let layer = super::panel::border_layer(self.tex_width, self.tex_height);
         let bytes = to_overlay_bytes(&layer);
         // SAFETY: slot 60 is SetOverlayRaw on the border handle.
         let uploaded = unsafe {
@@ -2109,7 +2116,9 @@ fn next_home(
             )
         };
         if uploaded != 0 {
-            return Err(format!("SetOverlayRaw failed for the border with {uploaded}."));
+            return Err(format!(
+                "SetOverlayRaw failed for the border with {uploaded}."
+            ));
         }
         // Match the panel's size, and sort above it so the border is not hidden
         // behind the picture.
@@ -2117,7 +2126,7 @@ fn next_home(
         unsafe {
             let set_width: unsafe extern "C" fn(u64, f32) -> i32 =
                 slot(self.overlay, overlay_index::SET_OVERLAY_WIDTH_IN_METERS);
-            set_width(self.border, PANEL_WIDTH_METERS);
+            set_width(self.border, self.width_meters);
             let set_order: unsafe extern "C" fn(u64, u32) -> i32 =
                 slot(self.overlay, overlay_index::SET_OVERLAY_SORT_ORDER);
             set_order(self.border, 2);
@@ -2154,13 +2163,15 @@ fn next_home(
             )
         };
         if uploaded != 0 {
-            return Err(format!("SetOverlayRaw failed for the chrome with {uploaded}."));
+            return Err(format!(
+                "SetOverlayRaw failed for the chrome with {uploaded}."
+            ));
         }
         // Same size as the panel, sorted above it but below the pointer and the
         // border, so the dot and the state frame are never covered by text. It
         // has to be strictly above the panel: the panel's own order is 0, and a
         // tie would let the picture win the depth sort.
-        self.size_layer(self.chrome, PANEL_WIDTH_METERS, 1);
+        self.size_layer(self.chrome, self.width_meters, 1);
         // A republish replaces the pixels of a panel that is already on screen,
         // so it must not snap the chrome back to rest while the user is pointing
         // at it. Only the initial upload resets the ramp; here the current value
@@ -2187,7 +2198,10 @@ fn next_home(
         unsafe {
             let set_alpha: unsafe extern "C" fn(u64, f32) -> i32 =
                 slot(self.overlay, overlay_index::SET_OVERLAY_ALPHA);
-            set_alpha(self.chrome, self.chrome_alpha.value * self.lifecycle.alpha());
+            set_alpha(
+                self.chrome,
+                self.chrome_alpha.value * self.lifecycle.alpha(),
+            );
         }
     }
 
@@ -2207,7 +2221,8 @@ fn next_home(
         };
         self.chrome_alpha.aim(target);
         let before = self.chrome_alpha.value;
-        self.chrome_alpha.advance(FRAME_SECONDS, CHROME_FADE_SECONDS);
+        self.chrome_alpha
+            .advance(FRAME_SECONDS, CHROME_FADE_SECONDS);
         if (self.chrome_alpha.value - before).abs() > f32::EPSILON {
             self.apply_chrome_alpha();
         }
@@ -2225,12 +2240,7 @@ fn next_home(
         // SAFETY: slot 11 is
         // GetDeviceToAbsoluteTrackingPose(origin, predictedSeconds, poses, count).
         unsafe {
-            let get_poses: unsafe extern "C" fn(
-                i32,
-                f32,
-                *mut Pose,
-                u32,
-            ) -> () = slot(
+            let get_poses: unsafe extern "C" fn(i32, f32, *mut Pose, u32) -> () = slot(
                 self.system,
                 system_index::GET_DEVICE_TO_ABSOLUTE_TRACKING_POSE,
             );
@@ -2460,19 +2470,52 @@ fn next_home(
         Feedback::Grabbed
     }
 
+    /// Remember the texture size and push the matching width to the overlay.
+    ///
+    /// Does not move the panel. A new screenshot calls this from [`Self::prepare`]
+    /// before anchoring; a content update calls it alone so a portrait shot
+    /// replacing a landscape one changes shape without snapping back to the hand.
+    fn adopt_size(&mut self, width: u32, height: u32) -> Result<(), String> {
+        self.tex_width = width.max(1);
+        self.tex_height = height.max(1);
+        self.width_meters = panel_width_meters(self.tex_width, self.tex_height);
+        self.layout = layout::receipt_sized(self.tex_width, self.tex_height);
+        self.set_overlay_width(self.handle, self.width_meters)
+    }
+
+    /// SAFETY: the caller holds a live overlay table. Slot 21 is
+    /// SetOverlayWidthInMeters(handle, float).
+    fn set_overlay_width(&self, handle: u64, meters: f32) -> Result<(), String> {
+        if handle == 0 {
+            return Ok(());
+        }
+        let sized = unsafe {
+            let set_width: unsafe extern "C" fn(u64, f32) -> i32 =
+                slot(self.overlay, overlay_index::SET_OVERLAY_WIDTH_IN_METERS);
+            set_width(handle, meters)
+        };
+        if sized != 0 {
+            return Err(format!(
+                "SetOverlayWidthInMeters failed with error {sized}."
+            ));
+        }
+        Ok(())
+    }
+
     /// The rectangle a hand must be inside to grab the panel.
     ///
-    /// Derived from the panel's real size rather than a radius: it is 0.5 m
-    /// wide and 16:9, so half of each, plus a margin so the edges are easy to
-    /// catch. The depth tolerance is deliberately generous — the panel is drawn
-    /// *over* the hand, so depth cannot be judged by eye, and a tight slab
-    /// leaves the user probing back and forth to find the surface. Anything
+    /// Derived from the panel's real size rather than a radius: the long edge
+    /// is 0.5 m and the other follows the photo, plus a margin so the edges are
+    /// easy to catch. The depth tolerance is deliberately generous — the panel
+    /// is drawn *over* the hand, so depth cannot be judged by eye, and a tight
+    /// slab leaves the user probing back and forth to find the surface. Anything
     /// within a hand's span of the plane counts, and the visible border tells
     /// them when they are in range.
     fn bounds(&self) -> PanelBounds {
+        let height_meters = self.width_meters * self.tex_height as f32 / self.tex_width as f32;
         PanelBounds {
-            half_width: PANEL_WIDTH_METERS / 2.0,
-            half_height: PANEL_HEIGHT_METERS / 2.0,
+            half_width: self.width_meters / 2.0,
+            half_height: height_meters / 2.0,
             margin: 0.04,
             depth: 0.15,
         }
@@ -2527,8 +2570,10 @@ fn next_home(
         }
         // SAFETY: slot 17 is GetTrackedDeviceIndexForControllerRole(role).
         let index = unsafe {
-            let lookup: unsafe extern "C" fn(i32) -> u32 =
-                slot(self.system, system_index::GET_TRACKED_DEVICE_INDEX_FOR_CONTROLLER_ROLE);
+            let lookup: unsafe extern "C" fn(i32) -> u32 = slot(
+                self.system,
+                system_index::GET_TRACKED_DEVICE_INDEX_FOR_CONTROLLER_ROLE,
+            );
             lookup(role)
         };
         (index != TRACKED_DEVICE_INDEX_INVALID).then_some(index)
@@ -2790,7 +2835,7 @@ fn run(receiver: Receiver<Command>) {
                             if let Some(active) = session.as_mut() {
                                 // Same split as the `Show` arm: only the size
                                 // and the upload decide whether a panel appears.
-                                match active.prepare() {
+                                match active.prepare(shown.width, shown.height) {
                                     Ok(()) => {
                                         for (name, prepared) in [
                                             ("feedback border", active.prepare_border()),
@@ -2865,12 +2910,15 @@ fn run(receiver: Receiver<Command>) {
                     // decorations are best-effort, and folding them into this
                     // chain made a missing hover ring suppress the photograph
                     // while `pending` kept the loop polling at frame rate.
-                    match active.prepare() {
+                    match active.prepare(width, height) {
                         Ok(()) => {
                             for (name, prepared) in [
                                 ("feedback border", active.prepare_border()),
                                 ("pointer decorations", active.prepare_pointer()),
-                                ("chrome layer", active.prepare_chrome(width, height, &chrome)),
+                                (
+                                    "chrome layer",
+                                    active.prepare_chrome(width, height, &chrome),
+                                ),
                             ] {
                                 if let Err(detail) = prepared {
                                     log::warn!("{name} unavailable: {detail}");
@@ -2933,6 +2981,16 @@ fn run(receiver: Receiver<Command>) {
                 if showing {
                     let (width, height) = (shown.width, shown.height);
                     if let Some(active) = session.as_mut() {
+                        if active.tex_width != width || active.tex_height != height {
+                            // Same photo usually republishes at the same size.
+                            // A different aspect still has to resize the quad
+                            // and the border, without re-anchoring.
+                            if let Err(detail) = active.adopt_size(width, height) {
+                                set_status(Status::Failed { detail });
+                            } else if let Err(detail) = active.prepare_border() {
+                                log::warn!("feedback border unavailable: {detail}");
+                            }
+                        }
                         match active.upload(width, height, &shown.bytes) {
                             Ok(()) => {
                                 if let Err(detail) =
@@ -3164,6 +3222,16 @@ mod tests {
         assert!(!hide());
     }
 
+    #[test]
+    fn a_portrait_panel_keeps_its_long_edge_at_half_a_metre() {
+        assert!((panel_width_meters(1024, 576) - 0.5).abs() < 1e-4);
+        // 9:16: width shrinks so the 1024px edge, now vertical, is still 0.5 m.
+        let portrait = panel_width_meters(576, 1024);
+        let tall = portrait * 1024.0 / 576.0;
+        assert!((tall - 0.5).abs() < 1e-4, "portrait height was {tall}");
+        assert!(portrait < 0.5);
+    }
+
     /// The pointer must be handed to `Layout::hit` in UV, not pixels. This is
     /// the bug that made the close button inert: `hit` multiplies by the panel
     /// width itself, so a pixel value lands hundreds of pixels off-panel and
@@ -3175,7 +3243,7 @@ mod tests {
             u: 0.5,
             v: 0.5,
         };
-        let (x, y) = pointer.pixels();
+        let (x, y) = pointer.pixels(super::super::WIDTH as f32, super::super::HEIGHT as f32);
         assert!((x - super::super::WIDTH as f32 / 2.0).abs() < 1e-3);
         assert!((y - super::super::HEIGHT as f32 / 2.0).abs() < 1e-3);
 
@@ -3189,7 +3257,10 @@ mod tests {
         );
         assert_eq!(layout.hit(u, v), Some(Action::Dismiss));
         assert_eq!(
-            layout.hit(u * super::super::WIDTH as f32, v * super::super::HEIGHT as f32),
+            layout.hit(
+                u * super::super::WIDTH as f32,
+                v * super::super::HEIGHT as f32
+            ),
             None,
             "pixel coordinates must not be passed to Layout::hit"
         );
@@ -3234,7 +3305,12 @@ mod tests {
 
         // Nothing in reach: no pick, and no hint.
         assert_eq!(
-            pick_from_pinned(&bounds, &panel, None, [(3, translation(0.0, 0.0, 3.0), true)].into_iter()),
+            pick_from_pinned(
+                &bounds,
+                &panel,
+                None,
+                [(3, translation(0.0, 0.0, 3.0), true)].into_iter()
+            ),
             None
         );
 
@@ -3246,13 +3322,23 @@ mod tests {
 
         // Both gripping: the closer hand takes it.
         assert_eq!(
-            pick_from_pinned(&bounds, &panel, None, [(3, far, true), (4, near, true)].into_iter()),
+            pick_from_pinned(
+                &bounds,
+                &panel,
+                None,
+                [(3, far, true), (4, near, true)].into_iter()
+            ),
             Some(PinPick::Grab(4))
         );
 
         // A gripping hand beats a merely hovering one.
         assert_eq!(
-            pick_from_pinned(&bounds, &panel, None, [(3, near, false), (4, far, true)].into_iter()),
+            pick_from_pinned(
+                &bounds,
+                &panel,
+                None,
+                [(3, near, false), (4, far, true)].into_iter()
+            ),
             Some(PinPick::Grab(4))
         );
 
@@ -3264,7 +3350,12 @@ mod tests {
             "the pinning hand must release before it can re-take the panel"
         );
         assert_eq!(
-            pick_from_pinned(&bounds, &panel, Some(4), [(3, near, true), (4, near, true)].into_iter()),
+            pick_from_pinned(
+                &bounds,
+                &panel,
+                Some(4),
+                [(3, near, true), (4, near, true)].into_iter()
+            ),
             Some(PinPick::Grab(3)),
             "the other hand can still take it"
         );
@@ -3279,13 +3370,11 @@ mod tests {
             transient: true,
             ..Lifecycle::default()
         };
-        lifecycle.deadline =
-            Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        lifecycle.deadline = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
         assert!(lifecycle.tick_timeout(false), "unpinned it would expire");
 
         lifecycle.engage();
-        lifecycle.deadline =
-            Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        lifecycle.deadline = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
         assert!(!lifecycle.tick_timeout(false), "a pinned panel stays");
     }
 
@@ -3357,7 +3446,10 @@ mod tests {
             !can_point(5, parent, Some(5)),
             "a hand dragging the panel must not point"
         );
-        assert!(!can_point(HMD_DEVICE_INDEX, None, None), "the HMD must not point");
+        assert!(
+            !can_point(HMD_DEVICE_INDEX, None, None),
+            "the HMD must not point"
+        );
     }
 
     /// The hand transform must keep the panel's visible face towards the
@@ -3394,7 +3486,11 @@ mod tests {
         let mut lifecycle = Lifecycle::default();
         lifecycle.begin_fade_in();
         // Immediately after starting, it is still at the low end.
-        assert!(lifecycle.alpha() < 0.1, "alpha jumped: {}", lifecycle.alpha());
+        assert!(
+            lifecycle.alpha() < 0.1,
+            "alpha jumped: {}",
+            lifecycle.alpha()
+        );
 
         // The interpolation is linear in progress, so half way through the ramp
         // the alpha is half way between the endpoints.
@@ -3451,14 +3547,15 @@ mod tests {
 
         // A panel the user asked for never expires, however long it is up.
         lifecycle.transient = false;
-        lifecycle.deadline =
-            Some(std::time::Instant::now() - std::time::Duration::from_secs(60));
-        assert!(!lifecycle.tick_timeout(false), "a manual panel must not time out");
+        lifecycle.deadline = Some(std::time::Instant::now() - std::time::Duration::from_secs(60));
+        assert!(
+            !lifecycle.tick_timeout(false),
+            "a manual panel must not time out"
+        );
 
         // A transient one does, once its deadline passes.
         lifecycle.transient = true;
-        lifecycle.deadline =
-            Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        lifecycle.deadline = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
         assert!(
             lifecycle.tick_timeout(false),
             "an ignored transient panel should go"
@@ -3466,9 +3563,11 @@ mod tests {
 
         // ...but not if it has been clicked.
         lifecycle.engage();
-        lifecycle.deadline =
-            Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
-        assert!(!lifecycle.tick_timeout(false), "a clicked panel must not time out");
+        lifecycle.deadline = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        assert!(
+            !lifecycle.tick_timeout(false),
+            "a clicked panel must not time out"
+        );
     }
 
     /// Pointing at the panel or holding it pushes the deadline out, so it cannot
@@ -3480,8 +3579,7 @@ mod tests {
             fade: Fade::Shown,
             ..Lifecycle::default()
         };
-        lifecycle.deadline =
-            Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        lifecycle.deadline = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
 
         assert!(
             !lifecycle.tick_timeout(true),
@@ -3527,7 +3625,8 @@ mod tests {
     /// over: a receipt welded to the face is worse than a snap-back.
     #[test]
     fn a_controller_takes_over_from_a_head_fallback() {
-        let (device, offset) = Session::next_home(Some((HMD_DEVICE_INDEX, HEAD)), Some(4), HAND, HEAD);
+        let (device, offset) =
+            Session::next_home(Some((HMD_DEVICE_INDEX, HEAD)), Some(4), HAND, HEAD);
         assert_eq!(device, 4);
         assert_eq!(offset, HAND);
     }
