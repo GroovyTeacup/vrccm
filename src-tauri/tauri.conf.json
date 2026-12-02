@@ -19,6 +19,13 @@
       }
     }
   },
+  "plugins": {
+    "deep-link": {
+      "desktop": {
+        "schemes": ["vrccm"]
+      }
+    }
+  },
   "bundle": {
     "active": true,
     "targets": ["nsis"],

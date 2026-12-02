@@ -6,6 +6,7 @@ mod devbridge;
 mod import;
 mod logging;
 mod pictures;
+mod protocol;
 mod query;
 mod settings;
 mod thumbs;
@@ -97,9 +98,14 @@ pub fn run() {
         // Registered first: a second launch must hand off to this instance
         // before any other plugin initializes, so two watchers never share the
         // same SQLite file.
-        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
-            let _ = tray::show(app);
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            // A vrccm:// link is carried out by the deep-link listener. Focusing
+            // the window on top of that would surface the app for every add.
+            if !protocol::argv_requests_protocol(&argv) {
+                let _ = tray::show(app);
+            }
         }))
+        .plugin(tauri_plugin_deep_link::init())
         .plugin(logging::plugin(&identifier))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_drag::init())
@@ -122,9 +128,13 @@ pub fn run() {
             }
             let thumb_queue = {
                 let handle = app.handle().clone();
-                thumbs::ThumbQueue::start(db_path.clone(), picture_thumbs_dir.clone(), move |hits| {
-                    let _ = handle.emit("picture-thumbs", hits);
-                })
+                thumbs::ThumbQueue::start(
+                    db_path.clone(),
+                    picture_thumbs_dir.clone(),
+                    move |hits| {
+                        let _ = handle.emit("picture-thumbs", hits);
+                    },
+                )
             };
             let config_path = dir.join("config.json");
             let (config, config_load_error) = match settings::load(&config_path) {
@@ -179,6 +189,7 @@ pub fn run() {
             devbridge::spawn(app.handle().clone());
             vr::openvr::spawn();
             spawn_panel_actions(app.handle().clone());
+            protocol::install(app.handle());
             if let Err(error) = tray::init(app.handle()) {
                 log::error!("tray could not be initialised: {error}");
                 return Err(error.into());
@@ -229,18 +240,18 @@ pub fn run() {
             commands::pictures_search,
             commands::pictures_months,
             commands::picture_set_favorite,
-                commands::pictures_count,
-                commands::thumbs_request,
-                commands::thumbs_invalidate,
-                commands::thumbs_backfill,
-                commands::thumbs_stats,
-                commands::picture_strip_metadata,
-                commands::picture_upload,
-                commands::own_user_id,
-                commands::auth_login,
-                commands::auth_two_factor,
-                commands::auth_account,
-                commands::auth_logout,
+            commands::pictures_count,
+            commands::thumbs_request,
+            commands::thumbs_invalidate,
+            commands::thumbs_backfill,
+            commands::thumbs_stats,
+            commands::picture_strip_metadata,
+            commands::picture_upload,
+            commands::own_user_id,
+            commands::auth_login,
+            commands::auth_two_factor,
+            commands::auth_account,
+            commands::auth_logout,
             commands::pictures_reindex,
             commands::pictures_reindex_if_empty,
             commands::presence_get,
