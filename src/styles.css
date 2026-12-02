@@ -1695,6 +1695,26 @@ button:is(.author-link, .card-author, .row-author, .world-pictures-link, .pictur
   overflow-wrap: break-word;
 }
 
+/* Pinned: the drawer stops being an overlay and becomes a real column, so the
+   library reflows beside it instead of being covered. */
+.workspace.pinned {
+  grid-template-columns: 220px minmax(0, 1fr) minmax(0, 380px);
+}
+
+.workspace.pinned .drawer,
+.drawer.pinned {
+  position: relative;
+  inset: auto;
+  width: 100%;
+  z-index: 1;
+  box-shadow: none;
+  animation: none;
+}
+
+.workspace.pinned .drawer.closing {
+  animation: none;
+}
+
 .world-pictures {
   display: flex;
   flex-direction: column;

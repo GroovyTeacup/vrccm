@@ -97,6 +97,7 @@ export function WorldsView({
   const [selected, setSelected] = useState<World | null>(null);
   const [closing, setClosing] = useState(false);
   const [drawerKey, setDrawerKey] = useState(0);
+  const [drawerPinned, setDrawerPinned] = useState(false);
   const selectedRef = useRef<World | null>(null);
   const closingRef = useRef(false);
   selectedRef.current = selected;
@@ -1031,7 +1032,7 @@ export function WorldsView({
   }, [active, layout, selectedId, worlds, virtualizer, selection]);
 
   return (
-    <div className="workspace">
+    <div className={drawerPinned && selected ? "workspace pinned" : "workspace"}>
       <aside className="tag-rail" aria-label="Filters">
         {presence ? (
           <PresenceCard
@@ -1398,6 +1399,8 @@ export function WorldsView({
           onOpenPicture={onOpenPicture}
           onOpenWorldGallery={onOpenWorldGallery}
           closing={closing}
+          pinned={drawerPinned}
+          onTogglePinned={() => setDrawerPinned((value) => !value)}
           onExited={() => {
             if (!closingRef.current) {
               return;
