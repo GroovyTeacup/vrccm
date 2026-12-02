@@ -140,7 +140,7 @@ pub fn init(connection: &Connection) -> Result<(), String> {
         // column, so a lower stamp replays migrations against columns that
         // exist and fails on the first non-idempotent `ALTER TABLE ... ADD`.
         connection
-            .pragma_update(None, "user_version", 12_i64)
+            .pragma_update(None, "user_version", 14_i64)
             .map_err(|error| error.to_string())?;
     } else if version < 2 {
         connection
@@ -416,6 +416,53 @@ pub fn init(connection: &Connection) -> Result<(), String> {
         }
         connection
             .pragma_update(None, "user_version", 12_i64)
+            .map_err(|error| error.to_string())?;
+    }
+    if version != 0 && version < 13 {
+        // The thumbnail pipeline caches a small JPEG per picture. `thumb_file`
+        // is NULL when decoding failed, and `error` says why; a row
+        // is only valid while its size and mtime match the `pictures` row, so a
+        // replaced file is regenerated without any hashing.
+        connection
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS picture_thumbs (
+                    path TEXT PRIMARY KEY,
+                    file_size INTEGER NOT NULL,
+                    modified_at INTEGER NOT NULL,
+                    thumb_file TEXT,
+                    color INTEGER,
+                    error TEXT,
+                    created_at TEXT NOT NULL
+                );",
+            )
+            .map_err(|error| error.to_string())?;
+        connection
+            .pragma_update(None, "user_version", 13_i64)
+            .map_err(|error| error.to_string())?;
+    }
+    if version != 0 && version < 14 {
+        // The average-colour placeholder was removed: the grid paints the tile
+        // when it lands and a flat block before that, so the column is dead
+        // weight. SQLite cannot drop a column in place on every version this
+        // ships against, so the table is rebuilt and the rows copied across.
+        connection
+            .execute_batch(
+                "CREATE TABLE picture_thumbs_new (
+                    path TEXT PRIMARY KEY,
+                    file_size INTEGER NOT NULL,
+                    modified_at INTEGER NOT NULL,
+                    thumb_file TEXT,
+                    error TEXT,
+                    created_at TEXT NOT NULL
+                );
+                INSERT INTO picture_thumbs_new (path, file_size, modified_at, thumb_file, error, created_at)
+                    SELECT path, file_size, modified_at, thumb_file, error, created_at FROM picture_thumbs;
+                DROP TABLE picture_thumbs;
+                ALTER TABLE picture_thumbs_new RENAME TO picture_thumbs;",
+            )
+            .map_err(|error| error.to_string())?;
+        connection
+            .pragma_update(None, "user_version", 14_i64)
             .map_err(|error| error.to_string())?;
     }
     Ok(())
@@ -1711,11 +1758,102 @@ mod tests {
     #[test]
     fn init_is_safe_to_run_twice() {
         let connection = open_memory().unwrap();
+        // A fresh database is stamped at the schema it was created from. A
+        // second init must not try to rebuild tables that already have that shape.
+        let version: i64 = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 14);
         init(&connection).unwrap();
         let version: i64 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 12);
+        assert_eq!(version, 14);
+    }
+
+    #[test]
+    fn a_version_twelve_database_gains_the_picture_thumbs_table() {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        // The shape a v12 install left behind: no thumbnail table at all.
+        connection
+            .execute_batch(
+                "CREATE TABLE pictures (
+                    path TEXT PRIMARY KEY, file_name TEXT NOT NULL,
+                    file_size INTEGER NOT NULL, modified_at INTEGER NOT NULL,
+                    taken_at TEXT, width INTEGER, height INTEGER,
+                    world_id TEXT NOT NULL DEFAULT '', world_name TEXT NOT NULL DEFAULT '',
+                    author_id TEXT NOT NULL DEFAULT '', author_name TEXT NOT NULL DEFAULT '',
+                    instance_id TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '',
+                    players TEXT NOT NULL DEFAULT '[]', search_text TEXT NOT NULL DEFAULT '',
+                    indexed_at TEXT NOT NULL
+                );
+                PRAGMA user_version = 12;",
+            )
+            .unwrap();
+
+        init(&connection).unwrap();
+
+        let version: i64 = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 14);
+        // The table is usable, and a second run is a no-op.
+        let columns: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('picture_thumbs')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(columns, 6);
+        init(&connection).unwrap();
+    }
+
+    #[test]
+    fn a_version_thirteen_database_loses_the_colour_column_and_keeps_its_rows() {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        // The shape a v13 install left behind: the table still has `color`.
+        connection
+            .execute_batch(
+                "CREATE TABLE picture_thumbs (
+                    path TEXT PRIMARY KEY,
+                    file_size INTEGER NOT NULL,
+                    modified_at INTEGER NOT NULL,
+                    thumb_file TEXT,
+                    color INTEGER,
+                    error TEXT,
+                    created_at TEXT NOT NULL
+                );
+                INSERT INTO picture_thumbs (path, file_size, modified_at, thumb_file, color, error, created_at)
+                    VALUES ('a.png', 10, 20, 'C:/tiles/a.jpg', 0x123456, NULL, '');
+                PRAGMA user_version = 13;",
+            )
+            .unwrap();
+
+        init(&connection).unwrap();
+
+        let version: i64 = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 14);
+        // `color` is gone, and the row survived with its tile intact.
+        let has_color: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('picture_thumbs') WHERE name = 'color'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(has_color, 0);
+        let (path, thumb): (String, Option<String>) = connection
+            .query_row(
+                "SELECT path, thumb_file FROM picture_thumbs",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(path, "a.png");
+        assert_eq!(thumb.as_deref(), Some("C:/tiles/a.jpg"));
     }
 
     #[test]
@@ -1767,7 +1905,7 @@ mod tests {
         let version: i64 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 12);
+        assert_eq!(version, 14);
         // The existing visit survives with an unknown duration and a log
         // origin, which is the only way it could have been recorded.
         let (duration, source): (Option<i64>, String) = connection

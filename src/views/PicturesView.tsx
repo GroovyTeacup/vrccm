@@ -1,11 +1,11 @@
-import { convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type RefObject } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode, type RefObject } from "react";
 
-import { picturesCount, picturesGet, picturesMonths, picturesReindex, picturesReindexIfEmpty, picturesSearch, worldGet } from "../api";
-import { PictureViewer } from "../components/PictureViewer";
+import { picturesCount, picturesGet, picturesMonths, picturesReindex, picturesReindexIfEmpty, picturesSearch, worldGet } from "../api";import { PictureViewer } from "../components/PictureViewer";
+import { TileLetter } from "../components/TileLetter";
 import { pageScrollKey } from "../keyboardScroll";
+import { reportThumbError, requestThumbs, seedThumbs, thumbSrc, useThumb } from "../thumbStore";
 import type { IndexProgress, MonthCount, Picture, PictureDetail, PictureSort } from "../types";
 
 const CARD_SIZE_MIN = 160;
@@ -14,6 +14,10 @@ const CARD_SIZE_DEFAULT = 320;
 const GALLERY_GAP = 10;
 const GALLERY_PAD = 10;
 const MONTH_HEADER_HEIGHT = 34;
+/** Coalesce the viewport into one request while the grid settles. */
+const THUMB_REQUEST_DEBOUNCE = 80;
+/** Pixels per millisecond. Above this the grid is flinging and only paints blocks. */
+const THUMB_FLING_VELOCITY = 2.5;
 let checkedEmptyLibrary = false;
 
 const MONTH_LABELS = [
@@ -327,6 +331,9 @@ export function PicturesView({
             setFreshPaths(arrived);
           }
           setPictures(rows);
+          // The rows carry their cached tiles, so seeding here means a warm
+          // library paints without a thumbs round trip.
+          seedThumbs(rows);
           setError(null);
         }
       })
@@ -489,7 +496,12 @@ export function PicturesView({
     }
     setOpenPath(null);
     window.requestAnimationFrame(() => {
-      document.querySelector<HTMLElement>(`[data-picture-path="${CSS.escape(path)}"]`)?.focus();
+      // preventScroll: the row is already on screen, and the default scroll
+      // walks a transformed virtual row. That aborts every tile still loading
+      // and, in the webview, can stall the window.
+      document
+        .querySelector<HTMLElement>(`[data-picture-path="${CSS.escape(path)}"]`)
+        ?.focus({ preventScroll: true });
     });
   }
 
@@ -906,6 +918,72 @@ function PictureGrid({
     onVisibleMonth?.(visibleMonth);
   }, [visibleMonth, onVisibleMonth]);
 
+  // Scroll velocity, so a fling paints colour blocks instead of queueing tiles
+  // for rows the user is already past.
+  const scrollState = useRef({ top: 0, at: 0, velocity: 0 });
+  useEffect(() => {
+    const node = scrollRef.current;
+    if (!node) {
+      return;
+    }
+    scrollState.current = { top: node.scrollTop, at: performance.now(), velocity: 0 };
+    const onScroll = () => {
+      const now = performance.now();
+      const state = scrollState.current;
+      const dt = Math.max(1, now - state.at);
+      const moved = Math.abs(node.scrollTop - state.top);
+      // Smoothed, because a single wheel notch should not read as a fling.
+      state.velocity = state.velocity * 0.6 + (moved / dt) * 0.4;
+      state.top = node.scrollTop;
+      state.at = now;
+    };
+    node.addEventListener("scroll", onScroll, { passive: true });
+    return () => node.removeEventListener("scroll", onScroll);
+  }, [scrollRef]);
+
+  // The paths that are on screen plus about one screen of margin. Joined into a
+  // string so the request effect only reruns when the set actually changes,
+  // not on every render the virtualizer produces.
+  const requestKey = useMemo(() => {
+    if (virtualItems.length === 0) {
+      return "";
+    }
+    // `virtualItems` already spans the viewport plus the virtualizer's own
+    // overscan, so its length is a cheap stand-in for one screen of rows.
+    const margin = Math.max(1, virtualItems.length);
+    const first = Math.max(0, virtualItems[0].index - margin);
+    const last = Math.min(items.length - 1, virtualItems[virtualItems.length - 1].index + margin);
+    const paths: string[] = [];
+    for (let index = first; index <= last; index += 1) {
+      const item = items[index];
+      if (item?.kind === "row") {
+        for (const picture of item.pictures) {
+          paths.push(picture.path);
+        }
+      }
+    }
+    const key = paths.join("\n");
+    return key;
+  }, [items, virtualItems]);
+
+  useEffect(() => {
+    if (!requestKey) {
+      return;
+    }
+    let handle = 0;
+    const send = () => {
+      const state = scrollState.current;
+      const settled = performance.now() - state.at > 120;
+      if (!settled && state.velocity > THUMB_FLING_VELOCITY) {
+        handle = window.setTimeout(send, 120);
+        return;
+      }
+      requestThumbs(requestKey.split("\n"));
+    };
+    handle = window.setTimeout(send, THUMB_REQUEST_DEBOUNCE);
+    return () => window.clearTimeout(handle);
+  }, [requestKey]);
+
   if (width <= 0) {
     return null;
   }
@@ -972,14 +1050,51 @@ const PictureCard = memo(function PictureCard({
   last: boolean;
   onOpen: (path: string) => void;
 }) {
-  const [failed, setFailed] = useState(false);
   const [ready, setReady] = useState(!fade);
+  const { thumb, failed, version } = useThumb(picture.path, picture.thumb);
   const title = picture.worldName || picture.fileName;
   const letter = (title || "?").slice(0, 1).toUpperCase();
+  // A new picture with no tile yet fades in as its placeholder; waiting for a
+  // tile would leave it invisible until the worker got to it.
+  useEffect(() => {
+    if (fade && !thumb && !failed) {
+      setReady(true);
+    }
+  }, [fade, thumb, failed]);
   const motion = !fade ? "card picture-card" : ready ? "card picture-card enter" : "card picture-card pending";
   const className = `${motion}${selected ? " selected" : ""}${last ? " last" : ""}`;
   function reveal() {
     setReady(true);
+  }
+  let media: ReactNode;
+  if (failed) {
+    media = <TileLetter letter={letter} failed fill />;
+  } else if (thumb) {
+    media = (
+      <img
+        className="thumb fill"
+        alt=""
+        src={thumbSrc(thumb, version)}
+        loading="lazy"
+        decoding="async"
+        ref={
+          fade
+            ? (image) => {
+                if (image?.complete && image.naturalWidth > 0) {
+                  reveal();
+                }
+              }
+            : undefined
+        }
+        onLoad={reveal}
+        onError={(event) => {
+          reportThumbError(picture.path, event.currentTarget);
+          reveal();
+        }}
+      />
+    );
+  } else {
+    media = <TileLetter letter={letter} failed={false} fill />;
   }
   return (
     <article className={className} style={{ width }}>
@@ -989,31 +1104,7 @@ const PictureCard = memo(function PictureCard({
         data-picture-path={picture.path}
         onClick={() => onOpen(picture.path)}
       >
-        {failed ? (
-          <div className="thumb fill placeholder">{letter}</div>
-        ) : (
-          <img
-            className="thumb fill"
-            alt=""
-            src={convertFileSrc(picture.path)}
-            loading="lazy"
-            decoding="async"
-            ref={
-              fade
-                ? (image) => {
-                    if (image?.complete && image.naturalWidth > 0) {
-                      reveal();
-                    }
-                  }
-                : undefined
-            }
-            onLoad={reveal}
-            onError={() => {
-              setFailed(true);
-              reveal();
-            }}
-          />
-        )}
+        {media}
         <span className="card-caption picture-caption">
           <span className="card-name">{title}</span>
           <span className="card-sub">

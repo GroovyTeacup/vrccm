@@ -905,6 +905,85 @@ pub fn pictures_count(state: State<AppState>) -> Result<i64, String> {
     picture_count(&state)
 }
 
+/// Cached tiles for these paths, and the misses handed to the queue.
+///
+/// Answers synchronously with whatever is already on disk, so the grid can
+/// paint a scroll position without waiting. The misses become the new visible
+/// list, which is also how the previous list is cancelled: the grid only ever
+/// asks for what it currently has on screen.
+///
+/// `replace` is false for surfaces that are not the grid (the viewer's hero and
+/// its neighbours). Those add to the queue instead of replacing it, because a
+/// grid request is the only thing that ever cancels stale viewport work.
+#[tauri::command]
+pub fn thumbs_request(
+    state: State<AppState>,
+    paths: Vec<String>,
+    replace: Option<bool>,
+) -> Result<Vec<crate::thumbs::ThumbHit>, String> {
+    let replace = replace.unwrap_or(true);
+    let (hits, jobs) = {
+        let connection = lock_db(&state)?;
+        let hits = crate::thumbs::cached_hits(&connection, &paths)?;
+        let jobs = crate::thumbs::pending_jobs(&connection, &paths)?;
+        (hits, jobs)
+    };
+    if replace {
+        // Replacing the list is the cancellation: whatever the grid no longer
+        // has on screen is simply no longer pending.
+        state.thumb_queue.request(jobs);
+    } else {
+        state.thumb_queue.request_extras(jobs);
+    }
+    Ok(hits)
+}
+
+/// Drop a tile the grid could not load, and either render it again or give up.
+///
+/// The first failure deletes the row and the file and queues the picture, so a
+/// stale path does not stay settled. The second failure in a session writes an
+/// error row instead, which the queue treats as finished.
+#[tauri::command]
+pub fn thumbs_invalidate(state: State<AppState>, path: String, settle: bool) -> Result<(), String> {
+    let (job, files) = {
+        let connection = lock_db(&state)?;
+        let job = crate::thumbs::job_for(&connection, &path)?;
+        let files = crate::thumbs::forget(&connection, &[path])?;
+        if settle {
+            if let Some(job) = &job {
+                crate::thumbs::record_load_failure(
+                    &connection,
+                    job,
+                    "The tile could not be loaded.",
+                )?;
+            }
+        }
+        (job, files)
+    };
+    for file in files {
+        let _ = std::fs::remove_file(file);
+    }
+    if !settle {
+        if let Some(job) = job {
+            state.thumb_queue.request_extras(vec![job]);
+        }
+    }
+    Ok(())
+}
+
+/// Let the UI pause the idle fill, for example while the viewer is open.
+#[tauri::command]
+pub fn thumbs_backfill(state: State<AppState>, enabled: bool) -> Result<(), String> {
+    state.thumb_queue.set_backfill(enabled);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn thumbs_stats(state: State<AppState>) -> Result<crate::thumbs::ThumbStats, String> {
+    let connection = lock_db(&state)?;
+    crate::thumbs::stats(&connection)
+}
+
 /// Remove VRChat's metadata from a screenshot's PNG, then re-index that one file.
 ///
 /// The re-index matters: the cached world, author and players in the database

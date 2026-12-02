@@ -8,7 +8,9 @@ mod logging;
 mod pictures;
 mod query;
 mod settings;
+mod thumbs;
 mod tray;
+
 mod vrcx;
 mod watcher;
 mod worlds;
@@ -20,13 +22,18 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
 
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 #[cfg(feature = "vr")]
 use tauri::AppHandle;
 
 pub struct AppState {
     pub db: Mutex<rusqlite::Connection>,
     pub thumbs_dir: PathBuf,
+    /// Where the picture tiles live, beside the database. Separate from
+    /// `thumbs_dir`, which holds world thumbnails downloaded from VRChat.
+    pub picture_thumbs_dir: PathBuf,
+    /// The thumbnail work list, shared by the worker threads and the commands.
+    pub thumb_queue: std::sync::Arc<thumbs::ThumbQueue>,
     pub config_path: PathBuf,
     pub config: Mutex<settings::Config>,
     pub config_load_error: Mutex<Option<String>>,
@@ -108,6 +115,21 @@ pub fn run() {
             std::fs::create_dir_all(&thumbs_dir)?;
             let db_path = dir.join("vrccm.db");
             let conn = db::open(&db_path)?;
+            let picture_thumbs_dir = dir.join("picture-thumbs");
+            std::fs::create_dir_all(&picture_thumbs_dir)?;
+            // Cheap, and it keeps the tile count honest after a folder was
+            // removed from the settings or files were deleted outside the app.
+            match thumbs::sweep(&conn, &picture_thumbs_dir) {
+                Ok(0) => {}
+                Ok(dropped) => log::info!("dropped {dropped} stale picture tile rows"),
+                Err(error) => log::warn!("could not sweep picture tiles: {error}"),
+            }
+            let thumb_queue = {
+                let handle = app.handle().clone();
+                thumbs::ThumbQueue::start(db_path.clone(), picture_thumbs_dir.clone(), move |hits| {
+                    let _ = handle.emit("picture-thumbs", hits);
+                })
+            };
             let config_path = dir.join("config.json");
             let (config, config_load_error) = match settings::load(&config_path) {
                 Ok(config) => (config, None),
@@ -118,6 +140,11 @@ pub fn run() {
             };
             let client = api::VrchatClient::new()?;
             let scope = app.asset_protocol_scope();
+            // Tiles are served to the webview through the same asset protocol as
+            // the originals, so their folder has to be in the scope too.
+            if let Err(error) = scope.allow_directory(&picture_thumbs_dir, true) {
+                log::warn!("could not allow the picture tile folder: {error}");
+            }
             for folder in &config.picture_folders {
                 if let Err(error) = scope.allow_directory(folder, true) {
                     log::warn!("could not allow picture folder {folder}: {error}");
@@ -126,6 +153,8 @@ pub fn run() {
             app.manage(AppState {
                 db: Mutex::new(conn),
                 thumbs_dir,
+                picture_thumbs_dir,
+                thumb_queue: thumb_queue.clone(),
                 config_path,
                 config: Mutex::new(config),
                 config_load_error: Mutex::new(config_load_error),
@@ -144,6 +173,10 @@ pub fn run() {
                 if let Err(error) = commands::index_pictures_startup(&handle, &state).await {
                     log::error!("startup picture index failed: {error}");
                 }
+                // Only once the index has run: until then there is no list of
+                // pictures to fill in, and the grid's own requests already take
+                // priority over the idle pass.
+                state.thumb_queue.set_backfill(true);
             });
             watcher::spawn(app.handle().clone());
             #[cfg(feature = "devbridge")]
@@ -201,6 +234,10 @@ pub fn run() {
             commands::pictures_search,
             commands::pictures_months,
                 commands::pictures_count,
+                commands::thumbs_request,
+                commands::thumbs_invalidate,
+                commands::thumbs_backfill,
+                commands::thumbs_stats,
                 commands::picture_strip_metadata,
                 commands::picture_upload,
                 commands::own_user_id,

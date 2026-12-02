@@ -1588,6 +1588,24 @@ button:is(.author-link, .card-author, .row-author, .world-pictures-link, .pictur
   font-weight: 700;
 }
 
+.thumb.placeholder.waiting {
+  animation: thumb-wait 1.4s ease-in-out infinite;
+}
+
+.thumb.placeholder.failed {
+  opacity: 0.4;
+}
+
+@keyframes thumb-wait {
+  0%,
+  100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 0.9;
+  }
+}
+
 .plats {
   display: flex;
   flex-direction: column;
@@ -1647,6 +1665,11 @@ button:is(.author-link, .card-author, .row-author, .world-pictures-link, .pictur
   .picture-card.pending {
     opacity: 1;
   }
+
+  .thumb.placeholder.waiting {
+    animation: none;
+    opacity: 0.7;
+  }
 }
 
 .drawer h2,
@@ -1658,6 +1681,18 @@ button:is(.author-link, .card-author, .row-author, .world-pictures-link, .pictur
 
 .drawer-hero h2 {
   margin-top: 10px;
+}
+
+.drawer-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.drawer-heading h2 {
+  min-width: 0;
+  overflow-wrap: break-word;
 }
 
 .world-pictures {
@@ -2306,6 +2341,8 @@ button.chip {
 }
 
 .picture-hero {
+  position: relative;
+  z-index: 1;
   display: block;
   width: 100%;
   height: auto;
@@ -2313,6 +2350,17 @@ button.chip {
   object-fit: contain;
   /* Signals that the picture can be dragged out into another app. */
   cursor: grab;
+}
+
+/* The cached tile under the original, so opening a picture is never a blank
+   frame while the full-size file decodes. */
+.picture-hero-standin {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
 }
 
 .picture-hero:active {
@@ -2431,6 +2479,12 @@ button.chip {
   pointer-events: none;
 }
 
+.nearby-fallback.placeholder {
+  display: grid;
+  place-items: center;
+  font-size: 14px;
+}
+
 .picture-fallback {
   display: grid;
   place-items: center;
@@ -2485,12 +2539,12 @@ button.chip {
   overflow-wrap: break-word;
 }
 
-.picture-dock {
+.dock-button {
   flex: 0 0 auto;
   padding: 0 12px;
 }
 
-.picture-dock.on {
+.dock-button.on {
   border-color: var(--accent);
   color: var(--accent);
 }

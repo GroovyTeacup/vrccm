@@ -18,6 +18,13 @@ flate2 = "1"
 # Optional: the VR overlay renderer. Off by default so a plain `cargo check`
 # never needs the OpenVR C++ build.
 fontdue = { version = "0.9", optional = true }
+# Decodes the originals for the thumbnail pipeline. Default features are off and
+# only the formats VRChat and VRCX can produce are enabled, so no stray image
+# codec (and no `rayon`-style dependency) comes along for the ride.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff"] }
+# SIMD downscaling for the same pipeline: the `image` crate's own resize is
+# noticeably slower on the 4K screenshots that dominate a VRChat folder.
+fast_image_resize = "6"
 # Loads openvr_api.dll at runtime instead of linking OpenVR's C++ headers. This
 # is deliberate: it keeps CMake out of the build, and it means a machine without
 # SteamVR installed gets a clean "unavailable" rather than a link error. The
@@ -52,3 +59,16 @@ devbridge = ["dep:tiny_http"]
 # Renders the SteamVR overlay panel and submits it to OpenVR. The OpenVR runtime
 # is loaded dynamically at runtime, so this feature adds no C++ build step.
 vr = ["dep:fontdue", "dep:tiny-skia", "dep:libloading"]
+
+# A dev-profile `npx tauri dev` build was measured at 605 ms per screenshot
+# against 25 ms in release. Dependencies alone were not enough: with only
+# `[profile.dev.package."*"]` set, the same benchmark still took 337 ms, because
+# the decode loop, the downscale wrapper and the JPEG encode all live in this
+# crate. Optimising the crate itself is what makes a dev build usable against a
+# 17k-picture library; debug symbols stay on, so stepping through code is
+# unaffected.
+[profile.dev]
+opt-level = 2
+
+[profile.dev.package."*"]
+opt-level = 3

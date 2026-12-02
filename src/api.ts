@@ -31,6 +31,8 @@ import type {
   OverlayStatus,
   Capabilities,
   RefreshReport,
+  ThumbHit,
+  ThumbStats,
 } from "./types";
 
 export function worldsSearch(query: SearchArgs): Promise<World[]> {
@@ -228,6 +230,37 @@ export function dragFile(path: string): Promise<void> {
 
 export function picturesReindex(): Promise<IndexReport> {
   return invoke("pictures_reindex");
+}
+
+/**
+ * Cached tiles for the given pictures; misses are queued for rendering.
+ *
+ * `replace` marks the caller as the owner of the viewport (the gallery). Its
+ * request replaces the pending viewport work, which is how scrolling cancels
+ * jobs for rows the user has left behind. Other surfaces (the viewer's hero and
+ * neighbours, a world's strip) pass `false` so they add to the queue instead of
+ * cancelling a screenful of cards that nothing will ask about again.
+ */
+export function thumbsRequest(paths: string[], replace = true): Promise<ThumbHit[]> {
+  return invoke("thumbs_request", { paths, replace });
+}
+
+/**
+ * Drop a tile the grid could not load.
+ *
+ * `settle` writes a permanent error instead of rendering the picture again.
+ */
+export function thumbsInvalidate(path: string, settle: boolean): Promise<void> {
+  return invoke("thumbs_invalidate", { path, settle });
+}
+
+/** Pause or resume slow background tile rendering, e.g. while the viewer is open. */
+export function thumbsBackfill(enabled: boolean): Promise<void> {
+  return invoke("thumbs_backfill", { enabled });
+}
+
+export function thumbsStats(): Promise<ThumbStats> {
+  return invoke("thumbs_stats");
 }
 
 export function picturesReindexIfEmpty(): Promise<IndexReport> {

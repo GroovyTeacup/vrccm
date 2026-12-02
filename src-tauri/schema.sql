@@ -107,6 +107,21 @@ CREATE TABLE IF NOT EXISTS pictures (
 CREATE INDEX IF NOT EXISTS idx_pictures_taken ON pictures(taken_at);
 CREATE INDEX IF NOT EXISTS idx_pictures_world_name ON pictures(world_name);
 
+-- One row per picture that has been through the thumbnail pipeline. The row is
+-- a cache, not a source of truth: a tile is only usable while `file_size` and
+-- `modified_at` match the `pictures` row, so a replaced file invalidates its
+-- tile without hashing anything. `thumb_file` is NULL when decoding failed and
+-- `error` says why; such a row is not retried until the source changes, which
+-- keeps a corrupt file from being re-decoded on every request.
+CREATE TABLE IF NOT EXISTS picture_thumbs (
+    path TEXT PRIMARY KEY,
+    file_size INTEGER NOT NULL,
+    modified_at INTEGER NOT NULL,
+    thumb_file TEXT,
+    error TEXT,
+    created_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS log_offsets (
     path TEXT PRIMARY KEY,
     position INTEGER NOT NULL

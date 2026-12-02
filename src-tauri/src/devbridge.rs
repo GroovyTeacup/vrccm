@@ -253,7 +253,7 @@ fn read_allowed_file(app: &AppHandle, requested: &str) -> Result<Vec<u8>, String
     }
 
     let state = app.state::<AppState>();
-    let mut roots: Vec<PathBuf> = vec![state.thumbs_dir.clone()];
+    let mut roots: Vec<PathBuf> = vec![state.thumbs_dir.clone(), state.picture_thumbs_dir.clone()];
     if let Ok(config) = state.config.lock() {
         roots.extend(config.picture_folders.iter().map(PathBuf::from));
     }
@@ -382,6 +382,20 @@ fn dispatch(app: &AppHandle, cmd: &str, args: &Value) -> Result<Value, String> {
             arg!(args, "includeStickers"),
         )?),
         "pictures_count" => to_value(commands::pictures_count(state)?),
+        "thumbs_request" => to_value(commands::thumbs_request(
+            state,
+            arg!(args, "paths"),
+            opt!(args, "replace"),
+        )?),
+        "thumbs_invalidate" => {
+            commands::thumbs_invalidate(state, arg!(args, "path"), arg!(args, "settle"))?;
+            Ok(Value::Null)
+        }
+        "thumbs_backfill" => {
+            commands::thumbs_backfill(state, arg!(args, "enabled"))?;
+            Ok(Value::Null)
+        }
+        "thumbs_stats" => to_value(commands::thumbs_stats(state)?),
         "picture_strip_metadata" => {
             to_value(commands::picture_strip_metadata(state, arg!(args, "path"))?)
         }

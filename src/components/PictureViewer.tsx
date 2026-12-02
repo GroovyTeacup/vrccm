@@ -2,6 +2,8 @@ import { convertFileSrc } from "@tauri-apps/api/core";
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type DragEvent } from "react";
 
 import { capabilities, dragFile, openFile, pictureStripMetadata, pictureUpload, revealFile, vrReceiptPreview, worldAdd, worldGet } from "../api";
+import { TileLetter } from "./TileLetter";
+import { holdBackfill, reportThumbError, requestThumbs, thumbSrc, useThumb } from "../thumbStore";
 import type { Picture, PictureDetail, PicturePlayer, World } from "../types";
 import { Thumb } from "./Thumb";
 
@@ -39,6 +41,8 @@ export function PictureViewer({
   const columnRef = useRef<HTMLDivElement>(null);
   const [frameCount, setFrameCount] = useState(5);
   const [failed, setFailed] = useState(false);
+  /** Whether the original has decoded; until then the cached tile stands in. */
+  const [heroLoaded, setHeroLoaded] = useState(false);
   const [playerFilter, setPlayerFilter] = useState("");
   const [copyState, setCopyState] = useState<"idle" | "copying" | "copied" | "failed">("idle");
   const [stripState, setStripState] = useState<"idle" | "armed" | "working" | "done" | "failed">("idle");
@@ -49,6 +53,10 @@ export function PictureViewer({
   // appears in every build and fails with "Couldn't render" when the `vr` feature
   // is off.
   const [vrReady, setVrReady] = useState(false);
+  // While the viewer is open the original is the expensive thing on screen, so
+  // background tile rendering stands down until it closes.
+  useEffect(() => holdBackfill(), []);
+  const heroThumb = useThumb(summary.path, summary.thumb);
   const extra = detail && detail.path === summary.path ? detail : null;
   const title = summary.worldName || summary.fileName || "Picture";
   const ratio = summary.width && summary.height ? summary.width / summary.height : 16 / 9;
@@ -88,6 +96,7 @@ export function PictureViewer({
 
   useEffect(() => {
     setFailed(false);
+    setHeroLoaded(false);
     setPlayerFilter("");
     setCopyState("idle");
     setVrState("idle");
@@ -97,6 +106,17 @@ export function PictureViewer({
   }, [summary.path]);
 
   const nearby = windowAround(pictures, summary.path, frameCount);
+
+  // The nearby strip and the hero both show tiles; the grid only asked for what
+  // was on screen, so pictures either side of the open one may need asking for.
+  // Joined into a key because `nearby` is a fresh array on every render.
+  const nearbyKey = nearby.map((picture) => picture.path).join("\n");
+  useEffect(() => {
+    // `false`: the viewer is not the viewport owner. Replacing the grid's queue
+    // here would cancel every card the gallery had asked for and leave them as
+    // colour blocks until the next scroll.
+    requestThumbs([summary.path, ...nearbyKey.split("\n").filter(Boolean)], false);
+  }, [summary.path, nearbyKey]);
 
   useLayoutEffect(() => {
     const node = columnRef.current;
@@ -254,16 +274,35 @@ export function PictureViewer({
                 {(title || "?").slice(0, 1).toUpperCase()}
               </div>
             ) : (
-              <img
-                className="picture-hero"
-                alt=""
-                style={{ aspectRatio: aspect }}
-                src={convertFileSrc(summary.path)}
-                decoding="async"
-                draggable
-                onDragStart={startFileDrag}
-                onError={() => setFailed(true)}
-              />
+              <>
+                {/* The tile stands in while the original decodes: it is already
+                    cached, so the stage is never blank. */}
+                {heroThumb.thumb && !heroThumb.failed && !heroLoaded ? (
+                  <img
+                    className="picture-hero-standin"
+                    alt=""
+                    src={thumbSrc(heroThumb.thumb, heroThumb.version)}
+                    decoding="async"
+                    aria-hidden="true"
+                    onError={(event) => {
+                      if (heroThumb.thumb) {
+                        reportThumbError(summary.path, event.currentTarget);
+                      }
+                    }}
+                  />
+                ) : null}
+                <img
+                  className="picture-hero"
+                  alt=""
+                  style={{ aspectRatio: aspect }}
+                  src={convertFileSrc(summary.path)}
+                  decoding="async"
+                  draggable
+                  onLoad={() => setHeroLoaded(true)}
+                  onDragStart={startFileDrag}
+                  onError={() => setFailed(true)}
+                />
+              </>
             )}
           </div>
           <PictureCaption summary={summary} extra={extra} title={title} />
@@ -284,7 +323,7 @@ export function PictureViewer({
                 title={label}
                 onClick={() => onSelect(picture.path)}
               >
-                <NearbyFrame path={picture.path} />
+                <NearbyFrame picture={picture} />
               </button>
             );
           })}
@@ -307,7 +346,7 @@ export function PictureViewer({
           </div>
           <button
             type="button"
-            className={detailsPinned ? "secondary picture-dock on" : "secondary picture-dock"}
+            className={detailsPinned ? "secondary dock-button on" : "secondary dock-button"}
             aria-pressed={detailsPinned}
             onClick={onToggleDetails}
           >
@@ -575,12 +614,25 @@ function PictureCaption({
   );
 }
 
-function NearbyFrame({ path }: { path: string }) {
-  const [failed, setFailed] = useState(false);
-  if (failed) {
-    return <span className="nearby-fallback" />;
+function NearbyFrame({ picture }: { picture: Picture }) {
+  const { thumb, failed, version } = useThumb(picture.path, picture.thumb);
+  const letter = (picture.worldName || picture.fileName || "?").slice(0, 1).toUpperCase();
+  // The strip is only a few frames wide; a tile is plenty and keeps the viewer
+  // from decoding a dozen originals.
+  if (failed || !thumb) {
+    return <TileLetter letter={letter} failed={failed} className="nearby-fallback" />;
   }
-  return <img alt="" src={convertFileSrc(path)} decoding="async" draggable={false} onError={() => setFailed(true)} />;
+  return (
+    <img
+      alt=""
+      src={thumbSrc(thumb, version)}
+      decoding="async"
+      draggable={false}
+      onError={(event) => {
+        reportThumbError(picture.path, event.currentTarget);
+      }}
+    />
+  );
 }
 
 function PlayerList({

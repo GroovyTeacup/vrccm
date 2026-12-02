@@ -219,6 +219,22 @@ export type Picture = {
   worldName: string;
   authorId: string;
   authorName: string;
+  /** Absolute path to a cached tile, or null while it is still being made. */
+  thumb: string | null;
+};
+
+/** One answer from `thumbs_request`, and the payload of a `picture-thumbs` event. */
+export type ThumbHit = {
+  path: string;
+  /** Absolute path to the tile file; null when it could not be decoded. */
+  thumb: string | null;
+  /** Set when the miss is permanent. Absent means the tile is still outstanding. */
+  failed?: boolean;
+};
+
+export type ThumbStats = {
+  total: number;
+  ready: number;
 };
 
 export type WorldPictures = {

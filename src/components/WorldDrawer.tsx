@@ -1,7 +1,8 @@
-import { convertFileSrc } from "@tauri-apps/api/core";
 import { useEffect, useState } from "react";
 
 import { openExternal, picturesForWorld, worldVisits } from "../api";
+import { TileLetter } from "./TileLetter";
+import { reportThumbError, requestThumbs, seedThumbs, thumbSrc, useThumb } from "../thumbStore";
 import {
   formatCount,
   formatDuration,
@@ -35,6 +36,9 @@ type Props = {
   onOpenWorldGallery?: (worldId: string) => void;
   closing?: boolean;
   onExited?: () => void;
+  /** Docked as a layout column instead of an overlay; session-only. */
+  pinned?: boolean;
+  onTogglePinned?: () => void;
 };
 
 export function WorldDrawer({
@@ -51,6 +55,8 @@ export function WorldDrawer({
   onOpenWorldGallery,
   closing = false,
   onExited,
+  pinned = false,
+  onTogglePinned,
 }: Props) {
   const [copied, setCopied] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState(false);
@@ -75,6 +81,8 @@ export function WorldDrawer({
       .then((result) => {
         if (!cancelled) {
           setWorldPictures(result);
+          // Cached tiles ride along with the rows, so the strip paints at once.
+          seedThumbs(result.pictures);
         }
       })
       .catch(() => {
@@ -134,7 +142,7 @@ export function WorldDrawer({
 
   return (
     <aside
-      className={closing ? "drawer closing" : "drawer"}
+      className={`drawer${pinned ? " pinned" : ""}${closing ? " closing" : ""}`}
       onAnimationEnd={(event) => {
         if (event.target !== event.currentTarget || event.animationName !== "drawer-out") {
           return;
@@ -144,7 +152,19 @@ export function WorldDrawer({
     >
       <div className="drawer-hero">
         <Thumb world={world} large />
-        <h2>{title}</h2>
+        <div className="drawer-heading">
+          <h2>{title}</h2>
+          {onTogglePinned ? (
+            <button
+              type="button"
+              className={pinned ? "secondary dock-button on" : "secondary dock-button"}
+              aria-pressed={pinned}
+              onClick={onTogglePinned}
+            >
+              {pinned ? "Unpin" : "Pin"}
+            </button>
+          ) : null}
+        </div>
         {world.authorName || world.authorId ? (
           <button type="button" className="muted author-link" onClick={onFilterAuthor}>
             {world.authorName || world.authorId}
@@ -344,6 +364,13 @@ function WorldPicturesStrip({
   onOpenPicture?: (path: string) => void;
   onOpenWorldGallery?: () => void;
 }) {
+  // The strip is small enough to ask for all of it at once; the reply fills the
+  // same cache the gallery uses, so nothing is rendered twice. `false` because
+  // the drawer does not own the viewport queue.
+  useEffect(() => {
+    requestThumbs(pictures.map((picture) => picture.path), false);
+  }, [pictures]);
+
   function open(path: string) {
     if (onOpenPicture) {
       onOpenPicture(path);
@@ -379,9 +406,11 @@ function WorldPicturesStrip({
 }
 
 function WorldShot({ picture, onOpen }: { picture: Picture; onOpen: () => void }) {
-  const [failed, setFailed] = useState(false);
+  // Keyed on the tile path so a fresh tile after a broken one gets its own chance.
+  const { thumb, failed, version } = useThumb(picture.path, picture.thumb);
   const aspect = `${picture.width || 16} / ${picture.height || 10}`;
   const title = picture.worldName || picture.fileName;
+  const letter = (title || "?").slice(0, 1).toUpperCase();
   return (
     <button
       type="button"
@@ -393,18 +422,20 @@ function WorldShot({ picture, onOpen }: { picture: Picture; onOpen: () => void }
       onClick={onOpen}
     >
       {failed ? (
-        <span className="thumb fill placeholder" aria-hidden="true">
-          {(title || "?").slice(0, 1).toUpperCase()}
-        </span>
-      ) : (
+        <TileLetter letter={letter} failed fill />
+      ) : thumb ? (
         <img
           className="thumb fill"
           alt=""
-          src={convertFileSrc(picture.path)}
+          src={thumbSrc(thumb, version)}
           loading="lazy"
           decoding="async"
-          onError={() => setFailed(true)}
+          onError={(event) => {
+            reportThumbError(picture.path, event.currentTarget);
+          }}
         />
+      ) : (
+        <TileLetter letter={letter} failed={false} fill />
       )}
     </button>
   );

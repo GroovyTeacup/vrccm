@@ -26,7 +26,17 @@ pub struct Picture {
     pub world_name: String,
     pub author_id: String,
     pub author_name: String,
+    /// Absolute path of the cached tile, when one has been made. The grid draws
+    /// this instead of the original, which is the whole point of the pipeline.
+    pub thumb: Option<String>,
 }
+
+/// The join that decides whether a cached tile belongs to the picture on the
+/// row: same path, same size, same modification time. A replaced file matches
+/// nothing and is re-rendered on its next request.
+const THUMB_JOIN: &str = "LEFT JOIN picture_thumbs t ON t.path = p.path
+                          AND t.file_size = p.file_size
+                          AND t.modified_at = p.modified_at";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -146,12 +156,14 @@ pub fn for_world(
         )
         .map_err(|error| error.to_string())?;
     let mut statement = connection
-        .prepare(
-            "SELECT path, file_name, taken_at, width, height, world_id, world_name, author_id, author_name
-             FROM pictures WHERE world_id = ?1
-             ORDER BY taken_at IS NULL, taken_at DESC, path ASC
-             LIMIT ?2",
-        )
+        .prepare(&format!(
+            "SELECT p.path, p.file_name, p.taken_at, p.width, p.height, p.world_id, p.world_name,
+                    p.author_id, p.author_name, t.thumb_file
+             FROM pictures p {THUMB_JOIN}
+             WHERE p.world_id = ?1
+             ORDER BY p.taken_at IS NULL, p.taken_at DESC, p.path ASC
+             LIMIT ?2"
+        ))
         .map_err(|error| error.to_string())?;
     let rows = statement
         .query_map(params![world_id, limit as i64], read_picture)
@@ -259,16 +271,17 @@ pub fn search(
 ) -> Result<Vec<Picture>, String> {
     let (filters, values) = filter_sql(query, world_id, months);
     let mut sql = format!(
-        "SELECT path, file_name, taken_at, width, height, world_id, world_name, author_id, author_name,
-                {METADATA_FLAG}
-         FROM pictures WHERE 1 = 1{filters}"
+        "SELECT p.path, p.file_name, p.taken_at, p.width, p.height, p.world_id, p.world_name,
+                p.author_id, p.author_name, t.thumb_file, {METADATA_FLAG}
+         FROM pictures p {THUMB_JOIN}
+         WHERE 1 = 1{filters}"
     );
     sql.push(' ');
     sql.push_str(order_clause(sort));
     let mut statement = connection.prepare(&sql).map_err(|error| error.to_string())?;
     let mapped = statement
         .query_map(rusqlite::params_from_iter(values.iter()), |row| {
-            Ok((read_picture(row)?, row.get::<_, i64>(9)? != 0))
+            Ok((read_picture(row)?, row.get::<_, i64>(10)? != 0))
         })
         .map_err(|error| error.to_string())?;
     let rows = mapped
@@ -331,7 +344,11 @@ pub fn reindex(
         .map_err(|error| error.to_string())?;
     let mut scan = IndexScan::new(found.len() as u32, &mut on_progress);
     scan.emit();
-    let indexed = (|| -> Result<(), String> {
+    let indexed = (|| -> Result<Vec<PathBuf>, String> {
+        // Tile files whose rows were dropped. They are removed only after the
+        // transaction commits, so a rollback cannot delete a file whose row
+        // survives.
+        let mut stale_tiles: Vec<PathBuf> = Vec::new();
         for path in &found {
             let key = path_key(path);
             if !seen.insert(key.clone()) {
@@ -389,6 +406,14 @@ pub fn reindex(
             let search_text = search_blob(&shot, &file_name, &indexed_path);
             let now = format_time(SystemTime::now());
             let updated = existing.contains_key(&key);
+            if updated {
+                // The file changed, so its tile no longer describes it. The row
+                // goes now and the file goes after the commit.
+                stale_tiles.extend(crate::thumbs::forget(
+                    connection,
+                    std::slice::from_ref(&indexed_path),
+                )?);
+            }
             connection
                 .execute(
                     "INSERT INTO pictures (
@@ -457,23 +482,32 @@ pub fn reindex(
                 drop_paths.push(stored_path);
             }
         }
+        let mut tile_files = Vec::new();
         for stored_path in &drop_paths {
             connection
                 .execute("DELETE FROM pictures WHERE path = ?1", params![stored_path])
                 .map_err(|error| error.to_string())?;
+            tile_files.extend(crate::thumbs::forget(connection, std::slice::from_ref(stored_path))?);
         }
+        tile_files.extend(stale_tiles);
         report.removed = drop_paths.len() as u32;
         scan.pending = scan.pending || report.removed > 0;
-        Ok(())
+        Ok(tile_files)
     })();
-    if let Err(error) = indexed {
-        let _ = connection.execute_batch("ROLLBACK");
-        return Err(error);
-    }
+    let tile_files = match indexed {
+        Ok(files) => files,
+        Err(error) => {
+            let _ = connection.execute_batch("ROLLBACK");
+            return Err(error);
+        }
+    };
     let publish_tail = scan.pending;
     connection
         .execute_batch("COMMIT")
         .map_err(|error| error.to_string())?;
+    for file in tile_files {
+        let _ = std::fs::remove_file(file);
+    }
     if publish_tail {
         scan.published += 1;
         scan.pending = false;
@@ -523,11 +557,20 @@ pub fn resolve_screenshot_path(logged: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Remove a picture, and with it its cached tile.
+///
+/// The row goes first and the file afterwards, so a failure to delete the file
+/// leaves an orphan the startup sweep can find rather than a row pointing at
+/// nothing.
 pub fn remove_path(connection: &Connection, path: &Path) -> Result<bool, String> {
     let key = path.to_string_lossy().to_string();
+    let files = crate::thumbs::forget(connection, std::slice::from_ref(&key))?;
     let changed = connection
         .execute("DELETE FROM pictures WHERE path = ?1", params![key])
         .map_err(|error| error.to_string())?;
+    for file in files {
+        let _ = std::fs::remove_file(file);
+    }
     Ok(changed > 0)
 }
 
@@ -592,6 +635,11 @@ pub fn index_path(connection: &Connection, path: &Path, folders: &[String]) -> R
     .unwrap_or_else(|_| "[]".to_string());
     let search_text = search_blob(&shot, &file_name, &indexed_path);
     let now = format_time(SystemTime::now());
+    // A replaced file invalidates its tile: the stamp no longer matches, so the
+    // next request would render a new one and the old file would leak.
+    for file in crate::thumbs::forget(connection, std::slice::from_ref(&indexed_path))? {
+        let _ = std::fs::remove_file(file);
+    }
     connection
         .execute(
             "INSERT INTO pictures (
@@ -838,11 +886,13 @@ fn push_message(messages: &mut Vec<String>, message: String) {
 }
 
 fn order_clause(sort: &str) -> &'static str {
+    // Columns are qualified because the search query joins `picture_thumbs`,
+    // which also has a `path`.
     match sort {
-        "world" => "ORDER BY world_name COLLATE NOCASE ASC, taken_at IS NULL, taken_at DESC, path ASC",
-        "author" => "ORDER BY author_name COLLATE NOCASE ASC, taken_at IS NULL, taken_at DESC, path ASC",
-        "file" => "ORDER BY file_name COLLATE NOCASE ASC, path ASC",
-        _ => "ORDER BY taken_at IS NULL, taken_at DESC, path ASC",
+        "world" => "ORDER BY p.world_name COLLATE NOCASE ASC, p.taken_at IS NULL, p.taken_at DESC, p.path ASC",
+        "author" => "ORDER BY p.author_name COLLATE NOCASE ASC, p.taken_at IS NULL, p.taken_at DESC, p.path ASC",
+        "file" => "ORDER BY p.file_name COLLATE NOCASE ASC, p.path ASC",
+        _ => "ORDER BY p.taken_at IS NULL, p.taken_at DESC, p.path ASC",
     }
 }
 
@@ -913,9 +963,9 @@ fn read_picture(row: &rusqlite::Row<'_>) -> rusqlite::Result<Picture> {
         world_name: row.get(6)?,
         author_id: row.get(7)?,
         author_name: row.get(8)?,
+        thumb: row.get(9)?,
     })
 }
-
 fn search_blob(shot: &Shot, file_name: &str, path: &str) -> String {
     let mut parts = vec![
         file_name.to_string(),
@@ -1541,6 +1591,41 @@ mod tests {
         assert_eq!(shot.author_name, "SampleUser");
         assert!(shot.instance_id.contains("group("));
         assert!(shot.players.iter().any(|(_, name)| name == "Player01"));
+    }
+
+    #[test]
+    fn search_and_for_world_surface_the_cached_tile() {
+        let connection = crate::db::open_memory().unwrap();
+        insert_picture(&connection, "one.png", "wrld_1", "Pool");
+        insert_picture(&connection, "two.png", "wrld_1", "Pool");
+        // One picture has a live tile, the other has a row from a stale file.
+        connection
+            .execute(
+                "INSERT INTO picture_thumbs (path, file_size, modified_at, thumb_file, created_at)
+                 VALUES ('one.png', 1, 1, 'C:/tiles/one.jpg', '')",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO picture_thumbs (path, file_size, modified_at, thumb_file, created_at)
+                 VALUES ('two.png', 99, 99, 'C:/tiles/two.jpg', '')",
+                [],
+            )
+            .unwrap();
+
+        let found = search(&connection, "", "file", "", &[], false, false).unwrap();
+        let one = found.iter().find(|picture| picture.file_name == "one.png").unwrap();
+        assert_eq!(one.thumb.as_deref(), Some("C:/tiles/one.jpg"));
+        // The stale stamp means no tile: the file changed since it was made.
+        let two = found.iter().find(|picture| picture.file_name == "two.png").unwrap();
+        assert_eq!(two.thumb, None);
+
+        let strip = for_world(&connection, "wrld_1", 10).unwrap();
+        assert!(strip
+            .pictures
+            .iter()
+            .any(|picture| picture.thumb.as_deref() == Some("C:/tiles/one.jpg")));
     }
 
     #[test]
