@@ -713,9 +713,9 @@ pub fn tags_list(state: State<AppState>) -> Result<Vec<String>, String> {
 }
 
 #[tauri::command]
-pub fn tags_summary(state: State<AppState>) -> Result<Vec<db::TagCount>, String> {
+pub fn tags_summary(state: State<AppState>, query: SearchQuery) -> Result<Vec<db::TagCount>, String> {
     let connection = lock_db(&state)?;
-    db::tag_summary(&connection)
+    db::tag_summary(&connection, &query)
 }
 
 /// Rename a user tag and its subtree, merging into an existing name.

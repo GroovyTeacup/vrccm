@@ -5,7 +5,7 @@ import type { TagCount } from "../types";
 type Props = {
   tags: TagCount[];
   selected: string[];
-  onSelect: (tag: string, shift: boolean) => void;
+  onSelect: (tag: string, extend: boolean) => void;
   /** Rename a user tag and its subtree, merging into an existing name. */
   onRename: (from: string, to: string) => Promise<void>;
   /** Delete a user tag and its subtree. */
@@ -243,7 +243,7 @@ function TagRows({
   depth: number;
   nested: boolean;
   selected: string[];
-  onSelect: (tag: string, shift: boolean) => void;
+  onSelect: (tag: string, extend: boolean) => void;
   /** Only user rows get a context menu; API rows pass nothing. */
   onMenu?: (event: React.MouseEvent, path: string, label: string) => void;
   renaming?: string | null;
@@ -280,7 +280,7 @@ function TagRows({
           style={{ paddingLeft: 10 + depth * 18 }}
           aria-pressed={on}
           aria-expanded={hasChildren ? open : undefined}
-          onClick={(event) => onSelect(node.path, event.shiftKey)}
+          onClick={(event) => onSelect(node.path, event.ctrlKey || event.metaKey)}
           onContextMenu={onMenu ? (event) => onMenu(event, node.path, node.label) : undefined}
         >
           {hasChildren ? (

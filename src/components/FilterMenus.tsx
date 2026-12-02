@@ -145,6 +145,7 @@ export function isSortKey(value: string): value is SortKey {
     value === "created" ||
     value === "visited" ||
     value === "myvisits" ||
-    value === "timespent"
+    value === "timespent" ||
+    value === "photos"
   );
 }

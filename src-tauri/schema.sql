@@ -105,6 +105,7 @@ CREATE TABLE IF NOT EXISTS pictures (
     favorited INTEGER NOT NULL DEFAULT 0 CHECK (favorited IN (0, 1))
 );
 
+CREATE INDEX IF NOT EXISTS idx_pictures_world ON pictures(world_id);
 CREATE INDEX IF NOT EXISTS idx_pictures_taken ON pictures(taken_at);
 CREATE INDEX IF NOT EXISTS idx_pictures_world_name ON pictures(world_name);
 CREATE INDEX IF NOT EXISTS idx_pictures_favorited ON pictures(favorited);

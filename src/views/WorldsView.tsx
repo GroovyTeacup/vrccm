@@ -29,7 +29,7 @@ import {
   worldPreview,
 } from "../api";
 import { instanceLaunchUrl, platformLabel, PLATFORM_FILTERS, RELEASE_FILTERS } from "../format";
-import type { Presence, RefreshProgress, SavedFilter, SortKey, TagCount, VrchatWorldHit, World } from "../types";
+import type { Presence, RefreshProgress, SavedFilter, SearchArgs, SortKey, TagCount, VrchatWorldHit, World } from "../types";
 import { isSortKey, SavedMenu } from "../components/FilterMenus";
 import { pageScrollKey } from "../keyboardScroll";
 import { SelectionBar } from "../components/SelectionBar";
@@ -109,6 +109,30 @@ export function WorldsView({
   const [sort, setSort] = useState<SortKey>("added");
   const [worlds, setWorlds] = useState<World[]>([]);
   const [tagCounts, setTagCounts] = useState<TagCount[]>([]);
+  const libraryFilterRef = useRef<SearchArgs>({
+    query: "",
+    tags: [],
+    platforms: [],
+    releaseStatuses: [],
+    favoritedOnly: false,
+    neverVisited: false,
+    untagged: false,
+    authorId: "",
+    authorName: "",
+    sort: "added",
+  });
+  libraryFilterRef.current = {
+    query,
+    tags,
+    platforms,
+    releaseStatuses,
+    favoritedOnly,
+    neverVisited,
+    untagged,
+    authorId,
+    authorName,
+    sort,
+  };
   const [savedFilters, setSavedFilters] = useState<SavedFilter[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [lastSelectedId, setLastSelectedId] = useState<string | null>(null);
@@ -224,7 +248,8 @@ export function WorldsView({
 
   useEffect(() => {
     let cancelled = false;
-    worldsSearch({ query, tags, platforms, releaseStatuses, favoritedOnly, neverVisited, untagged, authorId, authorName, sort })
+    const filter = { query, tags, platforms, releaseStatuses, favoritedOnly, neverVisited, untagged, authorId, authorName, sort };
+    worldsSearch(filter)
       .then((rows) => {
         if (!cancelled) {
           setWorlds(rows);
@@ -239,6 +264,17 @@ export function WorldsView({
       .finally(() => {
         if (!cancelled) {
           setLoadedOnce(true);
+        }
+      });
+    tagsSummary(filter)
+      .then((counts) => {
+        if (!cancelled) {
+          setTagCounts(counts);
+        }
+      })
+      .catch((reason: unknown) => {
+        if (!cancelled) {
+          setError(messageOf(reason));
         }
       });
     return () => {
@@ -651,15 +687,15 @@ export function WorldsView({
     setList(list.includes(value) ? list.filter((item) => item !== value) : [...list, value]);
   }
 
-  function filterTag(tag: string, shift: boolean) {
+  function filterTag(tag: string, extend: boolean) {
     showLibrary();
     setTags((current) => {
       if (!tag) {
         return [];
       }
       const same = (item: string) => item.toLowerCase() === tag.toLowerCase();
-      if (shift) {
-        return current.some(same) ? current : [...current, tag];
+      if (extend) {
+        return current.some(same) ? current.filter((item) => !same(item)) : [...current, tag];
       }
       if (current.length === 1 && same(current[0])) {
         return [];
@@ -698,7 +734,7 @@ export function WorldsView({
 
   async function refreshMeta() {
     try {
-      const [counts, filters] = await Promise.all([tagsSummary(), savedFiltersList()]);
+      const [counts, filters] = await Promise.all([tagsSummary(libraryFilterRef.current), savedFiltersList()]);
       setTagCounts(counts);
       setSavedFilters(filters);
     } catch (reason) {
@@ -1462,6 +1498,7 @@ export function WorldsView({
                 <option value="visited">Recently visited</option>
                 <option value="myvisits">Most visited by me</option>
                 <option value="timespent">Time spent by me</option>
+                <option value="photos">Photos taken</option>
                 <option value="name">Name</option>
                 <option value="updated">Updated</option>
                 <option value="visits">Visits (worldwide)</option>
@@ -1627,7 +1664,7 @@ export function WorldsView({
                               aria-label={tag}
                               onClick={(event) => {
                                 event.stopPropagation();
-                                filterTag(tag, event.shiftKey);
+                                filterTag(tag, event.ctrlKey || event.metaKey);
                               }}
                             >
                               <TagName name={tag} />

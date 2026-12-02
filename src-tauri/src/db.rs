@@ -108,6 +108,23 @@ fn default_sort() -> String {
     "added".into()
 }
 
+impl Default for SearchQuery {
+    fn default() -> Self {
+        Self {
+            query: String::new(),
+            tags: Vec::new(),
+            platforms: Vec::new(),
+            release_statuses: Vec::new(),
+            favorited_only: false,
+            never_visited: false,
+            untagged: false,
+            author_id: String::new(),
+            author_name: String::new(),
+            sort: default_sort(),
+        }
+    }
+}
+
 pub fn open(path: &Path) -> Result<Connection, String> {
     let connection = Connection::open(path).map_err(|error| error.to_string())?;
     init(&connection)?;
@@ -140,7 +157,7 @@ pub fn init(connection: &Connection) -> Result<(), String> {
         // column, so a lower stamp replays migrations against columns that
         // exist and fails on the first non-idempotent `ALTER TABLE ... ADD`.
         connection
-            .pragma_update(None, "user_version", 15_i64)
+            .pragma_update(None, "user_version", 16_i64)
             .map_err(|error| error.to_string())?;
     } else if version < 2 {
         connection
@@ -486,6 +503,24 @@ pub fn init(connection: &Connection) -> Result<(), String> {
         }
         connection
             .pragma_update(None, "user_version", 15_i64)
+            .map_err(|error| error.to_string())?;
+    }
+    if version != 0 && version < 16 {
+        // The world list sorts by how many photos were taken in each world.
+        let has_pictures: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'pictures'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        if has_pictures != 0 {
+            connection
+                .execute_batch("CREATE INDEX IF NOT EXISTS idx_pictures_world ON pictures(world_id);")
+                .map_err(|error| error.to_string())?;
+        }
+        connection
+            .pragma_update(None, "user_version", 16_i64)
             .map_err(|error| error.to_string())?;
     }
     Ok(())
@@ -1059,16 +1094,19 @@ pub struct SavedFilter {
     pub author_name: String,
 }
 
-pub fn tag_summary(connection: &Connection) -> Result<Vec<TagCount>, String> {
-    let mut statement = connection
-        .prepare(
-            "SELECT t.name, wt.source, wt.world_id
-             FROM tags t
-             JOIN world_tags wt ON wt.tag_id = t.id",
-        )
-        .map_err(|error| error.to_string())?;
+pub fn tag_summary(connection: &Connection, query: &SearchQuery) -> Result<Vec<TagCount>, String> {
+    let Some((filter, values)) = search_filter(query)? else {
+        return Ok(Vec::new());
+    };
+    let sql = format!(
+        "SELECT t.name, wt.source, wt.world_id
+         FROM tags t
+         JOIN world_tags wt ON wt.tag_id = t.id
+         WHERE wt.world_id IN (SELECT w.id FROM worlds w WHERE {filter})"
+    );
+    let mut statement = connection.prepare(&sql).map_err(|error| error.to_string())?;
     let rows = statement
-        .query_map([], |row| {
+        .query_map(params_from_iter(values.iter()), |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -1268,12 +1306,25 @@ pub fn load_world(connection: &Connection, id: &str) -> Result<Option<WorldDto>,
 }
 
 pub fn search(connection: &Connection, query: &SearchQuery) -> Result<Vec<WorldDto>, String> {
-    let mut sql = format!("SELECT {WORLD_COLUMNS} FROM worlds w WHERE 1=1");
+    let Some((filter, values)) = search_filter(query)? else {
+        return Ok(Vec::new());
+    };
+    let sql = format!(
+        "SELECT {WORLD_COLUMNS} FROM worlds w WHERE {filter} {}",
+        order_clause(&query.sort)
+    );
+    query_worlds(connection, &sql, values)
+}
+
+/// The `WHERE` body for a library search, written against the `worlds w` alias.
+/// `None` means the text query cannot match anything.
+fn search_filter(query: &SearchQuery) -> Result<Option<(String, Vec<rusqlite::types::Value>)>, String> {
+    let mut sql = String::from("1=1");
     let mut values: Vec<rusqlite::types::Value> = Vec::new();
 
     match crate::query::compile(&query.query)? {
         crate::query::TextQuery::Empty => {}
-        crate::query::TextQuery::MatchNone => return Ok(Vec::new()),
+        crate::query::TextQuery::MatchNone => return Ok(None),
         crate::query::TextQuery::Sql {
             sql: text_sql,
             values: text_values,
@@ -1380,9 +1431,7 @@ pub fn search(connection: &Connection, query: &SearchQuery) -> Result<Vec<WorldD
         }
     }
 
-    sql.push(' ');
-    sql.push_str(order_clause(&query.sort));
-    query_worlds(connection, &sql, values)
+    Ok(Some((sql, values)))
 }
 
 fn order_clause(sort: &str) -> &'static str {
@@ -1405,6 +1454,9 @@ fn order_clause(sort: &str) -> &'static str {
              WHERE v.world_id = w.id), 0) DESC, \
              COALESCE(w.last_visited_at, '') DESC, w.id ASC"
         }
+        // Every indexed picture for that world, including ones the gallery
+        // hides until asked. A world with none sorts after the ones that have some.
+        "photos" => "ORDER BY (SELECT COUNT(*) FROM pictures p WHERE p.world_id = w.id) DESC, w.id ASC",
         "favorites" => "ORDER BY COALESCE(w.api_favorite_count, -1) DESC, w.id ASC",
         "created" => "ORDER BY COALESCE(w.created_at, '') DESC, w.id ASC",
         _ => "ORDER BY w.added_at DESC, w.id ASC",
@@ -1790,12 +1842,12 @@ mod tests {
         let version: i64 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 15);
+        assert_eq!(version, 16);
         init(&connection).unwrap();
         let version: i64 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 15);
+        assert_eq!(version, 16);
     }
 
     #[test]
@@ -1823,7 +1875,7 @@ mod tests {
         let version: i64 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 15);
+        assert_eq!(version, 16);
         // The table is usable, and a second run is a no-op.
         let columns: i64 = connection
             .query_row(
@@ -1872,7 +1924,7 @@ mod tests {
         let version: i64 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 15);
+        assert_eq!(version, 16);
         // `color` is gone, and the row survived with its tile intact.
         let has_color: i64 = connection
             .query_row(
@@ -1919,7 +1971,7 @@ mod tests {
         let version: i64 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 15);
+        assert_eq!(version, 16);
         let favorited: i64 = connection
             .query_row("SELECT favorited FROM pictures WHERE path = 'a.png'", [], |row| row.get(0))
             .unwrap();
@@ -1975,7 +2027,7 @@ mod tests {
         let version: i64 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 15);
+        assert_eq!(version, 16);
         // The existing visit survives with an unknown duration and a log
         // origin, which is the only way it could have been recorded.
         let (duration, source): (Option<i64>, String) = connection
@@ -2604,13 +2656,96 @@ mod tests {
     }
 
     #[test]
+    fn photos_sort_puts_the_world_with_more_pictures_first() {
+        let connection = open_memory().unwrap();
+        let mut busy = sample();
+        busy.id = "wrld_00000000-0000-4000-8000-0000000000b1".into();
+        let mut quiet = sample();
+        quiet.id = "wrld_00000000-0000-4000-8000-0000000000b2".into();
+        save_mapped(&connection, &busy, None, "2026-11-26T01:00:00Z").unwrap();
+        save_mapped(&connection, &quiet, None, "2026-11-26T02:00:00Z").unwrap();
+        for (path, world_id) in [
+            ("a.png", busy.id.as_str()),
+            ("b.png", busy.id.as_str()),
+            ("c.png", quiet.id.as_str()),
+            ("loose.png", ""),
+        ] {
+            connection
+                .execute(
+                    "INSERT INTO pictures (path, file_name, file_size, modified_at, world_id, indexed_at)
+                     VALUES (?1, ?1, 1, 1, ?2, '2026-11-26T00:00:00Z')",
+                    params![path, world_id],
+                )
+                .unwrap();
+        }
+
+        let found = search(
+            &connection,
+            &SearchQuery {
+                sort: "photos".into(),
+                ..SearchQuery::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].id, busy.id);
+        assert_eq!(found[1].id, quiet.id);
+    }
+
+    #[test]
+    fn tag_counts_follow_the_worlds_currently_listed() {
+        let connection = open_memory().unwrap();
+        let mut horror = sample();
+        horror.id = "wrld_00000000-0000-4000-8000-0000000000a1".into();
+        let mut chill_only = sample();
+        chill_only.id = "wrld_00000000-0000-4000-8000-0000000000a2".into();
+        save_mapped(&connection, &horror, None, "2026-11-26T01:00:00Z").unwrap();
+        save_mapped(&connection, &chill_only, None, "2026-11-26T01:00:00Z").unwrap();
+        set_user_tags(&connection, &horror.id, &["Horror".into(), "Chill".into()]).unwrap();
+        set_user_tags(&connection, &chill_only.id, &["Chill".into()]).unwrap();
+        set_favorite(&connection, &horror.id, true).unwrap();
+
+        let favorited = tag_summary(
+            &connection,
+            &SearchQuery {
+                favorited_only: true,
+                ..SearchQuery::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(user_count(&favorited, "Horror"), 1);
+        assert_eq!(user_count(&favorited, "Chill"), 1);
+
+        // The selected tag stays in the filter, so Chill counts only the
+        // listed Horror world, not the other world that is also Chill.
+        let within_horror = tag_summary(
+            &connection,
+            &SearchQuery {
+                tags: vec!["Horror".into()],
+                ..SearchQuery::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(user_count(&within_horror, "Horror"), 1);
+        assert_eq!(user_count(&within_horror, "Chill"), 1);
+    }
+
+    fn user_count(counts: &[TagCount], name: &str) -> i64 {
+        counts
+            .iter()
+            .find(|tag| tag.name == name && tag.source == "user")
+            .map(|tag| tag.count)
+            .unwrap_or(0)
+    }
+
+    #[test]
     fn tag_counts_and_saved_filters_roundtrip() {
         let connection = open_memory().unwrap();
         let forge = sample();
         save_mapped(&connection, &forge, None, "2026-11-26T01:00:00Z").unwrap();
         replace_api_tags(&connection, &forge.id, &forge.api_tags).unwrap();
         set_user_tags(&connection, &forge.id, &["filming".into(), "chill".into()]).unwrap();
-        let counts = tag_summary(&connection).unwrap();
+        let counts = tag_summary(&connection, &SearchQuery::default()).unwrap();
         assert_eq!(
             counts
                 .iter()
@@ -2629,7 +2764,7 @@ mod tests {
             &["Vibe / Dark".into(), "Vibe/Chill".into()],
         )
         .unwrap();
-        let grouped = tag_summary(&connection).unwrap();
+        let grouped = tag_summary(&connection, &SearchQuery::default()).unwrap();
         assert_eq!(
             grouped
                 .iter()
@@ -2974,7 +3109,7 @@ mod tests {
             vec!["unrelated".to_string()]
         );
 
-        let counts = tag_summary(&connection).unwrap();
+        let counts = tag_summary(&connection, &SearchQuery::default()).unwrap();
         assert!(counts.iter().all(|tag| !tag.name.starts_with("Vibe")));
         assert_eq!(
             counts

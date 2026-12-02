@@ -30,7 +30,7 @@ type Props = {
   onDelete: (id: string) => void;
   onTags: (id: string, tags: string[]) => void;
   onNote: (id: string, note: string) => void;
-  onFilterTag: (tag: string, shift: boolean) => void;
+  onFilterTag: (tag: string, extend: boolean) => void;
   onFilterAuthor: () => void;
   onOpenPicture?: (path: string) => void;
   onOpenWorldGallery?: (worldId: string) => void;
@@ -341,7 +341,7 @@ export function WorldDrawer({
                 className="tag-pill api"
                 key={tag}
                 aria-label={tag}
-                onClick={(event) => onFilterTag(tag, event.shiftKey)}
+                onClick={(event) => onFilterTag(tag, event.ctrlKey || event.metaKey)}
               >
                 <TagName name={tag} />
               </button>

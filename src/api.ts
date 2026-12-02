@@ -105,8 +105,8 @@ export function tagsList(): Promise<string[]> {
   return invoke("tags_list");
 }
 
-export function tagsSummary(): Promise<TagCount[]> {
-  return invoke("tags_summary");
+export function tagsSummary(query: SearchArgs): Promise<TagCount[]> {
+  return invoke("tags_summary", { query });
 }
 
 /** Rename a user tag and its subtree, merging into an existing name. Resolves to worlds changed. */

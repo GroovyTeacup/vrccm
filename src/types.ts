@@ -138,7 +138,8 @@ export type SortKey =
   | "created"
   | "visited"
   | "myvisits"
-  | "timespent";
+  | "timespent"
+  | "photos";
 
 export type Presence = {
   worldId: string;

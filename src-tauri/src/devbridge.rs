@@ -350,7 +350,7 @@ fn dispatch(app: &AppHandle, cmd: &str, args: &Value) -> Result<Value, String> {
             commands::worlds_refresh(app.clone(), state, arg!(args, "ids")),
         )?),
         "tags_list" => to_value(commands::tags_list(state)?),
-        "tags_summary" => to_value(commands::tags_summary(state)?),
+        "tags_summary" => to_value(commands::tags_summary(state, arg!(args, "query"))?),
         "tags_rename" => to_value(commands::tags_rename(
             state,
             arg!(args, "from"),

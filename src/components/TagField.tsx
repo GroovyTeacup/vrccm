@@ -7,7 +7,7 @@ type Props = {
   tags: string[];
   busy?: boolean;
   onChange: (tags: string[]) => void;
-  onActivate?: (tag: string, shift: boolean) => void;
+  onActivate?: (tag: string, extend: boolean) => void;
 };
 
 export function TagField({ tags, busy = false, onChange, onActivate }: Props) {
@@ -35,7 +35,7 @@ export function TagField({ tags, busy = false, onChange, onActivate }: Props) {
                   type="button"
                   className="tag-pill-label"
                   aria-label={tag}
-                  onClick={(event) => onActivate(tag, event.shiftKey)}
+                  onClick={(event) => onActivate(tag, event.ctrlKey || event.metaKey)}
                 >
                   <TagName name={tag} />
                 </button>
