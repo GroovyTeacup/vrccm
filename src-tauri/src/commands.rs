@@ -88,6 +88,149 @@ pub fn worlds_search(state: State<AppState>, query: SearchQuery) -> Result<Vec<W
     db::search(&connection, &query)
 }
 
+const VRCHAT_PAGE: usize = 20;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VrchatWorldHit {
+    pub id: String,
+    pub name: String,
+    pub author_id: String,
+    pub author_name: String,
+    pub favorites: Option<i64>,
+    pub visits: Option<i64>,
+    /// Shown directly by the webview. Search results are not saved as files.
+    pub thumbnail_url: String,
+    pub description: String,
+    pub capacity: Option<i64>,
+    pub publication_date: Option<String>,
+    pub platforms: Vec<String>,
+    pub author_tags: Vec<String>,
+    pub in_library: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VrchatSearchPage {
+    pub hits: Vec<VrchatWorldHit>,
+    pub offset: u32,
+    pub has_more: bool,
+}
+
+fn empty_vrchat_page(offset: u32) -> VrchatSearchPage {
+    VrchatSearchPage {
+        hits: Vec::new(),
+        offset,
+        has_more: false,
+    }
+}
+
+/// Public worlds matching a name. The webview loads each thumbnail from its URL.
+#[tauri::command]
+pub async fn worlds_vrchat_search(
+    state: State<'_, AppState>,
+    query: String,
+    offset: u32,
+) -> Result<VrchatSearchPage, String> {
+    let query = query.trim().to_string();
+    if query.chars().count() < 2 {
+        return Ok(empty_vrchat_page(offset));
+    }
+    let cookies = {
+        let config = lock_config(&state)?;
+        cookies_from(&config)
+    };
+    if cookies.auth.is_empty() {
+        return Err(missing_cookie_message());
+    }
+    let body = state
+        .client
+        .search_worlds(&query, offset, (VRCHAT_PAGE as u32) + 1, &cookies)
+        .await
+        .map_err(|error| error.message())?;
+    let page = worlds::parse_world_search(&body, VRCHAT_PAGE)?;
+    let present = {
+        let connection = lock_db(&state)?;
+        let ids: Vec<String> = page.hits.iter().map(|hit| hit.id.clone()).collect();
+        db::worlds_present(&connection, &ids)?
+    };
+    let hits = page
+        .hits
+        .into_iter()
+        .zip(present)
+        .map(|(hit, in_library)| VrchatWorldHit {
+            id: hit.id,
+            name: hit.name,
+            author_id: hit.author_id,
+            author_name: hit.author_name,
+            favorites: hit.favorites,
+            visits: hit.visits,
+            thumbnail_url: hit.thumbnail_url,
+            description: hit.description,
+            capacity: hit.capacity,
+            publication_date: hit.publication_date,
+            platforms: hit.platforms,
+            author_tags: hit.author_tags,
+            in_library,
+        })
+        .collect();
+    Ok(VrchatSearchPage {
+        hits,
+        offset,
+        has_more: page.has_more,
+    })
+}
+
+/// The full public world, not written into the library.
+#[tauri::command]
+pub async fn world_preview(state: State<'_, AppState>, id: String) -> Result<WorldDto, String> {
+    let id = worlds::parse_world_id(&id)?;
+    let cookies = {
+        let config = lock_config(&state)?;
+        cookies_from(&config)
+    };
+    let world = state
+        .client
+        .fetch_world(&id, &cookies)
+        .await
+        .map_err(|error| error.message())?;
+    let thumbnail = if !world.thumbnail_image_url.is_empty() {
+        world.thumbnail_image_url.clone()
+    } else {
+        world.image_url.clone()
+    };
+    Ok(WorldDto {
+        id: world.id,
+        name: world.name,
+        description: world.description,
+        author_id: world.author_id,
+        author_name: world.author_name,
+        capacity: world.capacity,
+        recommended_capacity: world.recommended_capacity,
+        release_status: world.release_status,
+        image_url: world.image_url,
+        thumbnail_image_url: thumbnail,
+        thumbnail_path: None,
+        created_at: world.created_at,
+        updated_at: world.updated_at,
+        publication_date: world.publication_date,
+        labs_publication_date: world.labs_publication_date,
+        visits: world.visits,
+        api_favorite_count: world.api_favorite_count,
+        preview_youtube_id: world.preview_youtube_id,
+        platforms: world.platforms,
+        added_at: String::new(),
+        last_refreshed_at: None,
+        favorited: false,
+        fetch_error: None,
+        last_visited_at: None,
+        note: String::new(),
+        visit_count: 0,
+        user_tags: Vec::new(),
+        api_tags: world.api_tags,
+    })
+}
+
 #[tauri::command]
 pub fn world_get(state: State<AppState>, id: String) -> Result<WorldDto, String> {
     let connection = lock_db(&state)?;

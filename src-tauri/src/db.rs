@@ -1756,6 +1756,10 @@ pub fn save_log_offset(connection: &Connection, path: &str, position: i64) -> Re
     Ok(())
 }
 
+pub fn worlds_present(connection: &Connection, ids: &[String]) -> Result<Vec<bool>, String> {
+    ids.iter().map(|id| world_exists(connection, id)).collect()
+}
+
 pub fn world_exists(connection: &Connection, id: &str) -> Result<bool, String> {
     let found: Option<i64> = connection
         .query_row("SELECT 1 FROM worlds WHERE id = ?1", params![id], |row| {
@@ -1830,6 +1834,16 @@ mod tests {
             .unwrap();
         assert_eq!(columns, 6);
         init(&connection).unwrap();
+    }
+
+    #[test]
+    fn worlds_present_flags_ids_already_in_the_library() {
+        let connection = open_memory().unwrap();
+        let world = sample();
+        save_mapped(&connection, &world, None, "2026-01-01T00:00:00Z").unwrap();
+        let other = "wrld_00000000-0000-4000-8000-000000000099".to_string();
+        let flags = worlds_present(&connection, &[world.id.clone(), other]).unwrap();
+        assert_eq!(flags, vec![true, false]);
     }
 
     #[test]

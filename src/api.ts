@@ -13,6 +13,7 @@ import type {
   TagMap,
   TestResult,
   World,
+  VrchatSearchPage,
   IndexReport,
   LoginResult,
   Picture,
@@ -37,6 +38,15 @@ import type {
 
 export function worldsSearch(query: SearchArgs): Promise<World[]> {
   return invoke("worlds_search", { query });
+}
+
+export function worldsVrchatSearch(query: string, offset: number): Promise<VrchatSearchPage> {
+  return invoke("worlds_vrchat_search", { query, offset });
+}
+
+/** The full public world, without writing it into the library. */
+export function worldPreview(id: string): Promise<World> {
+  return invoke("world_preview", { id });
 }
 
 export function worldGet(id: string): Promise<World> {

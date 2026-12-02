@@ -105,6 +105,7 @@ export function App() {
             revision={worldsRevision}
             onOpenPicture={openPicture}
             onOpenWorldGallery={openPictureWorld}
+            onOpenSettings={() => setView("settings")}
           />
         </div>
         <div className="view" hidden={view !== "pictures"}>

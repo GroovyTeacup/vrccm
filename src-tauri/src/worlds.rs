@@ -125,6 +125,136 @@ fn is_world_id(id: &str) -> bool {
     index == 36
 }
 
+/// One public world from `GET /worlds?search=`. Not stored until the user adds it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RemoteHit {
+    pub id: String,
+    pub name: String,
+    pub author_id: String,
+    pub author_name: String,
+    pub favorites: Option<i64>,
+    pub visits: Option<i64>,
+    pub thumbnail_url: String,
+    pub description: String,
+    pub capacity: Option<i64>,
+    pub publication_date: Option<String>,
+    pub platforms: Vec<String>,
+    /// `author_tag_` values with the prefix removed.
+    pub author_tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RemotePage {
+    pub hits: Vec<RemoteHit>,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct SearchHitJson {
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(rename = "authorId", default)]
+    author_id: String,
+    #[serde(rename = "authorName", default)]
+    author_name: String,
+    #[serde(default, deserialize_with = "flexible_i64")]
+    favorites: Option<i64>,
+    #[serde(default, deserialize_with = "flexible_i64")]
+    visits: Option<i64>,
+    #[serde(rename = "thumbnailImageUrl", default)]
+    thumbnail_image_url: String,
+    #[serde(rename = "imageUrl", default)]
+    image_url: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default, deserialize_with = "flexible_i64")]
+    capacity: Option<i64>,
+    #[serde(rename = "publicationDate", default)]
+    publication_date: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(rename = "supportedPlatforms", default)]
+    supported_platforms: Vec<String>,
+    #[serde(rename = "unityPackages", default)]
+    unity_packages: Vec<SearchPackage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SearchPackage {
+    #[serde(default)]
+    platform: String,
+}
+
+/// Parse a search page. `page_size` is how many hits the caller will show; a longer
+/// array means another page exists. Rows without a usable world id are skipped.
+pub fn parse_world_search(text: &str, page_size: usize) -> Result<RemotePage, String> {
+    let values: Vec<Value> = serde_json::from_str(text)
+        .map_err(|_| "VRChat returned a response VRCCM could not read.".to_string())?;
+    let has_more = values.len() > page_size;
+    let mut hits = Vec::new();
+    for value in values {
+        if hits.len() == page_size {
+            break;
+        }
+        let Ok(row) = serde_json::from_value::<SearchHitJson>(value) else {
+            continue;
+        };
+        let Ok(id) = parse_world_id(&row.id) else {
+            continue;
+        };
+        let platforms = search_platforms(&row);
+        let author_tags = author_tags_of(&row.tags);
+        let thumbnail_url = if !row.thumbnail_image_url.is_empty() {
+            row.thumbnail_image_url
+        } else {
+            row.image_url
+        };
+        hits.push(RemoteHit {
+            id,
+            name: row.name,
+            author_id: row.author_id,
+            author_name: row.author_name,
+            favorites: row.favorites,
+            visits: row.visits,
+            thumbnail_url,
+            description: row.description,
+            capacity: row.capacity,
+            publication_date: row.publication_date,
+            platforms,
+            author_tags,
+        });
+    }
+    Ok(RemotePage { hits, has_more })
+}
+
+fn search_platforms(row: &SearchHitJson) -> Vec<String> {
+    let mut platforms: Vec<String> = row
+        .supported_platforms
+        .iter()
+        .map(|platform| platform.trim().to_string())
+        .filter(|platform| !platform.is_empty())
+        .collect();
+    if platforms.is_empty() {
+        for package in &row.unity_packages {
+            let platform = package.platform.trim();
+            if !platform.is_empty() && !platforms.iter().any(|existing| existing == platform) {
+                platforms.push(platform.to_string());
+            }
+        }
+    }
+    platforms
+}
+
+fn author_tags_of(tags: &[String]) -> Vec<String> {
+    tags.iter()
+        .filter_map(|tag| tag.strip_prefix("author_tag_"))
+        .map(str::trim)
+        .filter(|tag| !tag.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 pub fn parse_api_json(text: &str) -> Result<MappedWorld, String> {
     let world: ApiWorld = serde_json::from_str(text)
         .map_err(|_| "VRChat returned a response VRCCM could not read.".to_string())?;
@@ -251,6 +381,55 @@ mod tests {
         );
         assert!(mapped.api_tags.iter().any(|tag| tag == "author_tag_idle"));
         assert!(mapped.api_tags.iter().any(|tag| tag == "system_approved"));
+    }
+
+    #[test]
+    fn parses_a_world_search_page_and_skips_bad_rows() {
+        let text = r#"[
+            {"id":"wrld_00000000-0000-4000-8000-000000000001","name":"Alpha","authorId":"usr_a","authorName":"Ada","favorites":10,"visits":20,"description":"A quiet room.","capacity":16,"publicationDate":"2024-01-02T00:00:00.000Z","tags":["author_tag_chill","system_approved"],"unityPackages":[{"platform":"standalonewindows"},{"platform":"android"}],"thumbnailImageUrl":"https://api.vrchat.cloud/api/1/image/file_a/1/256"},
+            {"id":"not-a-world","name":"Skip"},
+            {"id":"wrld_00000000-0000-4000-8000-000000000002","name":"Beta","imageUrl":"https://api.vrchat.cloud/api/1/file/file_b/1/file"},
+            {"name":"No id"}
+        ]"#;
+        let page = parse_world_search(text, 20).unwrap();
+        assert!(!page.has_more);
+        assert_eq!(page.hits.len(), 2);
+        assert_eq!(page.hits[0].name, "Alpha");
+        assert_eq!(page.hits[0].author_name, "Ada");
+        assert_eq!(page.hits[0].favorites, Some(10));
+        assert_eq!(page.hits[0].visits, Some(20));
+        assert!(page.hits[0].thumbnail_url.contains("file_a"));
+        assert_eq!(page.hits[0].description, "A quiet room.");
+        assert_eq!(page.hits[0].capacity, Some(16));
+        assert_eq!(
+            page.hits[0].publication_date.as_deref(),
+            Some("2024-01-02T00:00:00.000Z")
+        );
+        assert_eq!(
+            page.hits[0].platforms,
+            vec!["standalonewindows".to_string(), "android".to_string()]
+        );
+        assert_eq!(page.hits[0].author_tags, vec!["chill".to_string()]);
+        assert!(page.hits[1].thumbnail_url.contains("file_b"));
+    }
+
+    #[test]
+    fn search_page_reports_another_page() {
+        let text = r#"[
+            {"id":"wrld_00000000-0000-4000-8000-000000000001","name":"A"},
+            {"id":"wrld_00000000-0000-4000-8000-000000000002","name":"B"},
+            {"id":"wrld_00000000-0000-4000-8000-000000000003","name":"C"}
+        ]"#;
+        let page = parse_world_search(text, 2).unwrap();
+        assert!(page.has_more);
+        assert_eq!(page.hits.len(), 2);
+        assert_eq!(page.hits[1].name, "B");
+    }
+
+    #[test]
+    fn search_page_rejects_a_non_array() {
+        let text = r#"{"id":"wrld_00000000-0000-4000-8000-000000000001"}"#;
+        assert!(parse_world_search(text, 20).is_err());
     }
 
     #[test]

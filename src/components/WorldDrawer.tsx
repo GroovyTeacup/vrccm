@@ -39,6 +39,9 @@ type Props = {
   /** Docked as a layout column instead of an overlay; session-only. */
   pinned?: boolean;
   onTogglePinned?: () => void;
+  /** Opened from VRChat search. The world is not in the library yet. */
+  preview?: boolean;
+  onAdd?: () => void;
 };
 
 export function WorldDrawer({
@@ -57,6 +60,8 @@ export function WorldDrawer({
   onExited,
   pinned = false,
   onTogglePinned,
+  preview = false,
+  onAdd,
 }: Props) {
   const [copied, setCopied] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState(false);
@@ -175,21 +180,29 @@ export function WorldDrawer({
       </div>
 
       <div className="action-row">
-        <button
-          type="button"
-          className={world.favorited ? "primary" : "secondary"}
-          aria-pressed={world.favorited}
-          disabled={busy}
-          onClick={() => onFavorite(world.id, !world.favorited)}
-        >
-          {world.favorited ? "Favorited" : "Favorite"}
-        </button>
+        {preview ? (
+          <button type="button" className="primary" disabled={busy} onClick={onAdd}>
+            {busy ? "Adding…" : "Add"}
+          </button>
+        ) : (
+          <button
+            type="button"
+            className={world.favorited ? "primary" : "secondary"}
+            aria-pressed={world.favorited}
+            disabled={busy}
+            onClick={() => onFavorite(world.id, !world.favorited)}
+          >
+            {world.favorited ? "Favorited" : "Favorite"}
+          </button>
+        )}
         <button type="button" className="secondary" onClick={() => void copyId()}>
           {copied ? "Copied" : "Copy ID"}
         </button>
-        <button type="button" className="secondary" disabled={busy} onClick={() => onRefresh(world.id)}>
-          Refresh
-        </button>
+        {preview ? null : (
+          <button type="button" className="secondary" disabled={busy} onClick={() => onRefresh(world.id)}>
+            Refresh
+          </button>
+        )}
         <LaunchButton
           type={instanceType}
           onChange={setInstanceType}
@@ -217,28 +230,32 @@ export function WorldDrawer({
         />
       ) : null}
 
-      <section className="tag-editor">
-        <h3>Tags</h3>
-        <TagField
-          key={world.id}
-          tags={world.userTags}
-          busy={busy}
-          onChange={(next) => onTags(world.id, next)}
-          onActivate={onFilterTag}
-        />
-      </section>
+      {preview ? null : (
+        <section className="tag-editor">
+          <h3>Tags</h3>
+          <TagField
+            key={world.id}
+            tags={world.userTags}
+            busy={busy}
+            onChange={(next) => onTags(world.id, next)}
+            onActivate={onFilterTag}
+          />
+        </section>
+      )}
 
-      <NoteField
-        key={`note-${world.id}`}
-        worldId={world.id}
-        note={world.note}
-        busy={busy}
-        onSave={onNote}
-      />
+      {preview ? null : (
+        <NoteField
+          key={`note-${world.id}`}
+          worldId={world.id}
+          note={world.note}
+          busy={busy}
+          onSave={onNote}
+        />
+      )}
 
       <section>
         <h3>Description</h3>
-        <p className="description">{world.description || "No description cached."}</p>
+        <p className="description">{world.description || (preview ? "No description." : "No description cached.")}</p>
       </section>
 
       <dl className="facts">
@@ -275,10 +292,12 @@ export function WorldDrawer({
           <dt>Favorites</dt>
           <dd>{formatCount(world.apiFavoriteCount)}</dd>
         </div>
-        <div>
-          <dt>Added</dt>
-          <dd>{formatWhen(world.addedAt)}</dd>
-        </div>
+        {preview ? null : (
+          <div>
+            <dt>Added</dt>
+            <dd>{formatWhen(world.addedAt)}</dd>
+          </div>
+        )}
         <div>
           <dt>Created</dt>
           <dd>{formatWhen(world.createdAt)}</dd>
@@ -295,10 +314,12 @@ export function WorldDrawer({
           <dt>Updated</dt>
           <dd>{formatWhen(world.updatedAt)}</dd>
         </div>
-        <div>
-          <dt>Last refresh</dt>
-          <dd>{formatWhen(world.lastRefreshedAt)}</dd>
-        </div>
+        {preview ? null : (
+          <div>
+            <dt>Last refresh</dt>
+            <dd>{formatWhen(world.lastRefreshedAt)}</dd>
+          </div>
+        )}
         <div>
           <dt>World ID</dt>
           <dd className="mono">{world.id}</dd>
@@ -335,20 +356,22 @@ export function WorldDrawer({
         </button>
       ) : null}
 
-      <button
-        type="button"
-        className="danger"
-        disabled={busy}
-        onClick={() => {
-          if (!confirmRemove) {
-            setConfirmRemove(true);
-            return;
-          }
-          onDelete(world.id);
-        }}
-      >
-        {confirmRemove ? "Confirm remove" : "Remove from library"}
-      </button>
+      {preview ? null : (
+        <button
+          type="button"
+          className="danger"
+          disabled={busy}
+          onClick={() => {
+            if (!confirmRemove) {
+              setConfirmRemove(true);
+              return;
+            }
+            onDelete(world.id);
+          }}
+        >
+          {confirmRemove ? "Confirm remove" : "Remove from library"}
+        </button>
+      )}
     </aside>
   );
 }

@@ -166,6 +166,42 @@ impl VrchatClient {
         worlds::parse_api_json(&text).map_err(FetchError::Other)
     }
 
+    /// GET /api/1/worlds?search= — public worlds matching a name. Requires a cookie.
+    pub async fn search_worlds(
+        &self,
+        query: &str,
+        offset: u32,
+        limit: u32,
+        cookies: &Cookies,
+    ) -> Result<String, FetchError> {
+        let n = limit.to_string();
+        let offset = offset.to_string();
+        let ready = self
+            .execute(|http| {
+                let mut request = http
+                    .get("https://api.vrchat.cloud/api/1/worlds")
+                    .header("Accept", "application/json")
+                    .query(&[
+                        ("search", query),
+                        ("n", n.as_str()),
+                        ("offset", offset.as_str()),
+                        ("sort", "popularity"),
+                        ("order", "descending"),
+                        ("releaseStatus", "public"),
+                        ("fuzzy", "true"),
+                    ]);
+                let header = cookie_header(cookies);
+                if !header.is_empty() {
+                    request = request.header(COOKIE, header);
+                }
+                request
+            })
+            .await?;
+        ready.response.text().await.map_err(|error| {
+            FetchError::Other(format!("Could not read the VRChat response: {error}"))
+        })
+    }
+
     /// GET /api/1/auth/user — the signed-in user's id and name.
     pub async fn fetch_own_user(&self, cookies: &Cookies) -> Result<(String, String), FetchError> {
         let ready = self

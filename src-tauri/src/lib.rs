@@ -206,6 +206,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::worlds_search,
+            commands::worlds_vrchat_search,
+            commands::world_preview,
             commands::world_get,
             commands::world_thumbnail,
             commands::world_add,

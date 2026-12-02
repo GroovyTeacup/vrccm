@@ -199,8 +199,9 @@ export function AccountPanel({ onSignedIn }: { onSignedIn: () => void }) {
           Your password becomes a session cookie and is never stored.
         </p>
         <p className="hint">
-          Worlds, tags, visits, the gallery and launching into non-public instances all work signed out. You only need
-          a session to <strong>upload pictures</strong> to your VRChat gallery.
+          Worlds, tags, visits, the gallery and launching into non-public instances all work signed out. You need a
+          session to <strong>search VRChat by world name</strong> and to <strong>upload pictures</strong> to your
+          VRChat gallery.
         </p>
         <p className="hint">
         More signed-in features will be available later, but the app will always be local-first.

@@ -1,3 +1,26 @@
+/** One public world from a VRChat name search, before it is added to the library. */
+export type VrchatWorldHit = {
+  id: string;
+  name: string;
+  authorId: string;
+  authorName: string;
+  favorites: number | null;
+  visits: number | null;
+  thumbnailUrl: string;
+  description: string;
+  capacity: number | null;
+  publicationDate: string | null;
+  platforms: string[];
+  authorTags: string[];
+  inLibrary: boolean;
+};
+
+export type VrchatSearchPage = {
+  hits: VrchatWorldHit[];
+  offset: number;
+  hasMore: boolean;
+};
+
 export type World = {
   id: string;
   name: string;

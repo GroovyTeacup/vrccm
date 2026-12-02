@@ -298,6 +298,12 @@ fn dispatch(app: &AppHandle, cmd: &str, args: &Value) -> Result<Value, String> {
     let state: State<'_, AppState> = app.state::<AppState>();
     match cmd {
         "worlds_search" => to_value(commands::worlds_search(state, arg!(args, "query"))?),
+        "worlds_vrchat_search" => to_value(tauri::async_runtime::block_on(commands::worlds_vrchat_search(
+            state,
+            arg!(args, "query"),
+            arg!(args, "offset"),
+        ))?),
+        "world_preview" => to_value(tauri::async_runtime::block_on(commands::world_preview(state, arg!(args, "id")))?),
         "world_get" => to_value(commands::world_get(state, arg!(args, "id"))?),
         "world_thumbnail" => {
             to_value(tauri::async_runtime::block_on(commands::world_thumbnail(state, arg!(args, "id")))?)

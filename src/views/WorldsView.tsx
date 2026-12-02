@@ -24,9 +24,12 @@ import {
   worldsSearch,
   worldsSetTags,
   presenceGet,
+  authAccount,
+  worldsVrchatSearch,
+  worldPreview,
 } from "../api";
 import { instanceLaunchUrl, platformLabel, PLATFORM_FILTERS, RELEASE_FILTERS } from "../format";
-import type { Presence, RefreshProgress, SavedFilter, SortKey, TagCount, World } from "../types";
+import type { Presence, RefreshProgress, SavedFilter, SortKey, TagCount, VrchatWorldHit, World } from "../types";
 import { isSortKey, SavedMenu } from "../components/FilterMenus";
 import { pageScrollKey } from "../keyboardScroll";
 import { SelectionBar } from "../components/SelectionBar";
@@ -34,10 +37,12 @@ import { TagRail } from "../components/TagRail";
 import { TagName } from "../components/TagName";
 import { Thumb } from "../components/Thumb";
 import { WorldDrawer } from "../components/WorldDrawer";
+import { VrchatSearchList } from "../components/VrchatSearchList";
 import { useWorldSelection } from "../useWorldSelection";
 import { useInstanceType, useOwnUserId } from "../useOwnUserId";
 
 type Layout = "list" | "gallery";
+type SearchMode = "library" | "vrchat";
 
 const CARD_SIZE_MIN = 160;
 const CARD_SIZE_MAX = 520;
@@ -70,6 +75,7 @@ export function WorldsView({
   revision,
   onOpenPicture,
   onOpenWorldGallery,
+  onOpenSettings,
 }: {
   active: boolean;
   focusId: string | null;
@@ -77,9 +83,21 @@ export function WorldsView({
   revision: number;
   onOpenPicture?: (path: string) => void;
   onOpenWorldGallery?: (worldId: string) => void;
+  onOpenSettings: () => void;
 }) {
   const [queryDraft, setQueryDraft] = useState("");
   const [query, setQuery] = useState("");
+  const [searchMode, setSearchMode] = useState<SearchMode>("library");
+  const [remoteQuery, setRemoteQuery] = useState("");
+  const [remoteHits, setRemoteHits] = useState<VrchatWorldHit[]>([]);
+  const [remoteHasMore, setRemoteHasMore] = useState(false);
+  const [remoteLoading, setRemoteLoading] = useState(false);
+  const [remoteError, setRemoteError] = useState<string | null>(null);
+  const [remoteAddingId, setRemoteAddingId] = useState<string | null>(null);
+  const [remoteOpeningId, setRemoteOpeningId] = useState<string | null>(null);
+  const [remoteSignedIn, setRemoteSignedIn] = useState<boolean | null>(null);
+  const remoteToken = useRef(0);
+  const remoteOffset = useRef(0);
   const [tags, setTags] = useState<string[]>([]);
   const [platforms, setPlatforms] = useState<string[]>([]);
   const [releaseStatuses, setReleaseStatuses] = useState<string[]>([]);
@@ -95,6 +113,7 @@ export function WorldsView({
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [lastSelectedId, setLastSelectedId] = useState<string | null>(null);
   const [selected, setSelected] = useState<World | null>(null);
+  const [previewing, setPreviewing] = useState(false);
   const [closing, setClosing] = useState(false);
   const [drawerKey, setDrawerKey] = useState(0);
   const [drawerPinned, setDrawerPinned] = useState(false);
@@ -135,9 +154,73 @@ export function WorldsView({
     queryDraft.trim().length > 0;
 
   useEffect(() => {
+    if (searchMode !== "library") {
+      return;
+    }
     const handle = window.setTimeout(() => setQuery(queryDraft), 250);
     return () => window.clearTimeout(handle);
-  }, [queryDraft]);
+  }, [queryDraft, searchMode]);
+
+  useEffect(() => {
+    if (searchMode !== "vrchat") {
+      return;
+    }
+    const handle = window.setTimeout(() => setRemoteQuery(queryDraft.trim()), 400);
+    return () => window.clearTimeout(handle);
+  }, [queryDraft, searchMode]);
+
+  useEffect(() => {
+    if (!active || searchMode !== "vrchat") {
+      return;
+    }
+    let cancelled = false;
+    authAccount()
+      .then((account) => {
+        if (!cancelled) {
+          setRemoteSignedIn(account != null);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setRemoteSignedIn(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [active, searchMode]);
+
+  useEffect(() => {
+    if (searchMode !== "vrchat" || remoteSignedIn !== true) {
+      return;
+    }
+    const token = ++remoteToken.current;
+    remoteOffset.current = 0;
+    setRemoteLoading(remoteQuery.length >= 2);
+    setRemoteError(null);
+    worldsVrchatSearch(remoteQuery, 0)
+      .then((page) => {
+        if (token !== remoteToken.current) {
+          return;
+        }
+        setRemoteHits(page.hits);
+        setRemoteHasMore(page.hasMore);
+        remoteOffset.current = 20;
+      })
+      .catch((reason: unknown) => {
+        if (token !== remoteToken.current) {
+          return;
+        }
+        setRemoteHits([]);
+        setRemoteHasMore(false);
+        setRemoteError(messageOf(reason));
+      })
+      .finally(() => {
+        if (token === remoteToken.current) {
+          setRemoteLoading(false);
+        }
+      });
+  }, [searchMode, remoteQuery, remoteSignedIn]);
 
   useEffect(() => {
     let cancelled = false;
@@ -288,6 +371,7 @@ export function WorldsView({
         closingRef.current = false;
         setClosing(false);
         setDrawerKey((key) => key + 1);
+        setPreviewing(false);
         setSelected(world);
         setSelectedId(world.id);
         window.requestAnimationFrame(() => {
@@ -319,6 +403,7 @@ export function WorldsView({
         closingRef.current = false;
         setClosing(false);
         setDrawerKey((key) => key + 1);
+        setPreviewing(false);
         setSelected(outcome.world);
         setSelectedId(outcome.world.id);
         void refreshMeta();
@@ -354,6 +439,7 @@ export function WorldsView({
       }
       closingRef.current = false;
       setClosing(false);
+      setPreviewing(false);
       setSelected(found);
       return;
     }
@@ -377,6 +463,7 @@ export function WorldsView({
         closingRef.current = false;
         setClosing(false);
         setDrawerKey((key) => key + 1);
+        setPreviewing(false);
         setSelected(world);
         setSelectedId(world.id);
         onFocusHandled();
@@ -444,9 +531,9 @@ export function WorldsView({
       if (!(target instanceof Element)) {
         return;
       }
-      // `.selection-bar` must be here: without it, pressing any button in the bar
-      // clears the selection on pointerdown, before that button's click runs.
-      if (target.closest(".rail, .drawer, .card, .row, .presence-card, .selection-bar")) {
+      // `.selection-bar` and `.remote-list` must be here: without them, pressing a
+      // button in either clears the selection on pointerdown, before that click runs.
+      if (target.closest(".rail, .drawer, .card, .row, .remote-list, .presence-card, .selection-bar")) {
         return;
       }
       selection.clear();
@@ -461,7 +548,7 @@ export function WorldsView({
   }, [active, selectedId, selection]);
 
   const virtualizer = useVirtualizer({
-    count: layout === "list" ? worlds.length : 0,
+    count: searchMode === "library" && layout === "list" ? worlds.length : 0,
     getScrollElement: () => parentRef.current,
     estimateSize: () => 96,
     overscan: 8,
@@ -488,6 +575,11 @@ export function WorldsView({
       return;
     }
     setSelectedId((current) => (current === id ? null : id));
+  }
+
+  function showLibrary() {
+    setSearchMode("library");
+    setQuery(queryDraft);
   }
 
   function filterAuthor(world: World) {
@@ -560,6 +652,7 @@ export function WorldsView({
   }
 
   function filterTag(tag: string, shift: boolean) {
+    showLibrary();
     setTags((current) => {
       if (!tag) {
         return [];
@@ -575,6 +668,7 @@ export function WorldsView({
     });
   }
   function applyFilter(filter: SavedFilter) {
+    showLibrary();
     const nextSort = isSortKey(filter.sort) ? filter.sort : "added";
     setQueryDraft(filter.query);
     setQuery(filter.query);
@@ -709,6 +803,7 @@ export function WorldsView({
   function replaceWorld(world: World) {
     setWorlds((current) => current.map((item) => (item.id === world.id ? world : item)));
     setPresenceWorld((current) => (current?.id === world.id ? world : current));
+    setPreviewing(false);
     setSelectedId(world.id);
     setSelected(world);
   }
@@ -738,6 +833,7 @@ export function WorldsView({
     setError(null);
     try {
       const outcome = await worldAdd(value);
+      setPreviewing(false);
       setSelectedId(outcome.world.id);
       setSelected(outcome.world);
       if (presence?.worldId === outcome.world.id) {
@@ -773,6 +869,101 @@ export function WorldsView({
     } finally {
       addingRef.current = false;
       setAdding(false);
+    }
+  }
+
+  async function addRemote(hit: VrchatWorldHit) {
+    if (addingRef.current) {
+      return;
+    }
+    addingRef.current = true;
+    setRemoteAddingId(hit.id);
+    setNotice(null);
+    setError(null);
+    try {
+      const outcome = await worldAdd(hit.id);
+      if (outcome.ok) {
+        setNotice(`Added ${outcome.world.name || outcome.world.id}`);
+        setRemoteHits((current) =>
+          current.map((item) =>
+            item.id === outcome.world.id
+              ? {
+                  ...item,
+                  inLibrary: true,
+                  name: outcome.world.name || item.name,
+                }
+              : item,
+          ),
+        );
+        setSelected((current) => (current?.id === outcome.world.id ? outcome.world : current));
+        setPreviewing((open) => (open && hit.id === outcome.world.id ? false : open));
+        const rows = await worldsSearch({
+          query,
+          tags,
+          platforms,
+          releaseStatuses,
+          favoritedOnly,
+          neverVisited,
+          untagged,
+          authorId,
+          authorName,
+          sort,
+        });
+        setWorlds(rows);
+        await refreshMeta();
+      } else {
+        setError(outcome.message);
+      }
+    } catch (reason) {
+      setError(messageOf(reason));
+    } finally {
+      addingRef.current = false;
+      setRemoteAddingId(null);
+    }
+  }
+
+  async function loadMoreRemote() {
+    if (remoteLoading || !remoteHasMore) {
+      return;
+    }
+    const token = remoteToken.current;
+    const offset = remoteOffset.current;
+    setRemoteLoading(true);
+    setRemoteError(null);
+    try {
+      const page = await worldsVrchatSearch(remoteQuery, offset);
+      if (token !== remoteToken.current) {
+        return;
+      }
+      setRemoteHits((current) => [...current, ...page.hits]);
+      setRemoteHasMore(page.hasMore);
+      remoteOffset.current = offset + 20;
+    } catch (reason) {
+      if (token === remoteToken.current) {
+        setRemoteError(messageOf(reason));
+      }
+    } finally {
+      if (token === remoteToken.current) {
+        setRemoteLoading(false);
+      }
+    }
+  }
+
+  async function openRemote(hit: VrchatWorldHit) {
+    setRemoteOpeningId(hit.id);
+    setError(null);
+    try {
+      const world = hit.inLibrary ? await worldGet(hit.id) : await worldPreview(hit.id);
+      closingRef.current = false;
+      setClosing(false);
+      setDrawerKey((key) => key + 1);
+      setPreviewing(!hit.inLibrary);
+      setSelectedId(world.id);
+      setSelected(world);
+    } catch (reason) {
+      setError(messageOf(reason));
+    } finally {
+      setRemoteOpeningId(null);
     }
   }
 
@@ -999,6 +1190,9 @@ export function WorldsView({
         searchRef.current?.select();
         return;
       }
+      if (searchMode === "vrchat") {
+        return;
+      }
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a") {
         if (typing || document.querySelector(".menu-panel")) {
           return;
@@ -1029,7 +1223,7 @@ export function WorldsView({
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [active, layout, selectedId, worlds, virtualizer, selection]);
+  }, [active, layout, selectedId, worlds, virtualizer, selection, searchMode]);
 
   return (
     <div className={drawerPinned && selected ? "workspace pinned" : "workspace"}>
@@ -1072,7 +1266,10 @@ export function WorldsView({
                   type="button"
                   className={platforms.includes(platform.id) ? "chip on" : "chip"}
                   aria-pressed={platforms.includes(platform.id)}
-                  onClick={() => toggleIn(platforms, platform.id, setPlatforms)}
+                  onClick={() => {
+                    showLibrary();
+                    toggleIn(platforms, platform.id, setPlatforms);
+                  }}
                 >
                   {platform.label}
                 </button>
@@ -1085,7 +1282,10 @@ export function WorldsView({
                   type="button"
                   className={releaseStatuses.includes(status) ? "chip on" : "chip"}
                   aria-pressed={releaseStatuses.includes(status)}
-                  onClick={() => toggleIn(releaseStatuses, status, setReleaseStatuses)}
+                  onClick={() => {
+                    showLibrary();
+                    toggleIn(releaseStatuses, status, setReleaseStatuses);
+                  }}
                 >
                   {status}
                 </button>
@@ -1096,7 +1296,10 @@ export function WorldsView({
                 type="button"
                 className={favoritedOnly ? "chip on" : "chip"}
                 aria-pressed={favoritedOnly}
-                onClick={() => setFavoritedOnly((value) => !value)}
+                onClick={() => {
+                  showLibrary();
+                  setFavoritedOnly((value) => !value);
+                }}
               >
                 Favorited
               </button>
@@ -1104,7 +1307,10 @@ export function WorldsView({
                 type="button"
                 className={neverVisited ? "chip on" : "chip"}
                 aria-pressed={neverVisited}
-                onClick={() => setNeverVisited((value) => !value)}
+                onClick={() => {
+                  showLibrary();
+                  setNeverVisited((value) => !value);
+                }}
                 title="Worlds with no visit recorded"
               >
                 Unvisited
@@ -1113,7 +1319,10 @@ export function WorldsView({
                 type="button"
                 className={untagged ? "chip on" : "chip"}
                 aria-pressed={untagged}
-                onClick={() => setUntagged((value) => !value)}
+                onClick={() => {
+                  showLibrary();
+                  setUntagged((value) => !value);
+                }}
                 title="Worlds with none of your tags"
               >
                 Untagged
@@ -1135,19 +1344,40 @@ export function WorldsView({
             ref={searchRef}
             className="search"
             value={queryDraft}
-            placeholder="Search worlds, #tags, AND / OR / NOT"
+            placeholder={searchMode === "vrchat" ? "Search VRChat by world name" : "Search worlds, #tags, AND / OR / NOT"}
             onChange={(event) => setQueryDraft(event.target.value)}
-            aria-label="Search worlds"
+            aria-label={searchMode === "vrchat" ? "Search VRChat by world name" : "Search worlds"}
           />
-          <SavedMenu
-            filters={savedFilters}
-            filtersActive={filtersActive}
-            onApply={applyFilter}
-            onSave={saveCurrentFilter}
-            onDelete={deleteSavedFilter}
-          />
+          <div className="switcher" role="group" aria-label="Search source">
+            <button
+              type="button"
+              className={searchMode === "library" ? "on" : undefined}
+              aria-pressed={searchMode === "library"}
+              onClick={showLibrary}
+            >
+              Library
+            </button>
+            <button
+              type="button"
+              className={searchMode === "vrchat" ? "on" : undefined}
+              aria-pressed={searchMode === "vrchat"}
+              onClick={() => setSearchMode("vrchat")}
+            >
+              VRChat
+            </button>
+          </div>
+          {searchMode === "library" ? (
+            <SavedMenu
+              filters={savedFilters}
+              filtersActive={filtersActive}
+              onApply={applyFilter}
+              onSave={saveCurrentFilter}
+              onDelete={deleteSavedFilter}
+            />
+          ) : null}
         </div>
-        {tags.length > 0 || filtersActive ? (
+        {searchMode === "vrchat" ? <p className="hint search-hint">Library filters are paused.</p> : null}
+        {searchMode === "library" && (tags.length > 0 || filtersActive) ? (
           <div className="chip-row active-tags">
             {authorName ? (
               <button
@@ -1186,7 +1416,7 @@ export function WorldsView({
             ) : null}
           </div>
         ) : null}
-        {selection.active ? (
+        {searchMode === "library" && selection.active ? (
           <SelectionBar
             count={selection.selected.size}
             tags={selectionTags}
@@ -1203,9 +1433,25 @@ export function WorldsView({
         <div className="list-meta">
           {/* The bar carries its own count, so the plain one steps aside. The row
               itself stays so the sort controls do not jump when selecting. */}
-          <span>{selection.active ? null : loadedOnce ? countLabel : "Loading library…"}</span>
+          <span>
+            {searchMode === "vrchat"
+              ? remoteSignedIn === false
+                ? null
+                : remoteLoading
+                  ? "Searching VRChat…"
+                  : remoteQuery.length < 2
+                    ? null
+                    : `${remoteHits.length} ${remoteHits.length === 1 ? "world" : "worlds"}`
+              : selection.active
+                ? null
+                : loadedOnce
+                  ? countLabel
+                  : "Loading library…"}
+          </span>
           <div className="meta-side">
             {notice ? <span className="notice">{notice}</span> : null}
+            {searchMode === "library" ? (
+            <>
             <label className="sort">
               <select
                 value={sort}
@@ -1255,12 +1501,46 @@ export function WorldsView({
                 />
               </label>
             ) : null}
+            </>
+            ) : null}
           </div>
         </div>
         {error ? <p className="banner">{error}</p> : null}
 
         <div className="list" ref={parentRef}>
-          {loadedOnce && worlds.length === 0 ? (
+          {searchMode === "vrchat" ? (
+            remoteSignedIn === false ? (
+              <VrchatSearchList
+                query=""
+                hits={[]}
+                loading={false}
+                error="Sign in to VRChat in Settings first."
+                hasMore={false}
+                addingId={null}
+                openingId={null}
+                selectedId={null}
+                onAdd={() => {}}
+                onOpen={() => {}}
+                onMore={() => {}}
+                onOpenSettings={onOpenSettings}
+              />
+            ) : (
+              <VrchatSearchList
+                query={remoteQuery}
+                hits={remoteHits}
+                loading={remoteLoading || remoteSignedIn === null}
+                error={remoteError}
+                hasMore={remoteHasMore}
+                addingId={remoteAddingId}
+                openingId={remoteOpeningId}
+                selectedId={selectedId}
+                onAdd={(hit) => void addRemote(hit)}
+                onOpen={(hit) => void openRemote(hit)}
+                onMore={() => void loadMoreRemote()}
+                onOpenSettings={onOpenSettings}
+              />
+            )
+          ) : loadedOnce && worlds.length === 0 ? (
             <div className="empty">
               {filtersActive
                 ? "No worlds match these filters."
@@ -1395,7 +1675,7 @@ export function WorldsView({
         <WorldDrawer
           key={drawerKey}
           world={selected}
-          busy={busyWorlds.has(selected.id)}
+          busy={previewing ? remoteAddingId === selected.id : busyWorlds.has(selected.id)}
           onOpenPicture={onOpenPicture}
           onOpenWorldGallery={onOpenWorldGallery}
           closing={closing}
@@ -1416,6 +1696,26 @@ export function WorldsView({
           onNote={(id, next) => void saveNote(id, next)}
           onFilterTag={filterTag}
           onFilterAuthor={() => filterAuthor(selected)}
+          preview={previewing}
+          onAdd={() => {
+            if (selected) {
+              void addRemote({
+                id: selected.id,
+                name: selected.name,
+                authorId: selected.authorId,
+                authorName: selected.authorName,
+                favorites: selected.apiFavoriteCount,
+                visits: selected.visits,
+                thumbnailUrl: selected.thumbnailImageUrl,
+                description: selected.description,
+                capacity: selected.capacity,
+                publicationDate: selected.publicationDate,
+                platforms: selected.platforms,
+                authorTags: [],
+                inLibrary: false,
+              });
+            }
+          }}
         />
       ) : null}
     </div>
