@@ -618,6 +618,46 @@ textarea {
   padding: 28px 8px 8px;
 }
 
+.picture-fav {
+  position: absolute;
+  top: 0;
+  right: 2px;
+  z-index: 2;
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.92);
+  opacity: 0;
+}
+
+.picture-fav svg {
+  display: block;
+  filter: drop-shadow(0 1px 1px rgba(0, 0, 0, 0.55));
+}
+
+.picture-fav:where(:not(:disabled):not([aria-disabled="true"])):is(:hover, :focus-visible, :active) {
+  box-shadow: none;
+  translate: none;
+}
+
+.picture-card:hover .picture-fav,
+.picture-card:focus-within .picture-fav {
+  opacity: 0.55;
+}
+
+.picture-fav.on,
+.picture-card:hover .picture-fav.on,
+.picture-card:focus-within .picture-fav.on {
+  opacity: 1;
+  color: #f2c14e;
+}
+
 .card-sub {
   font-size: 12px;
 }

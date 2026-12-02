@@ -140,7 +140,7 @@ pub fn init(connection: &Connection) -> Result<(), String> {
         // column, so a lower stamp replays migrations against columns that
         // exist and fails on the first non-idempotent `ALTER TABLE ... ADD`.
         connection
-            .pragma_update(None, "user_version", 14_i64)
+            .pragma_update(None, "user_version", 15_i64)
             .map_err(|error| error.to_string())?;
     } else if version < 2 {
         connection
@@ -463,6 +463,29 @@ pub fn init(connection: &Connection) -> Result<(), String> {
             .map_err(|error| error.to_string())?;
         connection
             .pragma_update(None, "user_version", 14_i64)
+            .map_err(|error| error.to_string())?;
+    }
+    if version != 0 && version < 15 {
+        // A local flag, like worlds.favorited. The indexer never writes it, so
+        // a refresh leaves favorites in place. Fixtures that skip the pictures
+        // table (they start mid-chain) have nothing to alter.
+        let has_pictures: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'pictures'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        if has_pictures != 0 {
+            connection
+                .execute_batch(
+                    "ALTER TABLE pictures ADD COLUMN favorited INTEGER NOT NULL DEFAULT 0 CHECK (favorited IN (0, 1));
+                     CREATE INDEX IF NOT EXISTS idx_pictures_favorited ON pictures(favorited);",
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        connection
+            .pragma_update(None, "user_version", 15_i64)
             .map_err(|error| error.to_string())?;
     }
     Ok(())
@@ -1763,12 +1786,12 @@ mod tests {
         let version: i64 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 14);
+        assert_eq!(version, 15);
         init(&connection).unwrap();
         let version: i64 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 14);
+        assert_eq!(version, 15);
     }
 
     #[test]
@@ -1796,7 +1819,7 @@ mod tests {
         let version: i64 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 14);
+        assert_eq!(version, 15);
         // The table is usable, and a second run is a no-op.
         let columns: i64 = connection
             .query_row(
@@ -1835,7 +1858,7 @@ mod tests {
         let version: i64 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 14);
+        assert_eq!(version, 15);
         // `color` is gone, and the row survived with its tile intact.
         let has_color: i64 = connection
             .query_row(
@@ -1854,6 +1877,39 @@ mod tests {
             .unwrap();
         assert_eq!(path, "a.png");
         assert_eq!(thumb.as_deref(), Some("C:/tiles/a.jpg"));
+    }
+
+    #[test]
+    fn a_version_fourteen_database_gains_picture_favorites() {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE pictures (
+                    path TEXT PRIMARY KEY, file_name TEXT NOT NULL,
+                    file_size INTEGER NOT NULL, modified_at INTEGER NOT NULL,
+                    taken_at TEXT, width INTEGER, height INTEGER,
+                    world_id TEXT NOT NULL DEFAULT '', world_name TEXT NOT NULL DEFAULT '',
+                    author_id TEXT NOT NULL DEFAULT '', author_name TEXT NOT NULL DEFAULT '',
+                    instance_id TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '',
+                    players TEXT NOT NULL DEFAULT '[]', search_text TEXT NOT NULL DEFAULT '',
+                    indexed_at TEXT NOT NULL
+                );
+                INSERT INTO pictures (path, file_name, file_size, modified_at, indexed_at)
+                    VALUES ('a.png', 'a.png', 1, 1, '');
+                PRAGMA user_version = 14;",
+            )
+            .unwrap();
+
+        init(&connection).unwrap();
+
+        let version: i64 = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 15);
+        let favorited: i64 = connection
+            .query_row("SELECT favorited FROM pictures WHERE path = 'a.png'", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(favorited, 0);
     }
 
     #[test]
@@ -1905,7 +1961,7 @@ mod tests {
         let version: i64 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 14);
+        assert_eq!(version, 15);
         // The existing visit survives with an unknown duration and a log
         // origin, which is the only way it could have been recorded.
         let (duration, source): (Option<i64>, String) = connection

@@ -854,6 +854,8 @@ pub struct PictureQuery {
     pub include_without_metadata: bool,
     #[serde(default)]
     pub include_stickers: bool,
+    #[serde(default)]
+    pub favorited_only: bool,
 }
 
 #[tauri::command]
@@ -879,6 +881,7 @@ pub fn pictures_search(state: State<AppState>, query: PictureQuery) -> Result<Ve
         &query.months,
         query.include_without_metadata,
         query.include_stickers,
+        query.favorited_only,
     )
 }
 
@@ -889,6 +892,7 @@ pub fn pictures_months(
     world_id: String,
     include_without_metadata: bool,
     include_stickers: bool,
+    favorited_only: bool,
 ) -> Result<Vec<pictures::MonthCount>, String> {
     let connection = lock_db(&state)?;
     pictures::months(
@@ -897,7 +901,19 @@ pub fn pictures_months(
         &world_id,
         include_without_metadata,
         include_stickers,
+        favorited_only,
     )
+}
+
+#[tauri::command]
+pub fn picture_set_favorite(
+    state: State<AppState>,
+    path: String,
+    favorited: bool,
+) -> Result<pictures::PictureDetail, String> {
+    let connection = lock_db(&state)?;
+    pictures::set_favorite(&connection, &path, favorited)?;
+    pictures::get(&connection, &path)?.ok_or_else(|| "That picture is not in the library.".to_string())
 }
 
 #[tauri::command]
@@ -1445,7 +1461,7 @@ fn vr_receipt_preview_inner(
         Some(path) => pictures::get(&connection, &path)?
             .ok_or_else(|| "That picture is not in the library.".to_string())?,
         None => {
-            let found = pictures::search(&connection, "", "taken", "", &[], false, false)?;
+            let found = pictures::search(&connection, "", "taken", "", &[], false, false, false)?;
             found
                 .into_iter()
                 .next()

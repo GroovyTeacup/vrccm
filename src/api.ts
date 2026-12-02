@@ -156,9 +156,10 @@ export function picturesSearch(
   months: string[],
   includeWithoutMetadata: boolean,
   includeStickers: boolean,
+  favoritedOnly: boolean,
 ): Promise<Picture[]> {
   return invoke("pictures_search", {
-    query: { query, sort, worldId, months, includeWithoutMetadata, includeStickers },
+    query: { query, sort, worldId, months, includeWithoutMetadata, includeStickers, favoritedOnly },
   });
 }
 
@@ -167,8 +168,13 @@ export function picturesMonths(
   worldId: string,
   includeWithoutMetadata: boolean,
   includeStickers: boolean,
+  favoritedOnly: boolean,
 ): Promise<MonthCount[]> {
-  return invoke("pictures_months", { query, worldId, includeWithoutMetadata, includeStickers });
+  return invoke("pictures_months", { query, worldId, includeWithoutMetadata, includeStickers, favoritedOnly });
+}
+
+export function pictureSetFavorite(path: string, favorited: boolean): Promise<PictureDetail> {
+  return invoke("picture_set_favorite", { path, favorited });
 }
 
 export function picturesCount(): Promise<number> {

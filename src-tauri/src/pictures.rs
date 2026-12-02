@@ -29,6 +29,8 @@ pub struct Picture {
     /// Absolute path of the cached tile, when one has been made. The grid draws
     /// this instead of the original, which is the whole point of the pipeline.
     pub thumb: Option<String>,
+    /// Local flag. The indexer never writes it, so a refresh leaves it set.
+    pub favorited: bool,
 }
 
 /// The join that decides whether a cached tile belongs to the picture on the
@@ -75,6 +77,7 @@ pub struct PictureDetail {
     pub instance_id: String,
     pub note: String,
     pub players: Vec<PicturePlayer>,
+    pub favorited: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -134,13 +137,27 @@ pub fn get(connection: &Connection, path: &str) -> Result<Option<PictureDetail>,
     connection
         .query_row(
             "SELECT path, file_name, file_size, taken_at, width, height,
-                    world_id, world_name, author_id, author_name, instance_id, note, players
+                    world_id, world_name, author_id, author_name, instance_id, note, players,
+                    favorited
              FROM pictures WHERE path = ?1",
             params![path],
             read_detail,
         )
         .optional()
         .map_err(|error| error.to_string())
+}
+
+pub fn set_favorite(connection: &Connection, path: &str, favorited: bool) -> Result<(), String> {
+    let changed = connection
+        .execute(
+            "UPDATE pictures SET favorited = ?2 WHERE path = ?1",
+            params![path, if favorited { 1 } else { 0 }],
+        )
+        .map_err(|error| error.to_string())?;
+    if changed == 0 {
+        return Err("That picture is not in the library.".into());
+    }
+    Ok(())
 }
 
 pub fn for_world(
@@ -158,7 +175,7 @@ pub fn for_world(
     let mut statement = connection
         .prepare(&format!(
             "SELECT p.path, p.file_name, p.taken_at, p.width, p.height, p.world_id, p.world_name,
-                    p.author_id, p.author_name, t.thumb_file
+                    p.author_id, p.author_name, t.thumb_file, p.favorited
              FROM pictures p {THUMB_JOIN}
              WHERE p.world_id = ?1
              ORDER BY p.taken_at IS NULL, p.taken_at DESC, p.path ASC
@@ -181,9 +198,12 @@ const METADATA_FLAG: &str = "CASE WHEN world_id != '' OR world_name != '' OR aut
                               OR instance_id != '' OR note != '' OR players NOT IN ('', '[]')
                          THEN 1 ELSE 0 END";
 
-fn filter_sql(query: &str, world_id: &str, months: &[String]) -> (String, Vec<String>) {
+fn filter_sql(query: &str, world_id: &str, months: &[String], favorited_only: bool) -> (String, Vec<String>) {
     let mut sql = String::new();
     let mut values: Vec<String> = Vec::new();
+    if favorited_only {
+        sql.push_str(" AND favorited = 1");
+    }
     for word in query.split_whitespace() {
         sql.push_str(" AND search_text LIKE ? ESCAPE '\\'");
         values.push(like_pattern(&word.to_lowercase()));
@@ -216,8 +236,9 @@ pub fn months(
     world_id: &str,
     include_without_metadata: bool,
     include_stickers: bool,
+    favorited_only: bool,
 ) -> Result<Vec<MonthCount>, String> {
-    let (filters, values) = filter_sql(query, world_id, &[]);
+    let (filters, values) = filter_sql(query, world_id, &[], favorited_only);
     let sql = format!(
         "SELECT substr(taken_at, 1, 7) AS month, file_name, {METADATA_FLAG}
          FROM pictures WHERE taken_at IS NOT NULL AND taken_at != ''{filters}"
@@ -268,11 +289,12 @@ pub fn search(
     months: &[String],
     include_without_metadata: bool,
     include_stickers: bool,
+    favorited_only: bool,
 ) -> Result<Vec<Picture>, String> {
-    let (filters, values) = filter_sql(query, world_id, months);
+    let (filters, values) = filter_sql(query, world_id, months, favorited_only);
     let mut sql = format!(
         "SELECT p.path, p.file_name, p.taken_at, p.width, p.height, p.world_id, p.world_name,
-                p.author_id, p.author_name, t.thumb_file, {METADATA_FLAG}
+                p.author_id, p.author_name, t.thumb_file, p.favorited, {METADATA_FLAG}
          FROM pictures p {THUMB_JOIN}
          WHERE 1 = 1{filters}"
     );
@@ -281,7 +303,7 @@ pub fn search(
     let mut statement = connection.prepare(&sql).map_err(|error| error.to_string())?;
     let mapped = statement
         .query_map(rusqlite::params_from_iter(values.iter()), |row| {
-            Ok((read_picture(row)?, row.get::<_, i64>(10)? != 0))
+            Ok((read_picture(row)?, row.get::<_, i64>(11)? != 0))
         })
         .map_err(|error| error.to_string())?;
     let rows = mapped
@@ -924,6 +946,7 @@ fn read_detail(row: &rusqlite::Row<'_>) -> rusqlite::Result<PictureDetail> {
         instance_id: row.get(10)?,
         note: row.get(11)?,
         players: parse_players(&players),
+        favorited: row.get::<_, i64>(13)? != 0,
     })
 }
 
@@ -964,6 +987,7 @@ fn read_picture(row: &rusqlite::Row<'_>) -> rusqlite::Result<Picture> {
         author_id: row.get(7)?,
         author_name: row.get(8)?,
         thumb: row.get(9)?,
+        favorited: row.get::<_, i64>(10)? != 0,
     })
 }
 fn search_blob(shot: &Shot, file_name: &str, path: &str) -> String {
@@ -1614,7 +1638,7 @@ mod tests {
             )
             .unwrap();
 
-        let found = search(&connection, "", "file", "", &[], false, false).unwrap();
+        let found = search(&connection, "", "file", "", &[], false, false, false).unwrap();
         let one = found.iter().find(|picture| picture.file_name == "one.png").unwrap();
         assert_eq!(one.thumb.as_deref(), Some("C:/tiles/one.jpg"));
         // The stale stamp means no tile: the file changed since it was made.
@@ -1660,17 +1684,17 @@ mod tests {
                 ],
             )
             .unwrap();
-        let found = search(&connection, "player01", "taken", "", &[], false, false).unwrap();
+        let found = search(&connection, "player01", "taken", "", &[], false, false, false).unwrap();
         assert_eq!(found.len(), 1);
-        assert!(search(&connection, "missing-person", "taken", "", &[], false, false).unwrap().is_empty());
-        assert_eq!(search(&connection, "wrld_00000000", "world", "", &[], false, false).unwrap().len(), 1);
+        assert!(search(&connection, "missing-person", "taken", "", &[], false, false, false).unwrap().is_empty());
+        assert_eq!(search(&connection, "wrld_00000000", "world", "", &[], false, false, false).unwrap().len(), 1);
         assert_eq!(
-            search(&connection, "", "taken", "wrld_00000000-0000-4000-8000-000000000001", &[], false, false)
+            search(&connection, "", "taken", "wrld_00000000-0000-4000-8000-000000000001", &[], false, false, false)
                 .unwrap()
                 .len(),
             1
         );
-        assert!(search(&connection, "", "taken", "wrld_other", &[], false, false).unwrap().is_empty());
+        assert!(search(&connection, "", "taken", "wrld_other", &[], false, false, false).unwrap().is_empty());
     }
 
     #[test]
@@ -1693,7 +1717,7 @@ mod tests {
                 .unwrap();
         }
         let names = |months: &[String]| {
-            search(&connection, "", "taken", "", months, false, false)
+            search(&connection, "", "taken", "", months, false, false, false)
                 .unwrap()
                 .into_iter()
                 .map(|picture| picture.file_name)
@@ -1710,7 +1734,7 @@ mod tests {
         assert!(names(&["2025-01".to_string()]).is_empty());
         assert_eq!(names(&[]).len(), 3);
         assert_eq!(
-            months(&connection, "", "", false, false).unwrap(),
+            months(&connection, "", "", false, false, false).unwrap(),
             vec![
                 MonthCount {
                     month: "2026-11".into(),
@@ -1744,10 +1768,10 @@ mod tests {
                 .unwrap();
         }
         // Hidden by default: neither has metadata and the second is a sticker.
-        assert!(months(&connection, "", "", false, false).unwrap().is_empty());
+        assert!(months(&connection, "", "", false, false, false).unwrap().is_empty());
         // "No metadata" alone reveals the pre-metadata shot but not the sticker.
         assert_eq!(
-            months(&connection, "", "", true, false).unwrap(),
+            months(&connection, "", "", true, false, false).unwrap(),
             vec![MonthCount {
                 month: "2022-03".into(),
                 count: 1
@@ -1755,7 +1779,7 @@ mod tests {
         );
         // "Stickers" alone reveals only the sticker.
         assert_eq!(
-            months(&connection, "", "", false, true).unwrap(),
+            months(&connection, "", "", false, true, false).unwrap(),
             vec![MonthCount {
                 month: "2022-03".into(),
                 count: 1
@@ -1763,7 +1787,7 @@ mod tests {
         );
         // Both toggles reveal both.
         assert_eq!(
-            months(&connection, "", "", true, true).unwrap(),
+            months(&connection, "", "", true, true, false).unwrap(),
             vec![MonthCount {
                 month: "2022-03".into(),
                 count: 2
@@ -1771,10 +1795,10 @@ mod tests {
         );
         // The counts agree with what the gallery actually returns.
         assert_eq!(
-            search(&connection, "", "taken", "", &[], true, true).unwrap().len(),
+            search(&connection, "", "taken", "", &[], true, true, false).unwrap().len(),
             2
         );
-        assert!(search(&connection, "", "taken", "", &[], false, false).unwrap().is_empty());
+        assert!(search(&connection, "", "taken", "", &[], false, false, false).unwrap().is_empty());
     }
 
     #[test]
@@ -1844,7 +1868,7 @@ mod tests {
         );
 
         let names = |plain, stickers| {
-            search(&connection, "", "file", "", &[], plain, stickers)
+            search(&connection, "", "file", "", &[], plain, stickers, false)
                 .unwrap()
                 .into_iter()
                 .map(|picture| picture.file_name)
@@ -1930,5 +1954,47 @@ mod tests {
     #[test]
     fn strip_refuses_files_that_are_not_png() {
         assert!(strip_png_metadata(b"not a png at all").is_err());
+    }
+
+    #[test]
+    fn favorite_survives_reindex_and_filters_search_and_months() {
+        let connection = crate::db::open_memory().unwrap();
+        let dir = std::env::temp_dir().join(format!("vrccm-fav-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let kept = dir.join("VRChat_2024-01-02_03-04-05.000_1920x1080.png");
+        let other = dir.join("VRChat_2024-02-03_03-04-05.000_1920x1080.png");
+        let bytes = b"\x89PNG\r\n\x1a\nnot-a-real-png";
+        std::fs::write(&kept, bytes).unwrap();
+        std::fs::write(&other, bytes).unwrap();
+        let folder = dir.to_string_lossy().to_string();
+        let folders = vec![folder];
+        assert!(index_path(&connection, &kept, &folders).unwrap());
+        assert!(index_path(&connection, &other, &folders).unwrap());
+
+        let kept_key = kept.to_string_lossy().to_string();
+        set_favorite(&connection, &kept_key, true).unwrap();
+        // A changed file re-runs the conflict upsert. The flag is not in that
+        // update, so it has to still be set afterwards.
+        std::fs::write(&kept, b"\x89PNG\r\n\x1a\nnot-a-real-png-changed").unwrap();
+        assert!(index_path(&connection, &kept, &folders).unwrap());
+
+        let detail = get(&connection, &kept_key).unwrap().unwrap();
+        assert!(detail.favorited);
+        let only = search(&connection, "", "taken", "", &[], true, true, true).unwrap();
+        assert_eq!(only.len(), 1);
+        assert!(only[0].favorited);
+        assert_eq!(only[0].path, kept_key);
+        let counts = months(&connection, "", "", true, true, true).unwrap();
+        assert_eq!(
+            counts,
+            vec![MonthCount {
+                month: "2024-01".into(),
+                count: 1
+            }]
+        );
+        let all = months(&connection, "", "", true, true, false).unwrap();
+        assert_eq!(all.iter().map(|row| row.count).sum::<i64>(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

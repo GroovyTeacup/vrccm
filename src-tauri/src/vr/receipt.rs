@@ -127,6 +127,7 @@ mod tests {
             instance_id: "12345~region(us)".into(),
             note: String::new(),
             players: Vec::new(),
+            favorited: false,
         }
     }
 

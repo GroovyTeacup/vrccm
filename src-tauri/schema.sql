@@ -101,11 +101,13 @@ CREATE TABLE IF NOT EXISTS pictures (
     note TEXT NOT NULL DEFAULT '',
     players TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(players)),
     search_text TEXT NOT NULL DEFAULT '',
-    indexed_at TEXT NOT NULL
+    indexed_at TEXT NOT NULL,
+    favorited INTEGER NOT NULL DEFAULT 0 CHECK (favorited IN (0, 1))
 );
 
 CREATE INDEX IF NOT EXISTS idx_pictures_taken ON pictures(taken_at);
 CREATE INDEX IF NOT EXISTS idx_pictures_world_name ON pictures(world_name);
+CREATE INDEX IF NOT EXISTS idx_pictures_favorited ON pictures(favorited);
 
 -- One row per picture that has been through the thumbnail pipeline. The row is
 -- a cache, not a source of truth: a tile is only usable while `file_size` and

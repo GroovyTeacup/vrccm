@@ -233,6 +233,7 @@ pub fn run() {
             commands::world_pictures,
             commands::pictures_search,
             commands::pictures_months,
+            commands::picture_set_favorite,
                 commands::pictures_count,
                 commands::thumbs_request,
                 commands::thumbs_invalidate,

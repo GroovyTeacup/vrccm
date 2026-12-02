@@ -380,6 +380,12 @@ fn dispatch(app: &AppHandle, cmd: &str, args: &Value) -> Result<Value, String> {
             arg!(args, "worldId"),
             arg!(args, "includeWithoutMetadata"),
             arg!(args, "includeStickers"),
+            arg!(args, "favoritedOnly"),
+        )?),
+        "picture_set_favorite" => to_value(commands::picture_set_favorite(
+            state,
+            arg!(args, "path"),
+            arg!(args, "favorited"),
         )?),
         "pictures_count" => to_value(commands::pictures_count(state)?),
         "thumbs_request" => to_value(commands::thumbs_request(

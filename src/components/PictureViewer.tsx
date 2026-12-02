@@ -20,6 +20,7 @@ type Props = {
   onWorldAdded: () => void;
   /** Re-read this picture after its file changed on disk. */
   onMetadataStripped: () => void;
+  onFavorite: (path: string, favorited: boolean) => void;
   detailsPinned: boolean;
   onToggleDetails: () => void;
 };
@@ -34,6 +35,7 @@ export function PictureViewer({
   onOpenWorld,
   onWorldAdded,
   onMetadataStripped,
+  onFavorite,
   detailsPinned,
   onToggleDetails,
 }: Props) {
@@ -351,6 +353,16 @@ export function PictureViewer({
             onClick={onToggleDetails}
           >
             {detailsPinned ? "Unpin" : "Pin"}
+          </button>
+        </div>
+        <div className="action-row">
+          <button
+            type="button"
+            className={summary.favorited ? "primary" : "secondary"}
+            aria-pressed={summary.favorited}
+            onClick={() => onFavorite(summary.path, !summary.favorited)}
+          >
+            {summary.favorited ? "Favorited" : "Favorite"}
           </button>
         </div>
         {error ? <p className="banner">{error}</p> : null}

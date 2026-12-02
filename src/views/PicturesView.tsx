@@ -2,7 +2,7 @@ import { listen } from "@tauri-apps/api/event";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode, type RefObject } from "react";
 
-import { picturesCount, picturesGet, picturesMonths, picturesReindex, picturesReindexIfEmpty, picturesSearch, worldGet } from "../api";import { PictureViewer } from "../components/PictureViewer";
+import { picturesCount, picturesGet, picturesMonths, picturesReindex, picturesReindexIfEmpty, picturesSearch, pictureSetFavorite, worldGet } from "../api";import { PictureViewer } from "../components/PictureViewer";
 import { TileLetter } from "../components/TileLetter";
 import { pageScrollKey } from "../keyboardScroll";
 import { reportThumbError, requestThumbs, seedThumbs, thumbSrc, useThumb } from "../thumbStore";
@@ -114,6 +114,8 @@ export function PicturesView({
   const [visibleMonth, setVisibleMonth] = useState("");
   const [showWithoutMetadata, setShowWithoutMetadata] = useState(false);
   const [showStickers, setShowStickers] = useState(false);
+  const [favoritedOnly, setFavoritedOnly] = useState(false);
+  const [monthReload, setMonthReload] = useState(0);
   const [pictures, setPictures] = useState<Picture[]>([]);
   const [cardSize, setCardSize] = useState(readCardSize);
   const [indexing, setIndexing] = useState(false);
@@ -279,7 +281,7 @@ export function PicturesView({
 
   useEffect(() => {
     let cancelled = false;
-    picturesMonths(query, worldFilter ?? "", showWithoutMetadata, showStickers)
+    picturesMonths(query, worldFilter ?? "", showWithoutMetadata, showStickers, favoritedOnly)
       .then((rows) => {
         if (!cancelled) {
           setMonthCounts(rows);
@@ -293,7 +295,7 @@ export function PicturesView({
     return () => {
       cancelled = true;
     };
-  }, [libraryTick, query, worldFilter, showWithoutMetadata, showStickers]);
+  }, [libraryTick, query, worldFilter, showWithoutMetadata, showStickers, favoritedOnly, monthReload]);
 
   // Drop selected months that no longer have any visible pictures (for example
   // after turning off "No metadata"), so the gallery can't sit on an empty
@@ -313,7 +315,7 @@ export function PicturesView({
     let cancelled = false;
     const generation = searchGen.current + 1;
     searchGen.current = generation;
-    picturesSearch(query, sort, worldFilter ?? "", months, showWithoutMetadata, showStickers)
+    picturesSearch(query, sort, worldFilter ?? "", months, showWithoutMetadata, showStickers, favoritedOnly)
       .then((rows) => {
         if (!cancelled && generation === searchGen.current) {
           const known = knownPaths.current;
@@ -350,7 +352,7 @@ export function PicturesView({
     return () => {
       cancelled = true;
     };
-  }, [query, sort, worldFilter, months, showWithoutMetadata, showStickers, libraryTick]);
+  }, [query, sort, worldFilter, months, showWithoutMetadata, showStickers, favoritedOnly, libraryTick]);
 
   useEffect(() => {
     if (openPath) {
@@ -448,6 +450,22 @@ export function PicturesView({
     return () => window.removeEventListener("keydown", onKey);
   }, [active, openPath]);
 
+  const favoritePicture = useCallback((path: string, favorited: boolean) => {
+    setPictures((rows) => {
+      if (favoritedOnly && !favorited) {
+        return rows.filter((row) => row.path !== path);
+      }
+      return rows.map((row) => (row.path === path ? { ...row, favorited } : row));
+    });
+    if (favoritedOnly && !favorited) {
+      setMonthReload((value) => value + 1);
+    }
+    void pictureSetFavorite(path, favorited).catch((reason: unknown) => {
+      setError(messageOf(reason));
+      setLibraryTick((value) => value + 1);
+    });
+  }, [favoritedOnly]);
+
   useEffect(() => {
     if (!active || !openPath) {
       return;
@@ -470,6 +488,14 @@ export function PicturesView({
       if (typing || event.altKey || event.ctrlKey || event.metaKey) {
         return;
       }
+      if (event.key === "f" || event.key === "F") {
+        const current = picturesRef.current.find((picture) => picture.path === openPath);
+        if (current) {
+          event.preventDefault();
+          favoritePicture(current.path, !current.favorited);
+        }
+        return;
+      }
       const delta = event.key === "ArrowRight" ? 1 : event.key === "ArrowLeft" ? -1 : 0;
       if (delta === 0) {
         return;
@@ -487,7 +513,7 @@ export function PicturesView({
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [active, openPath, detailsPinned]);
+  }, [active, openPath, detailsPinned, favoritePicture]);
 
   function closePicture() {
     const path = openPathRef.current;
@@ -523,7 +549,8 @@ export function PicturesView({
     !!worldFilter ||
     months.length > 0 ||
     showWithoutMetadata ||
-    showStickers;
+    showStickers ||
+    favoritedOnly;
   const countLabel = narrowed
     ? `${pictures.length.toLocaleString()} match`
     : `${pictures.length.toLocaleString()} pictures`;
@@ -642,6 +669,14 @@ export function PicturesView({
         >
           Stickers
         </button>
+        <button
+          type="button"
+          className={favoritedOnly ? "chip on" : "chip"}
+          aria-pressed={favoritedOnly}
+          onClick={() => setFavoritedOnly((value) => !value)}
+        >
+          Favorited
+        </button>
         {years.length > 0 ? (
           <div className="month-filter">
             <div className="month-row year-row" role="group" aria-label="Filter by year">
@@ -734,13 +769,15 @@ export function PicturesView({
             <div className="empty">
               {query.trim()
                 ? "No pictures match this search."
-                : months.length > 0
-                  ? "No pictures in the selected months."
-                  : worldFilter
-                    ? "No pictures for this world with the current filters."
-                    : showWithoutMetadata || showStickers
-                      ? "No pictures match these filters."
-                      : "No pictures to show. Files without metadata and stickers stay hidden until those filters are on."}
+                : favoritedOnly
+                  ? "No favorited pictures match these filters."
+                  : months.length > 0
+                    ? "No pictures in the selected months."
+                    : worldFilter
+                      ? "No pictures for this world with the current filters."
+                      : showWithoutMetadata || showStickers
+                        ? "No pictures match these filters."
+                        : "No pictures to show. Files without metadata and stickers stay hidden until those filters are on."}
             </div>
           ) : (
             <PictureGrid
@@ -753,6 +790,7 @@ export function PicturesView({
               selectedPath={openPath}
               lastPath={lastPath}
               onOpen={openPicture}
+              onFavorite={favoritePicture}
               onVisibleMonth={setVisibleMonth}
             />
           )}
@@ -774,6 +812,7 @@ export function PicturesView({
           onOpenWorld={onOpenWorld}
           onWorldAdded={onWorldAdded}
           onMetadataStripped={() => setDetailTick((value) => value + 1)}
+          onFavorite={favoritePicture}
           detailsPinned={detailsPinned}
           onToggleDetails={() => setDetailsPinned((value) => !value)}
         />
@@ -843,6 +882,7 @@ function PictureGrid({
   selectedPath,
   lastPath,
   onOpen,
+  onFavorite,
   onVisibleMonth,
 }: {
   pictures: Picture[];
@@ -854,6 +894,7 @@ function PictureGrid({
   selectedPath: string | null;
   lastPath: string | null;
   onOpen: (path: string) => void;
+  onFavorite: (path: string, favorited: boolean) => void;
   onVisibleMonth?: (month: string) => void;
 }) {
   const available = Math.max(0, width - GALLERY_PAD * 2);
@@ -1026,6 +1067,7 @@ function PictureGrid({
                 selected={picture.path === selectedPath}
                 last={picture.path === lastPath}
                 onOpen={onOpen}
+                onFavorite={onFavorite}
               />
             ))}
           </div>
@@ -1042,6 +1084,7 @@ const PictureCard = memo(function PictureCard({
   selected,
   last,
   onOpen,
+  onFavorite,
 }: {
   picture: Picture;
   width: number;
@@ -1049,6 +1092,7 @@ const PictureCard = memo(function PictureCard({
   selected: boolean;
   last: boolean;
   onOpen: (path: string) => void;
+  onFavorite: (path: string, favorited: boolean) => void;
 }) {
   const [ready, setReady] = useState(!fade);
   const { thumb, failed, version } = useThumb(picture.path, picture.thumb);
@@ -1113,9 +1157,35 @@ const PictureCard = memo(function PictureCard({
           </span>
         </span>
       </button>
+      <button
+        type="button"
+        className={picture.favorited ? "picture-fav on" : "picture-fav"}
+        aria-pressed={picture.favorited}
+        aria-label={picture.favorited ? "Remove favorite" : "Favorite"}
+        onClick={(event) => {
+          event.stopPropagation();
+          onFavorite(picture.path, !picture.favorited);
+        }}
+      >
+        <HeartIcon filled={picture.favorited} />
+      </button>
     </article>
   );
 });
+
+function HeartIcon({ filled }: { filled: boolean }) {
+  return (
+    <svg viewBox="0 0 24 24" width="40" height="40" aria-hidden="true">
+      <path
+        d="M12 21.5C12 21.5 2.6 14.8 2.6 8.8 2.6 5.4 5.2 2.8 8.4 2.8 10.1 2.8 11.5 3.6 12 5 12.5 3.6 13.9 2.8 15.6 2.8 18.8 2.8 21.4 5.4 21.4 8.8 21.4 14.8 12 21.5 12 21.5Z"
+        fill={filled ? "currentColor" : "none"}
+        stroke="currentColor"
+        strokeWidth={filled ? 0 : 1.8}
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
 
 function formatTaken(value: string | null): string {
   if (!value) {

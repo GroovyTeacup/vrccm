@@ -221,6 +221,7 @@ export type Picture = {
   authorName: string;
   /** Absolute path to a cached tile, or null while it is still being made. */
   thumb: string | null;
+  favorited: boolean;
 };
 
 /** One answer from `thumbs_request`, and the payload of a `picture-thumbs` event. */
