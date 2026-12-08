@@ -237,7 +237,10 @@ pub fn world_get(state: State<AppState>, id: String) -> Result<WorldDto, String>
 }
 
 #[tauri::command]
-pub async fn world_thumbnail(state: State<'_, AppState>, id: String) -> Result<Option<String>, String> {
+pub async fn world_thumbnail(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Option<String>, String> {
     let id = worlds::parse_world_id(&id)?;
     if let Some(cached) = cached_world_thumb(&state.thumbs_dir, &id) {
         return Ok(Some(cached));
@@ -395,9 +398,9 @@ pub async fn worlds_import(
             let connection = lock_db(&state)?;
             db::load_world(&connection, id)?
         };
-        let fresh = cached.as_ref().is_some_and(|world| {
-            world.fetch_error.is_none() && world.last_refreshed_at.is_some()
-        });
+        let fresh = cached
+            .as_ref()
+            .is_some_and(|world| world.fetch_error.is_none() && world.last_refreshed_at.is_some());
         let existed = cached.is_some();
         let known_name = cached
             .as_ref()
@@ -507,7 +510,7 @@ pub fn worlds_import_cancel(state: State<'_, AppState>) {
     state.import_cancel.store(true, Ordering::Relaxed);
 }
 
-fn attach_import_tags(
+pub(crate) fn attach_import_tags(
     state: &State<'_, AppState>,
     world: &mut WorldDto,
     tags: &[String],
@@ -577,7 +580,11 @@ pub fn world_set_tags(
 /// Save a local note on a world. Never sent to VRChat; a refresh cannot clear
 /// it because `save_mapped` does not write the column.
 #[tauri::command]
-pub fn world_set_note(state: State<AppState>, id: String, note: String) -> Result<WorldDto, String> {
+pub fn world_set_note(
+    state: State<AppState>,
+    id: String,
+    note: String,
+) -> Result<WorldDto, String> {
     let connection = lock_db(&state)?;
     if !db::world_exists(&connection, &id)? {
         return Err("That world is not in the library.".into());
@@ -712,7 +719,10 @@ pub fn tags_list(state: State<AppState>) -> Result<Vec<String>, String> {
 }
 
 #[tauri::command]
-pub fn tags_summary(state: State<AppState>, query: SearchQuery) -> Result<Vec<db::TagCount>, String> {
+pub fn tags_summary(
+    state: State<AppState>,
+    query: SearchQuery,
+) -> Result<Vec<db::TagCount>, String> {
     let connection = lock_db(&state)?;
     db::tag_summary(&connection, &query)
 }
@@ -1001,19 +1011,30 @@ pub struct PictureQuery {
 }
 
 #[tauri::command]
-pub fn pictures_get(state: State<AppState>, path: String) -> Result<pictures::PictureDetail, String> {
+pub fn pictures_get(
+    state: State<AppState>,
+    path: String,
+) -> Result<pictures::PictureDetail, String> {
     let connection = lock_db(&state)?;
-    pictures::get(&connection, &path)?.ok_or_else(|| "That picture is not in the library.".to_string())
+    pictures::get(&connection, &path)?
+        .ok_or_else(|| "That picture is not in the library.".to_string())
 }
 
 #[tauri::command]
-pub fn world_pictures(state: State<AppState>, world_id: String, limit: Option<usize>) -> Result<pictures::WorldPictures, String> {
+pub fn world_pictures(
+    state: State<AppState>,
+    world_id: String,
+    limit: Option<usize>,
+) -> Result<pictures::WorldPictures, String> {
     let connection = lock_db(&state)?;
     pictures::for_world(&connection, &world_id, limit.unwrap_or(12))
 }
 
 #[tauri::command]
-pub fn pictures_search(state: State<AppState>, query: PictureQuery) -> Result<Vec<pictures::Picture>, String> {
+pub fn pictures_search(
+    state: State<AppState>,
+    query: PictureQuery,
+) -> Result<Vec<pictures::Picture>, String> {
     let connection = lock_db(&state)?;
     pictures::search(
         &connection,
@@ -1055,7 +1076,8 @@ pub fn picture_set_favorite(
 ) -> Result<pictures::PictureDetail, String> {
     let connection = lock_db(&state)?;
     pictures::set_favorite(&connection, &path, favorited)?;
-    pictures::get(&connection, &path)?.ok_or_else(|| "That picture is not in the library.".to_string())
+    pictures::get(&connection, &path)?
+        .ok_or_else(|| "That picture is not in the library.".to_string())
 }
 
 #[tauri::command]
@@ -1169,10 +1191,7 @@ pub fn picture_strip_metadata(state: State<AppState>, path: String) -> Result<bo
 /// in the gallery with the same caption the screenshot carries. Returns the new
 /// print id.
 #[tauri::command]
-pub async fn picture_upload(
-    state: State<'_, AppState>,
-    path: String,
-) -> Result<String, String> {
+pub async fn picture_upload(state: State<'_, AppState>, path: String) -> Result<String, String> {
     let (cookies, detail) = {
         let config = lock_config(&state)?;
         let cookies = cookies_from(&config);
@@ -1495,7 +1514,12 @@ pub async fn auth_account(state: State<'_, AppState>) -> Result<Option<Account>,
 }
 
 #[tauri::command]
-pub fn presence_get(state: State<AppState>) -> Option<crate::watcher::Presence> {    state.presence.lock().ok().and_then(|presence| presence.clone())
+pub fn presence_get(state: State<AppState>) -> Option<crate::watcher::Presence> {
+    state
+        .presence
+        .lock()
+        .ok()
+        .and_then(|presence| presence.clone())
 }
 
 /// Take the picture the headset asked to open, if there is one.
@@ -1537,13 +1561,19 @@ pub fn vrcx_status(state: State<AppState>) -> Result<vrcx::VrcxStatus, String> {
 
 /// What an import would do, without doing it.
 #[tauri::command]
-pub fn vrcx_preview(state: State<AppState>, path: Option<String>) -> Result<vrcx::VrcxPreview, String> {
+pub fn vrcx_preview(
+    state: State<AppState>,
+    path: Option<String>,
+) -> Result<vrcx::VrcxPreview, String> {
     let connection = lock_db(&state)?;
     vrcx::preview(&connection, path.as_deref())
 }
 
 #[tauri::command]
-pub fn vrcx_import(state: State<AppState>, path: Option<String>) -> Result<vrcx::VrcxReport, String> {
+pub fn vrcx_import(
+    state: State<AppState>,
+    path: Option<String>,
+) -> Result<vrcx::VrcxReport, String> {
     let connection = lock_db(&state)?;
     vrcx::import(&connection, path.as_deref())
 }
@@ -1556,7 +1586,10 @@ pub fn vrcx_clear(state: State<AppState>) -> Result<i64, String> {
 }
 
 #[tauri::command]
-pub fn visits_recent(state: State<AppState>, limit: Option<usize>) -> Result<Vec<db::RecentVisit>, String> {
+pub fn visits_recent(
+    state: State<AppState>,
+    limit: Option<usize>,
+) -> Result<Vec<db::RecentVisit>, String> {
     let connection = lock_db(&state)?;
     db::recent_visits(&connection, limit.unwrap_or(20).clamp(1, 200))
 }
@@ -1772,7 +1805,12 @@ pub async fn vr_panel_action(app: &AppHandle) {
         Ok(result) => {
             next.action = vr::receipt::action_label(false).to_string();
             next.status = "Add failed".into();
-            log::warn!("adding {} failed: {} {}", next.world_id, result.code, result.message);
+            log::warn!(
+                "adding {} failed: {} {}",
+                next.world_id,
+                result.code,
+                result.message
+            );
         }
         Err(reason) => {
             next.action = vr::receipt::action_label(false).to_string();
@@ -1828,11 +1866,18 @@ pub fn vr_overlay_status() -> vr::openvr::Status {
     vr::openvr::status()
 }
 
-pub async fn index_pictures_startup(app: &AppHandle, state: &AppState) -> Result<pictures::IndexReport, String> {
+pub async fn index_pictures_startup(
+    app: &AppHandle,
+    state: &AppState,
+) -> Result<pictures::IndexReport, String> {
     index_pictures(app, state, IndexRun::Startup).await
 }
 
-async fn index_pictures(app: &AppHandle, state: &AppState, run: IndexRun) -> Result<pictures::IndexReport, String> {
+async fn index_pictures(
+    app: &AppHandle,
+    state: &AppState,
+    run: IndexRun,
+) -> Result<pictures::IndexReport, String> {
     let _guard = state.index_lock.lock().await;
     let skip = match run {
         IndexRun::Refresh => false,
@@ -1926,10 +1971,7 @@ mod bulk_tests {
     /// what keeps non-public launches working when nobody has signed in.
     #[test]
     fn the_log_is_used_when_there_is_no_vrccm_account() {
-        assert_eq!(
-            preferred_user_id(None, Some("usr_log".into())),
-            "usr_log"
-        );
+        assert_eq!(preferred_user_id(None, Some("usr_log".into())), "usr_log");
         assert_eq!(preferred_user_id(None, None), "");
     }
 

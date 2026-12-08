@@ -30,8 +30,9 @@ pub const SCHEME: &str = "vrccm";
 /// [`perform`] is only reached from [`install`], which the app calls.
 #[derive(Clone, Copy)]
 enum Route {
-    /// `vrccm://worlds/add?id=<world id or VRChat link>`
-    /// or `vrccm://worlds/add/<world id>`.
+    /// `vrccm://worlds/add?id=<world id or VRChat link>&tags=Vibe/Dark,Friends`
+    /// or `vrccm://worlds/add/<world id>`. `tags` may be repeated. Each value
+    /// is merged onto the world's user tags; tags it already has stay.
     WorldsAdd,
 }
 
@@ -163,11 +164,20 @@ fn worlds_add(app: &AppHandle, url: &Url, rest: &str) {
         log::warn!("{SCHEME}://worlds/add needs a world id");
         return;
     };
+    let tags = worlds_add_tags(url);
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let state = app.state::<crate::AppState>();
         match commands::world_add(state, input).await {
-            Ok(outcome) => {
+            Ok(mut outcome) => {
+                if !tags.is_empty() {
+                    let state = app.state::<crate::AppState>();
+                    if let Err(error) =
+                        commands::attach_import_tags(&state, &mut outcome.world, &tags)
+                    {
+                        log::warn!("protocol worlds/add tags: {error}");
+                    }
+                }
                 if outcome.ok {
                     let name = if outcome.world.name.is_empty() {
                         outcome.world.id.as_str()
@@ -196,6 +206,24 @@ fn worlds_add_input(url: &Url, rest: &str) -> Option<String> {
             Some(rest.to_string())
         }
     })
+}
+
+/// `tags=Vibe/Dark,Friends` and a repeated `tags=Queue` are the same list.
+/// Blank pieces are dropped. The names are merged onto the world as user tags.
+fn worlds_add_tags(url: &Url) -> Vec<String> {
+    let mut tags = Vec::new();
+    for (key, value) in url.query_pairs() {
+        if !key.eq_ignore_ascii_case("tags") {
+            continue;
+        }
+        for part in value.split(',') {
+            let part = part.trim();
+            if !part.is_empty() {
+                tags.push(part.to_string());
+            }
+        }
+    }
+    tags
 }
 
 fn first_query(url: &Url, names: &[&str]) -> Option<String> {
@@ -328,6 +356,25 @@ mod tests {
             panic!("expected worlds/add");
         };
         assert!(worlds_add_input(&url, &rest).is_none());
+    }
+
+    #[test]
+    fn worlds_add_tags_split_commas_and_repeated_keys() {
+        let raw = format!(
+            "{SCHEME}://worlds/add?id={SAMPLE_WORLD_ID}&tags=Vibe/Dark,Friends&tags=Queue"
+        );
+        let url = Url::parse(&raw).unwrap();
+        assert_eq!(
+            worlds_add_tags(&url),
+            vec!["Vibe/Dark", "Friends", "Queue"]
+        );
+
+        let spaced = format!("{SCHEME}://worlds/add?id={SAMPLE_WORLD_ID}&tags=Late%20Night,%20");
+        let url = Url::parse(&spaced).unwrap();
+        assert_eq!(worlds_add_tags(&url), vec!["Late Night"]);
+
+        let bare = format!("{SCHEME}://worlds/add?id={SAMPLE_WORLD_ID}");
+        assert!(worlds_add_tags(&Url::parse(&bare).unwrap()).is_empty());
     }
 
     #[test]
