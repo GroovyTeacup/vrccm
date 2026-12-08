@@ -1450,11 +1450,13 @@ button:is(.card-open, .world-shot, .nearby-frame):where(:not(:disabled):not([ari
   text-align: left;
 }
 
-.gallery .card-caption {
+.gallery .card-caption,
+.gallery-row .card-caption {
   padding-bottom: 24px;
 }
 
-.gallery .card-author {
+.gallery .card-author,
+.gallery-row .card-author {
   bottom: 8px;
   height: 14px;
   line-height: 14px;
@@ -1527,10 +1529,32 @@ button:is(.author-link, .card-author, .row-author, .world-pictures-link, .pictur
   width: 100%;
 }
 
+.gallery-virtual {
+  position: relative;
+  width: 100%;
+}
+
+.gallery-row {
+  position: absolute;
+  top: 0;
+  right: 10px;
+  left: 10px;
+  display: flex;
+  gap: 10px;
+}
+
+.gallery-row > .card {
+  height: 100%;
+  flex: 0 0 auto;
+  aspect-ratio: auto;
+}
+
 .row {
   position: absolute;
   top: 0;
   left: 0;
+  box-sizing: border-box;
+  overflow: hidden;
   width: 100%;
   display: grid;
   grid-template-columns: 112px minmax(0, 1fr) auto auto;
@@ -1918,6 +1942,12 @@ button.world-pictures-link:where(:not(:disabled):not([aria-disabled="true"])):is
   flex-wrap: wrap;
   gap: 4px;
   align-items: center;
+}
+
+/* List rows have a fixed height, so extra tags stay on one line. */
+.row .tag-pills {
+  max-height: 24px;
+  overflow: hidden;
 }
 
 .tag-pill {

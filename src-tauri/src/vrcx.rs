@@ -112,7 +112,10 @@ pub fn find_database() -> Option<PathBuf> {
     let config = folder.join("VRCX.json");
     if let Ok(text) = std::fs::read_to_string(&config) {
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
-            if let Some(custom) = value.get("VRCX_DatabaseLocation").and_then(|value| value.as_str()) {
+            if let Some(custom) = value
+                .get("VRCX_DatabaseLocation")
+                .and_then(|value| value.as_str())
+            {
                 let custom = custom.trim();
                 if !custom.is_empty() && Path::new(custom).exists() {
                     return Some(PathBuf::from(custom));
@@ -156,7 +159,9 @@ pub fn status(connection: &Connection) -> Result<VrcxStatus, String> {
 fn read_visits(path: &Path) -> Result<(Vec<Visit>, i64), String> {
     let connection = open_read_only(path)?;
     let total: i64 = connection
-        .query_row("SELECT COUNT(*) FROM gamelog_location", [], |row| row.get(0))
+        .query_row("SELECT COUNT(*) FROM gamelog_location", [], |row| {
+            row.get(0)
+        })
         .map_err(|error| format!("Could not read VRCX's game log: {error}"))?;
     let mut statement = connection
         .prepare(
@@ -244,7 +249,10 @@ fn open_read_only(path: &Path) -> Result<Connection, String> {
     if let Ok(connection) = Connection::open_with_flags(path, flags) {
         // Touching the table proves it is readable and has the schema expected;
         // opening alone can succeed against a locked file.
-        if connection.prepare("SELECT 1 FROM gamelog_location LIMIT 1").is_ok() {
+        if connection
+            .prepare("SELECT 1 FROM gamelog_location LIMIT 1")
+            .is_ok()
+        {
             return Ok(connection);
         }
     }
@@ -253,7 +261,9 @@ fn open_read_only(path: &Path) -> Result<Connection, String> {
         .map_err(|error| format!("Could not open a copy of VRCX's database: {error}"))?;
     connection
         .prepare("SELECT 1 FROM gamelog_location LIMIT 1")
-        .map_err(|_| "That file is a SQLite database, but it has no VRCX game log in it.".to_string())?;
+        .map_err(|_| {
+            "That file is a SQLite database, but it has no VRCX game log in it.".to_string()
+        })?;
     Ok(connection)
 }
 
@@ -429,6 +439,7 @@ pub fn import(connection: &Connection, path: Option<&str>) -> Result<VrcxReport,
                 [],
             )
             .map_err(|error| error.to_string())?;
+        crate::db::refresh_visit_counts(connection)?;
         Ok(())
     })();
 
@@ -448,10 +459,11 @@ pub fn import(connection: &Connection, path: Option<&str>) -> Result<VrcxReport,
 
 /// Remove everything an import brought in, leaving log-recorded visits alone.
 pub fn clear_imported(connection: &Connection) -> Result<i64, String> {
-    connection
+    let removed = connection
         .execute("DELETE FROM world_visits WHERE source = 'vrcx'", [])
-        .map(|removed| removed as i64)
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+    crate::db::refresh_visit_counts(connection)?;
+    Ok(removed as i64)
 }
 
 /// How many imported visits are currently stored.
@@ -598,7 +610,10 @@ mod tests {
 
         // Clearing removes only what the import added.
         assert_eq!(clear_imported(&connection).unwrap(), 2);
-        assert_eq!(crate::db::visit_stats(&connection, "wrld_a").unwrap().count, 0);
+        assert_eq!(
+            crate::db::visit_stats(&connection, "wrld_a").unwrap().count,
+            0
+        );
         let _ = std::fs::remove_dir_all(&folder);
     }
 
@@ -631,7 +646,9 @@ mod tests {
         assert_eq!(report.backfilled, 1);
         assert_eq!(report.inserted, 0);
         assert_eq!(
-            crate::db::visit_stats(&connection, "wrld_a").unwrap().total_ms,
+            crate::db::visit_stats(&connection, "wrld_a")
+                .unwrap()
+                .total_ms,
             7_200_000
         );
         let _ = std::fs::remove_dir_all(&folder);

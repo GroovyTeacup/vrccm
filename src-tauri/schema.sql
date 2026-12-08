@@ -23,7 +23,8 @@ CREATE TABLE IF NOT EXISTS worlds (
     favorited INTEGER NOT NULL DEFAULT 0 CHECK (favorited IN (0, 1)),
     fetch_error TEXT,
     last_visited_at TEXT,
-    note TEXT NOT NULL DEFAULT ''
+    note TEXT NOT NULL DEFAULT '',
+    visit_count INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS tags (

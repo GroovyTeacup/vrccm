@@ -13,7 +13,8 @@ w.capacity, w.recommended_capacity, w.release_status, \
 w.image_url, w.thumbnail_image_url, w.thumbnail_path, \
 w.created_at, w.updated_at, w.publication_date, w.labs_publication_date, \
 w.visits, w.api_favorite_count, w.preview_youtube_id, w.platforms, \
-w.added_at, w.last_refreshed_at, w.favorited, w.fetch_error, w.last_visited_at, w.note";
+w.added_at, w.last_refreshed_at, w.favorited, w.fetch_error, w.last_visited_at, w.note, \
+w.visit_count";
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -157,7 +158,7 @@ pub fn init(connection: &Connection) -> Result<(), String> {
         // column, so a lower stamp replays migrations against columns that
         // exist and fails on the first non-idempotent `ALTER TABLE ... ADD`.
         connection
-            .pragma_update(None, "user_version", 16_i64)
+            .pragma_update(None, "user_version", 17_i64)
             .map_err(|error| error.to_string())?;
     } else if version < 2 {
         connection
@@ -516,11 +517,52 @@ pub fn init(connection: &Connection) -> Result<(), String> {
             .map_err(|error| error.to_string())?;
         if has_pictures != 0 {
             connection
-                .execute_batch("CREATE INDEX IF NOT EXISTS idx_pictures_world ON pictures(world_id);")
+                .execute_batch(
+                    "CREATE INDEX IF NOT EXISTS idx_pictures_world ON pictures(world_id);",
+                )
                 .map_err(|error| error.to_string())?;
         }
         connection
             .pragma_update(None, "user_version", 16_i64)
+            .map_err(|error| error.to_string())?;
+    }
+    if version != 0 && version < 17 {
+        // The list used to count `world_visits` on every search. The count is
+        // stored on the world instead, and kept current where visits are written.
+        // A fixture that skipped the worlds table has nothing to alter.
+        let has_worlds: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'worlds'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        if has_worlds != 0 {
+            connection
+                .execute_batch(
+                    "ALTER TABLE worlds ADD COLUMN visit_count INTEGER NOT NULL DEFAULT 0;",
+                )
+                .map_err(|error| error.to_string())?;
+            let has_visits: i64 = connection
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'world_visits'",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(|error| error.to_string())?;
+            if has_visits != 0 {
+                connection
+                    .execute(
+                        "UPDATE worlds SET visit_count = (
+                            SELECT COUNT(*) FROM world_visits WHERE world_id = worlds.id
+                         )",
+                        [],
+                    )
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        connection
+            .pragma_update(None, "user_version", 17_i64)
             .map_err(|error| error.to_string())?;
     }
     Ok(())
@@ -528,13 +570,12 @@ pub fn init(connection: &Connection) -> Result<(), String> {
 
 /// Insert a placeholder row so a world that only exists in a log line or a
 /// screenshot still shows up in the library. A refresh fills in the rest.
-pub fn ensure_stub(
-    connection: &Connection,
-    id: &str,
-    name: &str,
-    now: &str,
-) -> Result<(), String> {
-    let label = if name.trim().is_empty() { id } else { name.trim() };
+pub fn ensure_stub(connection: &Connection, id: &str, name: &str, now: &str) -> Result<(), String> {
+    let label = if name.trim().is_empty() {
+        id
+    } else {
+        name.trim()
+    };
     connection
         .execute(
             "INSERT INTO worlds (id, name, added_at, fetch_error)
@@ -548,6 +589,8 @@ pub fn ensure_stub(
             ],
         )
         .map_err(|error| error.to_string())?;
+    // Visits can exist before the stub does. The stored count has to catch up.
+    sync_visit_count(connection, id)?;
     Ok(())
 }
 
@@ -621,6 +664,7 @@ pub fn save_mapped(
             ],
         )
         .map_err(|error| error.to_string())?;
+    sync_visit_count(connection, &world.id)?;
     Ok(())
 }
 
@@ -765,7 +809,10 @@ pub fn set_user_tags_many(
             .filter(|tag| !remove.iter().any(|gone| gone.eq_ignore_ascii_case(tag)))
             .collect();
         for tag in &add {
-            if !next.iter().any(|existing| existing.eq_ignore_ascii_case(tag)) {
+            if !next
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(tag))
+            {
                 next.push(tag.clone());
             }
         }
@@ -881,7 +928,13 @@ pub fn rename_user_tag(connection: &Connection, from: &str, to: &str) -> Result<
             .map(|tag| rewrite_tag_path(tag, &from, &to).unwrap_or_else(|| tag.clone()))
             .collect();
         if next != filter.tags {
-            save_filter(&transaction, &SavedFilter { tags: next, ..filter })?;
+            save_filter(
+                &transaction,
+                &SavedFilter {
+                    tags: next,
+                    ..filter
+                },
+            )?;
         }
     }
     transaction.commit().map_err(|error| error.to_string())?;
@@ -900,7 +953,9 @@ pub fn delete_user_tag(connection: &Connection, name: &str) -> Result<usize, Str
             .prepare("SELECT id FROM tags WHERE name = ?1 OR name LIKE ?2 ESCAPE '\\'")
             .map_err(|error| error.to_string())?;
         let ids = statement
-            .query_map(params![name, like_prefix(&name)], |row| row.get::<_, i64>(0))
+            .query_map(params![name, like_prefix(&name)], |row| {
+                row.get::<_, i64>(0)
+            })
             .map_err(|error| error.to_string())?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| error.to_string())?;
@@ -938,7 +993,13 @@ pub fn delete_user_tag(connection: &Connection, name: &str) -> Result<usize, Str
             .cloned()
             .collect();
         if next != filter.tags {
-            save_filter(&transaction, &SavedFilter { tags: next, ..filter })?;
+            save_filter(
+                &transaction,
+                &SavedFilter {
+                    tags: next,
+                    ..filter
+                },
+            )?;
         }
     }
     transaction.commit().map_err(|error| error.to_string())?;
@@ -1104,7 +1165,9 @@ pub fn tag_summary(connection: &Connection, query: &SearchQuery) -> Result<Vec<T
          JOIN world_tags wt ON wt.tag_id = t.id
          WHERE wt.world_id IN (SELECT w.id FROM worlds w WHERE {filter})"
     );
-    let mut statement = connection.prepare(&sql).map_err(|error| error.to_string())?;
+    let mut statement = connection
+        .prepare(&sql)
+        .map_err(|error| error.to_string())?;
     let rows = statement
         .query_map(params_from_iter(values.iter()), |row| {
             Ok((
@@ -1318,7 +1381,9 @@ pub fn search(connection: &Connection, query: &SearchQuery) -> Result<Vec<WorldD
 
 /// The `WHERE` body for a library search, written against the `worlds w` alias.
 /// `None` means the text query cannot match anything.
-fn search_filter(query: &SearchQuery) -> Result<Option<(String, Vec<rusqlite::types::Value>)>, String> {
+fn search_filter(
+    query: &SearchQuery,
+) -> Result<Option<(String, Vec<rusqlite::types::Value>)>, String> {
     let mut sql = String::from("1=1");
     let mut values: Vec<rusqlite::types::Value> = Vec::new();
 
@@ -1441,7 +1506,7 @@ fn order_clause(sort: &str) -> &'static str {
         "visits" => "ORDER BY COALESCE(w.visits, -1) DESC, w.id ASC",
         "visited" => "ORDER BY COALESCE(w.last_visited_at, '') DESC, w.id ASC",
         "myvisits" => {
-            "ORDER BY (SELECT COUNT(*) FROM world_visits v WHERE v.world_id = w.id) DESC, \
+            "ORDER BY w.visit_count DESC, \
              COALESCE(w.last_visited_at, '') DESC, w.id ASC"
         }
         // Summed rather than averaged: the question this answers is "where have
@@ -1456,7 +1521,9 @@ fn order_clause(sort: &str) -> &'static str {
         }
         // Every indexed picture for that world, including ones the gallery
         // hides until asked. A world with none sorts after the ones that have some.
-        "photos" => "ORDER BY (SELECT COUNT(*) FROM pictures p WHERE p.world_id = w.id) DESC, w.id ASC",
+        "photos" => {
+            "ORDER BY (SELECT COUNT(*) FROM pictures p WHERE p.world_id = w.id) DESC, w.id ASC"
+        }
         "favorites" => "ORDER BY COALESCE(w.api_favorite_count, -1) DESC, w.id ASC",
         "created" => "ORDER BY COALESCE(w.created_at, '') DESC, w.id ASC",
         _ => "ORDER BY w.added_at DESC, w.id ASC",
@@ -1494,21 +1561,7 @@ fn query_worlds(
     drop(rows);
     drop(statement);
     attach_tags(connection, &mut worlds)?;
-    attach_visit_counts(connection, &mut worlds)?;
     Ok(worlds)
-}
-
-/// Fill in `visit_count` for a batch of worlds with a single grouped query.
-fn attach_visit_counts(connection: &Connection, worlds: &mut [WorldDto]) -> Result<(), String> {
-    if worlds.is_empty() {
-        return Ok(());
-    }
-    let ids: Vec<String> = worlds.iter().map(|world| world.id.clone()).collect();
-    let counts = visit_counts(connection, &ids)?;
-    for world in worlds.iter_mut() {
-        world.visit_count = counts.get(&world.id).copied().unwrap_or(0);
-    }
-    Ok(())
 }
 
 fn read_world(row: &rusqlite::Row<'_>) -> Result<WorldDto, String> {
@@ -1541,7 +1594,7 @@ fn read_world(row: &rusqlite::Row<'_>) -> Result<WorldDto, String> {
         fetch_error: row.get(22).map_err(|error| error.to_string())?,
         last_visited_at: row.get(23).map_err(|error| error.to_string())?,
         note: row.get(24).map_err(|error| error.to_string())?,
-        visit_count: 0,
+        visit_count: row.get(25).map_err(|error| error.to_string())?,
         user_tags: Vec::new(),
         api_tags: Vec::new(),
     })
@@ -1562,6 +1615,11 @@ fn attach_tags(connection: &Connection, worlds: &mut [WorldDto]) -> Result<(), S
         .iter()
         .map(|world| rusqlite::types::Value::Text(world.id.clone()))
         .collect();
+    let mut index: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::with_capacity(worlds.len());
+    for (slot, world) in worlds.iter().enumerate() {
+        index.insert(world.id.clone(), slot);
+    }
     let mut statement = connection
         .prepare(&sql)
         .map_err(|error| error.to_string())?;
@@ -1572,12 +1630,14 @@ fn attach_tags(connection: &Connection, worlds: &mut [WorldDto]) -> Result<(), S
         let world_id: String = row.get(0).map_err(|error| error.to_string())?;
         let name: String = row.get(1).map_err(|error| error.to_string())?;
         let source: String = row.get(2).map_err(|error| error.to_string())?;
-        if let Some(world) = worlds.iter_mut().find(|world| world.id == world_id) {
-            if source == "user" {
-                world.user_tags.push(name);
-            } else {
-                world.api_tags.push(name);
-            }
+        let Some(&slot) = index.get(&world_id) else {
+            continue;
+        };
+        let world = &mut worlds[slot];
+        if source == "user" {
+            world.user_tags.push(name);
+        } else {
+            world.api_tags.push(name);
         }
     }
     Ok(())
@@ -1609,8 +1669,13 @@ pub fn note_visit(
     }
     connection
         .execute(
-            "UPDATE worlds SET last_visited_at = ?2
-             WHERE id = ?1 AND (last_visited_at IS NULL OR last_visited_at < ?2)",
+            "UPDATE worlds SET
+                last_visited_at = CASE
+                    WHEN last_visited_at IS NULL OR last_visited_at < ?2 THEN ?2
+                    ELSE last_visited_at
+                END,
+                visit_count = visit_count + 1
+             WHERE id = ?1",
             params![id, at],
         )
         .map_err(|error| error.to_string())?;
@@ -1623,7 +1688,12 @@ pub fn note_visit(
 /// Only rows that are still open are touched: a duration already recorded (by
 /// an earlier replay, or by a VRCX import that knows better) is never
 /// overwritten with a later guess.
-pub fn note_leave(connection: &Connection, id: &str, at: &str, duration_ms: i64) -> Result<(), String> {
+pub fn note_leave(
+    connection: &Connection,
+    id: &str,
+    at: &str,
+    duration_ms: i64,
+) -> Result<(), String> {
     if duration_ms <= 0 {
         return Ok(());
     }
@@ -1698,7 +1768,11 @@ pub struct VisitEntry {
 }
 
 /// Most recent visits to one world, newest first.
-pub fn visit_history(connection: &Connection, id: &str, limit: usize) -> Result<Vec<VisitEntry>, String> {
+pub fn visit_history(
+    connection: &Connection,
+    id: &str,
+    limit: usize,
+) -> Result<Vec<VisitEntry>, String> {
     let mut statement = connection
         .prepare(
             "SELECT entered_at, duration_ms, source FROM world_visits
@@ -1720,35 +1794,36 @@ pub fn visit_history(connection: &Connection, id: &str, limit: usize) -> Result<
         .map_err(|error| error.to_string())
 }
 
-/// Visit counts for many worlds in one pass, for list and gallery rows.
-pub fn visit_counts(
-    connection: &Connection,
-    ids: &[String],
-) -> Result<std::collections::HashMap<String, i64>, String> {
-    if ids.is_empty() {
-        return Ok(std::collections::HashMap::new());
-    }
-    let mut sql = String::from("SELECT world_id, COUNT(*) FROM world_visits WHERE world_id IN (");
-    sql.push_str(&placeholders(ids.len()));
-    sql.push_str(") GROUP BY world_id");
-    let values: Vec<rusqlite::types::Value> = ids
-        .iter()
-        .map(|id| rusqlite::types::Value::Text(id.clone()))
-        .collect();
-    let mut statement = connection
-        .prepare(&sql)
+/// Set one world's stored visit count from `world_visits`.
+///
+/// Used when a world is created after its visits, so the default of zero does
+/// not hide history that was recorded first.
+pub fn sync_visit_count(connection: &Connection, id: &str) -> Result<(), String> {
+    connection
+        .execute(
+            "UPDATE worlds SET visit_count = (
+                SELECT COUNT(*) FROM world_visits WHERE world_id = ?1
+             ) WHERE id = ?1",
+            params![id],
+        )
         .map_err(|error| error.to_string())?;
-    let rows = statement
-        .query_map(params_from_iter(values.iter()), |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-        })
+    Ok(())
+}
+
+/// Recompute every world's stored visit count.
+///
+/// A bulk import or a clear touches thousands of rows, so one update is cheaper
+/// than keeping the counter in step per row.
+pub fn refresh_visit_counts(connection: &Connection) -> Result<(), String> {
+    connection
+        .execute(
+            "UPDATE worlds SET visit_count = (
+                SELECT COUNT(*) FROM world_visits WHERE world_id = worlds.id
+             )",
+            [],
+        )
         .map_err(|error| error.to_string())?;
-    let mut counts = std::collections::HashMap::new();
-    for row in rows {
-        let (id, count) = row.map_err(|error| error.to_string())?;
-        counts.insert(id, count);
-    }
-    Ok(counts)
+    Ok(())
 }
 
 /// Recently entered worlds, most recent first, whether or not they are in the
@@ -1785,12 +1860,16 @@ pub fn recent_visits(connection: &Connection, limit: usize) -> Result<Vec<Recent
         .map_err(|error| error.to_string())
 }
 
-pub fn log_offsets(connection: &Connection) -> Result<std::collections::HashMap<String, i64>, String> {
+pub fn log_offsets(
+    connection: &Connection,
+) -> Result<std::collections::HashMap<String, i64>, String> {
     let mut statement = connection
         .prepare("SELECT path, position FROM log_offsets")
         .map_err(|error| error.to_string())?;
     let rows = statement
-        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })
         .map_err(|error| error.to_string())?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| error.to_string())?;
@@ -1842,12 +1921,45 @@ mod tests {
         let version: i64 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 16);
+        assert_eq!(version, 17);
         init(&connection).unwrap();
         let version: i64 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 16);
+        assert_eq!(version, 17);
+    }
+
+    #[test]
+    fn a_version_sixteen_database_stores_visit_counts() {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE worlds (
+                    id TEXT PRIMARY KEY,
+                    added_at TEXT NOT NULL
+                );
+                CREATE TABLE world_visits (
+                    world_id TEXT NOT NULL,
+                    entered_at TEXT NOT NULL,
+                    PRIMARY KEY (world_id, entered_at)
+                );
+                INSERT INTO worlds (id, added_at) VALUES ('wrld_a', '2026-01-01T00:00:00');
+                INSERT INTO world_visits (world_id, entered_at)
+                    VALUES ('wrld_a', '2026-01-02T00:00:00'), ('wrld_a', '2026-01-03T00:00:00');
+                PRAGMA user_version = 16;",
+            )
+            .unwrap();
+
+        init(&connection).unwrap();
+
+        let count: i64 = connection
+            .query_row(
+                "SELECT visit_count FROM worlds WHERE id = 'wrld_a'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 2);
     }
 
     #[test]
@@ -1875,7 +1987,7 @@ mod tests {
         let version: i64 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 16);
+        assert_eq!(version, 17);
         // The table is usable, and a second run is a no-op.
         let columns: i64 = connection
             .query_row(
@@ -1924,7 +2036,7 @@ mod tests {
         let version: i64 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 16);
+        assert_eq!(version, 17);
         // `color` is gone, and the row survived with its tile intact.
         let has_color: i64 = connection
             .query_row(
@@ -1935,11 +2047,9 @@ mod tests {
             .unwrap();
         assert_eq!(has_color, 0);
         let (path, thumb): (String, Option<String>) = connection
-            .query_row(
-                "SELECT path, thumb_file FROM picture_thumbs",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
+            .query_row("SELECT path, thumb_file FROM picture_thumbs", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
             .unwrap();
         assert_eq!(path, "a.png");
         assert_eq!(thumb.as_deref(), Some("C:/tiles/a.jpg"));
@@ -1971,9 +2081,13 @@ mod tests {
         let version: i64 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 16);
+        assert_eq!(version, 17);
         let favorited: i64 = connection
-            .query_row("SELECT favorited FROM pictures WHERE path = 'a.png'", [], |row| row.get(0))
+            .query_row(
+                "SELECT favorited FROM pictures WHERE path = 'a.png'",
+                [],
+                |row| row.get(0),
+            )
             .unwrap();
         assert_eq!(favorited, 0);
     }
@@ -2027,7 +2141,7 @@ mod tests {
         let version: i64 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 16);
+        assert_eq!(version, 17);
         // The existing visit survives with an unknown duration and a log
         // origin, which is the only way it could have been recorded.
         let (duration, source): (Option<i64>, String) = connection
@@ -2044,14 +2158,26 @@ mod tests {
     #[test]
     fn ensure_stub_adds_placeholder_and_never_overwrites() {
         let connection = open_memory().unwrap();
-        ensure_stub(&connection, "wrld_stub", "  Stub World  ", "2026-11-26T00:00:00Z").unwrap();
+        ensure_stub(
+            &connection,
+            "wrld_stub",
+            "  Stub World  ",
+            "2026-11-26T00:00:00Z",
+        )
+        .unwrap();
         let loaded = load_world(&connection, "wrld_stub").unwrap().unwrap();
         assert_eq!(loaded.name, "Stub World");
         assert!(loaded.fetch_error.is_some());
         assert!(world_exists(&connection, "wrld_stub").unwrap());
 
         // A second auto-add for the same world must not clobber the first row.
-        ensure_stub(&connection, "wrld_stub", "Other Name", "2026-11-27T00:00:00Z").unwrap();
+        ensure_stub(
+            &connection,
+            "wrld_stub",
+            "Other Name",
+            "2026-11-27T00:00:00Z",
+        )
+        .unwrap();
         let again = load_world(&connection, "wrld_stub").unwrap().unwrap();
         assert_eq!(again.name, "Stub World");
         assert_eq!(again.added_at, "2026-11-26T00:00:00Z");
@@ -2481,12 +2607,51 @@ mod tests {
         // Two short visits to the first world, one longer visit to the second:
         // ordering by total time must put the second first even though the
         // first has more visits.
-        note_visit(&connection, &played.id, "Forge", "a:1", "2026-11-27T10:00:00").unwrap();
-        note_leave(&connection, &played.id, "2026-11-27T10:00:00", 30 * 60 * 1000).unwrap();
-        note_visit(&connection, &played.id, "Forge", "a:2", "2026-11-27T12:00:00").unwrap();
-        note_leave(&connection, &played.id, "2026-11-27T12:00:00", 30 * 60 * 1000).unwrap();
-        note_visit(&connection, &idle.id, "Quiet Room", "b:1", "2026-11-27T14:00:00").unwrap();
-        note_leave(&connection, &idle.id, "2026-11-27T14:00:00", 3 * 60 * 60 * 1000).unwrap();
+        note_visit(
+            &connection,
+            &played.id,
+            "Forge",
+            "a:1",
+            "2026-11-27T10:00:00",
+        )
+        .unwrap();
+        note_leave(
+            &connection,
+            &played.id,
+            "2026-11-27T10:00:00",
+            30 * 60 * 1000,
+        )
+        .unwrap();
+        note_visit(
+            &connection,
+            &played.id,
+            "Forge",
+            "a:2",
+            "2026-11-27T12:00:00",
+        )
+        .unwrap();
+        note_leave(
+            &connection,
+            &played.id,
+            "2026-11-27T12:00:00",
+            30 * 60 * 1000,
+        )
+        .unwrap();
+        note_visit(
+            &connection,
+            &idle.id,
+            "Quiet Room",
+            "b:1",
+            "2026-11-27T14:00:00",
+        )
+        .unwrap();
+        note_leave(
+            &connection,
+            &idle.id,
+            "2026-11-27T14:00:00",
+            3 * 60 * 60 * 1000,
+        )
+        .unwrap();
 
         let by_time = search(
             &connection,
@@ -2632,7 +2797,10 @@ mod tests {
         note_visit(&connection, "wrld_1", "One", "a:1", "2026-11-27T10:00:00").unwrap();
         note_leave(&connection, "wrld_1", "2026-11-27T10:00:00", 20 * 60 * 1000).unwrap();
         note_leave(&connection, "wrld_1", "2026-11-27T10:00:00", 99 * 60 * 1000).unwrap();
-        assert_eq!(visit_stats(&connection, "wrld_1").unwrap().total_ms, 20 * 60 * 1000);
+        assert_eq!(
+            visit_stats(&connection, "wrld_1").unwrap().total_ms,
+            20 * 60 * 1000
+        );
     }
 
     /// The open visit has to survive a restart, because it is the only record
@@ -3073,7 +3241,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(changed, 1);
-        assert!(user_tags_of(&connection, "wrld_missing").unwrap().is_empty());
+        assert!(user_tags_of(&connection, "wrld_missing")
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -3082,12 +3252,7 @@ mod tests {
         ensure_stub(&connection, "wrld_a", "A", "2026-11-26T00:00:00Z").unwrap();
         ensure_stub(&connection, "wrld_b", "B", "2026-11-26T00:00:00Z").unwrap();
         ensure_stub(&connection, "wrld_c", "C", "2026-11-26T00:00:00Z").unwrap();
-        set_user_tags(
-            &connection,
-            "wrld_a",
-            &["Vibe".into(), "Vibe/Dark".into()],
-        )
-        .unwrap();
+        set_user_tags(&connection, "wrld_a", &["Vibe".into(), "Vibe/Dark".into()]).unwrap();
         set_user_tags(&connection, "wrld_b", &["Mood/Dark".into()]).unwrap();
         set_user_tags(&connection, "wrld_c", &["unrelated".into()]).unwrap();
 
@@ -3181,11 +3346,18 @@ mod tests {
         );
         // The API tag is a different row and survives.
         assert_eq!(
-            load_world(&connection, &forge.id).unwrap().unwrap().api_tags,
+            load_world(&connection, &forge.id)
+                .unwrap()
+                .unwrap()
+                .api_tags,
             vec!["author_tag_idle".to_string()]
         );
         let orphans: i64 = connection
-            .query_row("SELECT COUNT(*) FROM tags WHERE name LIKE 'Vibe%'", [], |row| row.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM tags WHERE name LIKE 'Vibe%'",
+                [],
+                |row| row.get(0),
+            )
             .unwrap();
         assert_eq!(orphans, 0);
     }

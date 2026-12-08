@@ -1,7 +1,6 @@
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent } from "react";
-import { useVirtualizer } from "@tanstack/react-virtual";
+import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 
 import {
   openExternal,
@@ -28,16 +27,16 @@ import {
   worldsVrchatSearch,
   worldPreview,
 } from "../api";
-import { instanceLaunchUrl, platformLabel, PLATFORM_FILTERS, RELEASE_FILTERS } from "../format";
+import { instanceLaunchUrl, PLATFORM_FILTERS, RELEASE_FILTERS } from "../format";
 import type { Presence, RefreshProgress, SavedFilter, SearchArgs, SortKey, TagCount, VrchatWorldHit, World } from "../types";
 import { isSortKey, SavedMenu } from "../components/FilterMenus";
 import { pageScrollKey } from "../keyboardScroll";
 import { SelectionBar } from "../components/SelectionBar";
 import { TagRail } from "../components/TagRail";
 import { TagName } from "../components/TagName";
-import { Thumb } from "../components/Thumb";
 import { WorldDrawer } from "../components/WorldDrawer";
 import { VrchatSearchList } from "../components/VrchatSearchList";
+import { WorldResults, type WorldResultsHandle } from "../components/WorldResults";
 import { useWorldSelection } from "../useWorldSelection";
 import { useInstanceType, useOwnUserId } from "../useOwnUserId";
 
@@ -162,6 +161,10 @@ export function WorldsView({
   const [bulkBusy, setBulkBusy] = useState(false);
   const [refreshProgress, setRefreshProgress] = useState<RefreshProgress | null>(null);
   const parentRef = useRef<HTMLDivElement>(null);
+  const resultsRef = useRef<WorldResultsHandle>(null);
+  const worldsRef = useRef(worlds);
+  worldsRef.current = worlds;
+  const pendingScrollId = useRef<string | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const addingRef = useRef(false);
   const busyWorldsRef = useRef<Set<string>>(new Set());
@@ -398,6 +401,19 @@ export function WorldsView({
     };
   }, [presence?.worldId, presence?.inLibrary, presenceWorld?.id, presenceWorld?.thumbnailPath]);
 
+  function scrollWorldIntoView(id: string) {
+    const list = worldsRef.current;
+    const index = list.findIndex((world) => world.id === id);
+    if (index >= 0) {
+      pendingScrollId.current = null;
+      resultsRef.current?.scrollToWorld(index);
+      return;
+    }
+    // The library may still be loading. A later result list can pick this up.
+    // A loaded list that does not contain the world has nothing to scroll to.
+    pendingScrollId.current = list.length === 0 ? id : null;
+  }
+
   function showPresence() {
     if (!presence?.inLibrary) {
       return;
@@ -410,11 +426,7 @@ export function WorldsView({
         setPreviewing(false);
         setSelected(world);
         setSelectedId(world.id);
-        window.requestAnimationFrame(() => {
-          document.querySelector<HTMLElement>(`[data-world-id="${CSS.escape(world.id)}"]`)?.scrollIntoView({
-            block: "nearest",
-          });
-        });
+        scrollWorldIntoView(world.id);
       },
       (reason: unknown) => setNotice(messageOf(reason)),
     );
@@ -455,7 +467,23 @@ export function WorldsView({
   }
 
   useEffect(() => {
-    void refreshMeta();
+    // Tag counts come from the search effect. This only loads saved filters,
+    // so startup does not run the tag summary twice.
+    let cancelled = false;
+    savedFiltersList()
+      .then((filters) => {
+        if (!cancelled) {
+          setSavedFilters(filters);
+        }
+      })
+      .catch((reason: unknown) => {
+        if (!cancelled) {
+          setError(messageOf(reason));
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   useEffect(() => {
@@ -503,11 +531,7 @@ export function WorldsView({
         setSelected(world);
         setSelectedId(world.id);
         onFocusHandled();
-        window.requestAnimationFrame(() => {
-          document.querySelector<HTMLElement>(`[data-world-id="${CSS.escape(world.id)}"]`)?.scrollIntoView({
-            block: "nearest",
-          });
-        });
+        scrollWorldIntoView(world.id);
       },
       () => {
         if (!cancelled) {
@@ -519,6 +543,13 @@ export function WorldsView({
       cancelled = true;
     };
   }, [focusId, onFocusHandled]);
+
+  useEffect(() => {
+    const id = pendingScrollId.current;
+    if (id) {
+      scrollWorldIntoView(id);
+    }
+  }, [worlds]);
 
   useEffect(() => {
     if (!closing) {
@@ -583,13 +614,6 @@ export function WorldsView({
     };
   }, [active, selectedId, selection]);
 
-  const virtualizer = useVirtualizer({
-    count: searchMode === "library" && layout === "list" ? worlds.length : 0,
-    getScrollElement: () => parentRef.current,
-    estimateSize: () => 96,
-    overscan: 8,
-  });
-
   const countLabel = useMemo(() => {
     const noun = worlds.length === 1 ? "world" : "worlds";
     return `${worlds.length} ${noun}`;
@@ -648,16 +672,8 @@ export function WorldsView({
     if (!next || next.id === selectedId) {
       return;
     }
-    if (layout === "list") {
-      virtualizer.scrollToIndex(nextIndex, { align: "auto" });
-    }
+    resultsRef.current?.scrollToWorld(nextIndex);
     setSelectedId(next.id);
-    const worldId = next.id;
-    window.requestAnimationFrame(() => {
-      parentRef.current
-        ?.querySelector(`[data-world-id="${CSS.escape(worldId)}"]`)
-        ?.scrollIntoView({ block: "nearest", inline: "nearest" });
-    });
   }
 
   function openInGame(id: string) {
@@ -1202,16 +1218,6 @@ export function WorldsView({
     function typingTarget(target: EventTarget | null) {
       return target instanceof HTMLElement && !!target.closest("input, textarea, select");
     }
-    function galleryColumns() {
-      const gallery = parentRef.current?.querySelector(".gallery");
-      if (!(gallery instanceof HTMLElement)) {
-        return 1;
-      }
-      const count = getComputedStyle(gallery)
-        .gridTemplateColumns.split(" ")
-        .filter((track) => track.length > 0).length;
-      return Math.max(1, count);
-    }
     function onKey(event: KeyboardEvent) {
       if (pageScrollKey(event, parentRef.current)) {
         return;
@@ -1240,7 +1246,7 @@ export function WorldsView({
       if (typing || event.altKey || event.ctrlKey || event.metaKey || document.querySelector(".menu-panel")) {
         return;
       }
-      const columns = layout === "gallery" ? galleryColumns() : 1;
+      const columns = layout === "gallery" ? (resultsRef.current?.columns() ?? 1) : 1;
       let delta = 0;
       if (event.key === "ArrowDown") {
         delta = columns;
@@ -1259,7 +1265,7 @@ export function WorldsView({
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [active, layout, selectedId, worlds, virtualizer, selection, searchMode]);
+  }, [active, layout, selectedId, worlds, selection, searchMode]);
 
   return (
     <div className={drawerPinned && selected ? "workspace pinned" : "workspace"}>
@@ -1583,128 +1589,24 @@ export function WorldsView({
                 ? "No worlds match these filters."
                 : "No worlds yet. Paste a world id or a vrchat.com link."}
             </div>
-          ) : layout === "gallery" ? (
-            <div className="gallery" style={{ "--card-size": `${cardSize}px` } as CSSProperties}>
-              {worlds.map((world) => (
-                <div
-                  key={world.id}
-                  className={`card${world.id === selectedId ? " selected" : ""}${selection.selected.has(world.id) ? " picked" : ""}${world.id === lastSelectedId ? " last" : ""}`}
-                  data-world-id={world.id}
-                >
-                  <button type="button" className="card-open" onClick={(event) => selectWorld(world.id, event)}>
-                    <Thumb world={world} fill />
-                    <span className="card-caption">
-                      <span className="card-name">{world.name || world.id}</span>
-                    </span>
-                  </button>
-                  {world.authorName || world.authorId ? (
-                    <button
-                      type="button"
-                      className="card-author"
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        filterAuthor(world);
-                      }}
-                    >
-                      {world.authorName || world.authorId}
-                    </button>
-                  ) : (
-                    <span className="card-author">Unknown author</span>
-                  )}
-                  <button
-                    type="button"
-                    className="card-launch"
-                    aria-label={`Open ${world.name || world.id} in-game`}
-                    onClick={() => openInGame(world.id)}
-                  >
-                    <LaunchIcon />
-                  </button>
-                </div>
-              ))}
-            </div>
           ) : (
-            <div className="list-inner" style={{ height: virtualizer.getTotalSize() }}>
-              {virtualizer.getVirtualItems().map((item) => {
-                const world = worlds[item.index];
-                return (
-                  <div
-                    key={world.id}
-                    data-index={item.index}
-                    ref={virtualizer.measureElement}
-                    className={`row${world.id === selectedId ? " selected" : ""}${selection.selected.has(world.id) ? " picked" : ""}${world.id === lastSelectedId ? " last" : ""}`}
-                    data-world-id={world.id}
-                    style={{ transform: `translateY(${item.start}px)` }}
-                    onClick={(event) => selectWorld(world.id, event)}
-                  >
-                    <Thumb world={world} />
-                    <div className="row-text">
-                      <div className="row-title">{world.name || world.id}</div>
-                      {world.authorName || world.authorId ? (
-                        <button
-                          type="button"
-                          className="row-author"
-                          onClick={(event) => {
-                            event.stopPropagation();
-                            filterAuthor(world);
-                          }}
-                        >
-                          {world.authorName || world.authorId}
-                        </button>
-                      ) : (
-                        <div className="row-author">Unknown author</div>
-                      )}
-                      {world.fetchError ? <div className="row-error">Needs refresh</div> : null}
-                      {world.userTags.length > 0 ? (
-                        <div className="tag-pills">
-                          {world.userTags.map((tag) => (
-                            <button
-                              key={tag}
-                              type="button"
-                              className="tag-pill"
-                              aria-label={tag}
-                              onClick={(event) => {
-                                event.stopPropagation();
-                                filterTag(tag, event.ctrlKey || event.metaKey);
-                              }}
-                            >
-                              <TagName name={tag} />
-                            </button>
-                          ))}
-                        </div>
-                      ) : null}
-                    </div>
-                    <div className="plats">
-                      {world.platforms.map((platform) => (
-                        <span key={platform}>{platformLabel(platform)}</span>
-                      ))}
-                    </div>
-                    <div className="row-actions">
-                      <button
-                        type="button"
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          openInGame(world.id);
-                        }}
-                      >
-                        Open In-Game
-                      </button>
-                      <button
-                        type="button"
-                        className={world.favorited ? "fav on" : "fav"}
-                        aria-pressed={world.favorited}
-                        disabled={busyWorlds.has(world.id)}
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          void favoriteWorld(world.id, !world.favorited);
-                        }}
-                      >
-                        {world.favorited ? "Faved" : "Fav"}
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
+            <WorldResults
+              ref={resultsRef}
+              worlds={worlds}
+              layout={layout}
+              cardSize={cardSize}
+              active={active}
+              scrollRef={parentRef}
+              selectedId={selectedId}
+              lastSelectedId={lastSelectedId}
+              picked={selection.selected}
+              busyIds={busyWorlds}
+              onSelect={selectWorld}
+              onFilterAuthor={filterAuthor}
+              onFilterTag={filterTag}
+              onOpenInGame={openInGame}
+              onFavorite={(id, favorited) => void favoriteWorld(id, favorited)}
+            />
           )}
         </div>
       </section>
@@ -1837,13 +1739,3 @@ function messageOf(reason: unknown): string {
   return "Something went wrong.";
 }
 
-function LaunchIcon() {
-  return (
-    <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
-      <path
-        fill="currentColor"
-        d="M14 4h6v6h-2V7.4l-7.3 7.3-1.4-1.4L16.6 6H14V4zM6 6h5v2H8v8h8v-3h2v5H6V6z"
-      />
-    </svg>
-  );
-}
