@@ -19,6 +19,9 @@ Thumbs.db
 .cursor/hooks/state/
 .cursor/
 
+# Verification proofs, not shipped with the app
+artifacts/
+
 # Kept local: agent conventions, not shipped with the app
 AGENTS.md
 HISTORY.md
