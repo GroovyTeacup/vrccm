@@ -97,6 +97,11 @@ pub struct SearchQuery {
     /// every world carries some, so counting them would find nothing.
     #[serde(default)]
     pub untagged: bool,
+    /// Chip ids to invert: each entry excludes the worlds that chip would have
+    /// kept. An id that also appears in the include lists is ignored, so a
+    /// stale saved filter cannot produce an empty library.
+    #[serde(default)]
+    pub exclude: Vec<String>,
     #[serde(default)]
     pub author_id: String,
     #[serde(default)]
@@ -119,6 +124,7 @@ impl Default for SearchQuery {
             favorited_only: false,
             never_visited: false,
             untagged: false,
+            exclude: Vec::new(),
             author_id: String::new(),
             author_name: String::new(),
             sort: default_sort(),
@@ -158,7 +164,7 @@ pub fn init(connection: &Connection) -> Result<(), String> {
         // column, so a lower stamp replays migrations against columns that
         // exist and fails on the first non-idempotent `ALTER TABLE ... ADD`.
         connection
-            .pragma_update(None, "user_version", 17_i64)
+            .pragma_update(None, "user_version", 18_i64)
             .map_err(|error| error.to_string())?;
     } else if version < 2 {
         connection
@@ -563,6 +569,38 @@ pub fn init(connection: &Connection) -> Result<(), String> {
         }
         connection
             .pragma_update(None, "user_version", 17_i64)
+            .map_err(|error| error.to_string())?;
+    }
+    if version != 0 && version < 18 {
+        // Saved filters gain the chip exclusion list, so a filter built with a
+        // NOT chip comes back inverted. Guarded like the earlier ALTERs because
+        // a fresh schema already has the column, and a fixture may have no
+        // saved_filters table at all.
+        let has_saved_filters: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'saved_filters'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        if has_saved_filters != 0 {
+            let columns: i64 = connection
+                .query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('saved_filters') WHERE name = 'exclude'",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(|error| error.to_string())?;
+            if columns == 0 {
+                connection
+                    .execute_batch(
+                        "ALTER TABLE saved_filters ADD COLUMN exclude TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(exclude));",
+                    )
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        connection
+            .pragma_update(None, "user_version", 18_i64)
             .map_err(|error| error.to_string())?;
     }
     Ok(())
@@ -1148,6 +1186,10 @@ pub struct SavedFilter {
     pub never_visited: bool,
     #[serde(default)]
     pub untagged: bool,
+    /// Chip ids that are inverted in this filter, e.g. `["standalonewindows"]`
+    /// for "not PC".
+    #[serde(default)]
+    pub exclude: Vec<String>,
     pub sort: String,
     #[serde(default)]
     pub author_id: String,
@@ -1244,7 +1286,7 @@ pub fn list_saved_filters(connection: &Connection) -> Result<Vec<SavedFilter>, S
     let mut statement = connection
         .prepare(
             "SELECT id, name, query, tags, platforms, release_statuses, favorited_only,
-                    never_visited, sort, author_id, author_name, untagged
+                    never_visited, sort, author_id, author_name, untagged, exclude
              FROM saved_filters
              ORDER BY name COLLATE NOCASE",
         )
@@ -1266,12 +1308,13 @@ pub fn save_filter(connection: &Connection, filter: &SavedFilter) -> Result<Save
     let platforms = serde_json::to_string(&filter.platforms).map_err(|error| error.to_string())?;
     let statuses =
         serde_json::to_string(&filter.release_statuses).map_err(|error| error.to_string())?;
+    let exclude = serde_json::to_string(&filter.exclude).map_err(|error| error.to_string())?;
     connection
         .execute(
             "INSERT INTO saved_filters (
                 name, query, tags, platforms, release_statuses, favorited_only,
-                never_visited, sort, author_id, author_name, created_at, untagged
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                never_visited, sort, author_id, author_name, created_at, untagged, exclude
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(name) DO UPDATE SET
                 query = excluded.query,
                 tags = excluded.tags,
@@ -1282,7 +1325,8 @@ pub fn save_filter(connection: &Connection, filter: &SavedFilter) -> Result<Save
                 sort = excluded.sort,
                 author_id = excluded.author_id,
                 author_name = excluded.author_name,
-                untagged = excluded.untagged",
+                untagged = excluded.untagged,
+                exclude = excluded.exclude",
             params![
                 name,
                 filter.query,
@@ -1300,13 +1344,14 @@ pub fn save_filter(connection: &Connection, filter: &SavedFilter) -> Result<Save
                 filter.author_name.trim(),
                 worlds::now_iso(),
                 if filter.untagged { 1 } else { 0 },
+                exclude,
             ],
         )
         .map_err(|error| error.to_string())?;
     connection
         .query_row(
             "SELECT id, name, query, tags, platforms, release_statuses, favorited_only,
-                    never_visited, sort, author_id, author_name, untagged
+                    never_visited, sort, author_id, author_name, untagged, exclude
              FROM saved_filters WHERE name = ?1",
             params![name],
             read_saved_filter,
@@ -1327,6 +1372,8 @@ fn read_saved_filter(row: &rusqlite::Row<'_>) -> rusqlite::Result<SavedFilter> {
     let statuses: String = row.get(5)?;
     let favorited: i64 = row.get(6)?;
     let never_visited: i64 = row.get(7)?;
+    // Appended last so the existing indices stay put: `exclude` is index 12.
+    let exclude: String = row.get(12)?;
     Ok(SavedFilter {
         id: row.get(0)?,
         name: row.get(1)?,
@@ -1340,6 +1387,7 @@ fn read_saved_filter(row: &rusqlite::Row<'_>) -> rusqlite::Result<SavedFilter> {
         author_id: row.get(9)?,
         author_name: row.get(10)?,
         untagged: row.get::<_, i64>(11)? != 0,
+        exclude: serde_json::from_str(&exclude).unwrap_or_default(),
     })
 }
 
@@ -1376,6 +1424,7 @@ pub fn search(connection: &Connection, query: &SearchQuery) -> Result<Vec<WorldD
         "SELECT {WORLD_COLUMNS} FROM worlds w WHERE {filter} {}",
         order_clause(&query.sort)
     );
+
     query_worlds(connection, &sql, values)
 }
 
@@ -1484,6 +1533,40 @@ fn search_filter(
         );
     }
 
+    let exclusions = exclusions(query);
+
+    for flag in &exclusions.flags {
+        match flag.as_str() {
+            "favorited" => sql.push_str(" AND w.favorited = 0"),
+            // The inverse of `never_visited`: keep the worlds that do have a
+            // visit, read from the table rather than the cache for the same
+            // reason the include path does.
+            "never_visited" => {
+                sql.push_str(" AND EXISTS (SELECT 1 FROM world_visits v WHERE v.world_id = w.id)")
+            }
+            "untagged" => sql.push_str(
+                " AND EXISTS (SELECT 1 FROM world_tags wt WHERE wt.world_id = w.id AND wt.source = 'user')",
+            ),
+            _ => {}
+        }
+    }
+
+    for platform in &exclusions.platforms {
+        sql.push_str(
+            " AND NOT EXISTS (SELECT 1 FROM json_each(w.platforms) WHERE json_each.value = ?)",
+        );
+        values.push(rusqlite::types::Value::Text(platform.clone()));
+    }
+
+    if !exclusions.statuses.is_empty() {
+        sql.push_str(" AND LOWER(w.release_status) NOT IN (");
+        sql.push_str(&placeholders(exclusions.statuses.len()));
+        sql.push(')');
+        for status in &exclusions.statuses {
+            values.push(rusqlite::types::Value::Text(status.clone()));
+        }
+    }
+
     let author_id = query.author_id.trim();
     if !author_id.is_empty() {
         sql.push_str(" AND w.author_id = ?");
@@ -1499,34 +1582,144 @@ fn search_filter(
     Ok(Some((sql, values)))
 }
 
-fn order_clause(sort: &str) -> &'static str {
-    match sort {
-        "name" => "ORDER BY w.name COLLATE NOCASE ASC, w.id ASC",
-        "updated" => "ORDER BY COALESCE(w.updated_at, '') DESC, w.id ASC",
-        "visits" => "ORDER BY COALESCE(w.visits, -1) DESC, w.id ASC",
-        "visited" => "ORDER BY COALESCE(w.last_visited_at, '') DESC, w.id ASC",
-        "myvisits" => {
-            "ORDER BY w.visit_count DESC, \
-             COALESCE(w.last_visited_at, '') DESC, w.id ASC"
+/// Chip ids that invert a filter, split by the kind of predicate they need.
+#[derive(Default)]
+struct Exclusions {
+    flags: Vec<String>,
+    platforms: Vec<String>,
+    statuses: Vec<String>,
+}
+
+/// Normalise `query.exclude` the way the include lists are normalised: trim,
+/// drop blanks, dedupe case-insensitively. An id that the include lists already
+/// ask for is dropped, because "include and exclude" would otherwise match
+/// nothing and a stale saved filter could empty the library.
+fn exclusions(query: &SearchQuery) -> Exclusions {
+    let included_platforms: Vec<String> = query
+        .platforms
+        .iter()
+        .map(|platform| platform.trim().to_lowercase())
+        .filter(|platform| !platform.is_empty())
+        .collect();
+    let included_statuses: Vec<String> = query
+        .release_statuses
+        .iter()
+        .map(|status| status.trim().to_lowercase())
+        .filter(|status| !status.is_empty())
+        .collect();
+
+    let mut result = Exclusions::default();
+    for raw in &query.exclude {
+        let id = raw.trim().to_lowercase();
+        if id.is_empty() {
+            continue;
         }
+        let already_included = included_platforms.iter().any(|item| *item == id)
+            || included_statuses.iter().any(|item| *item == id)
+            || (id == "favorited" && query.favorited_only)
+            || (id == "never_visited" && query.never_visited)
+            || (id == "untagged" && query.untagged);
+        if already_included {
+            continue;
+        }
+        let bucket = match id.as_str() {
+            "favorited" | "never_visited" | "untagged" => &mut result.flags,
+            "standalonewindows" | "android" | "ios" => &mut result.platforms,
+            "public" | "private" | "hidden" => &mut result.statuses,
+            // An unknown id is not a filter anyone can see or clear, so it is
+            // dropped rather than silently matching nothing.
+            _ => continue,
+        };
+        if !bucket.contains(&id) {
+            bucket.push(id);
+        }
+    }
+    result
+}
+
+/// The sort key with any inverting `-` removed, plus whether it was there.
+/// Direction rides in the string so a saved filter round-trips it without a
+/// second column.
+fn parse_sort(sort: &str) -> (&str, bool) {
+    match sort.strip_prefix('-') {
+        Some(rest) => (rest, true),
+        None => (sort, false),
+    }
+}
+
+/// Whether a key's natural order is ascending. Only `name` is: A to Z reads
+/// naturally, while everything else (recency, counts) reads newest or largest
+/// first.
+fn natural_ascending(key: &str) -> bool {
+    key == "name"
+}
+
+/// The `ORDER BY` for a sort string.
+///
+/// Every term starts with an emptiness guard that is never flipped, so a world
+/// with no value for the sort key stays at the bottom whichever direction the
+/// user picked; inverting must not float the blanks to the top. The final
+/// `w.id ASC` tie-break is also fixed, so paging is stable in both directions.
+fn order_clause(sort: &str) -> String {
+    let (key, inverted) = parse_sort(sort);
+    let descending = natural_ascending(key) == inverted;
+    let direction = if descending { "DESC" } else { "ASC" };
+    match key {
+        "name" => format!(
+            // A world whose name never arrived has nothing to order on, so it
+            // stays at the bottom in both directions like every other key.
+            "ORDER BY COALESCE(w.name, '') = '' ASC, \
+             w.name COLLATE NOCASE {direction}, w.id ASC"
+        ),
+        "updated" => format!(
+            "ORDER BY COALESCE(w.updated_at, '') = '' ASC, \
+             COALESCE(w.updated_at, '') {direction}, w.id ASC"
+        ),
+        "visits" => format!(
+            "ORDER BY COALESCE(w.visits, -1) = -1 ASC, \
+             COALESCE(w.visits, -1) {direction}, w.id ASC"
+        ),
+        "visited" => format!(
+            "ORDER BY COALESCE(w.last_visited_at, '') = '' ASC, \
+             COALESCE(w.last_visited_at, '') {direction}, w.id ASC"
+        ),
+        "myvisits" => format!(
+            "ORDER BY w.visit_count {direction}, \
+             COALESCE(w.last_visited_at, '') = '' ASC, \
+             COALESCE(w.last_visited_at, '') {direction}, w.id ASC"
+        ),
         // Summed rather than averaged: the question this answers is "where have
         // I actually spent my time", and one long session should count for more
         // than several short ones. A world whose visits were never timed sums to
         // zero and sorts with the rest of the unknowns instead of outranking
         // them, which is the honest ordering — it is not known to be more.
-        "timespent" => {
+        "timespent" => format!(
+            // The zero guard is unflipped for the same reason as the others: a
+            // world whose visits were never timed sums to zero, which is an
+            // unknown rather than a real "no time spent", so inverting must not
+            // float it above the worlds that do have a measured total.
             "ORDER BY COALESCE((SELECT SUM(v.duration_ms) FROM world_visits v \
-             WHERE v.world_id = w.id), 0) DESC, \
-             COALESCE(w.last_visited_at, '') DESC, w.id ASC"
-        }
+             WHERE v.world_id = w.id), 0) = 0 ASC, \
+             COALESCE((SELECT SUM(v.duration_ms) FROM world_visits v \
+             WHERE v.world_id = w.id), 0) {direction}, \
+             COALESCE(w.last_visited_at, '') = '' ASC, \
+             COALESCE(w.last_visited_at, '') {direction}, w.id ASC"
+        ),
         // Every indexed picture for that world, including ones the gallery
         // hides until asked. A world with none sorts after the ones that have some.
-        "photos" => {
-            "ORDER BY (SELECT COUNT(*) FROM pictures p WHERE p.world_id = w.id) DESC, w.id ASC"
-        }
-        "favorites" => "ORDER BY COALESCE(w.api_favorite_count, -1) DESC, w.id ASC",
-        "created" => "ORDER BY COALESCE(w.created_at, '') DESC, w.id ASC",
-        _ => "ORDER BY w.added_at DESC, w.id ASC",
+        "photos" => format!(
+            "ORDER BY (SELECT COUNT(*) FROM pictures p WHERE p.world_id = w.id) {direction}, \
+             w.id ASC"
+        ),
+        "favorites" => format!(
+            "ORDER BY COALESCE(w.api_favorite_count, -1) = -1 ASC, \
+             COALESCE(w.api_favorite_count, -1) {direction}, w.id ASC"
+        ),
+        "created" => format!(
+            "ORDER BY COALESCE(w.created_at, '') = '' ASC, \
+             COALESCE(w.created_at, '') {direction}, w.id ASC"
+        ),
+        _ => format!("ORDER BY w.added_at {direction}, w.id ASC"),
     }
 }
 
@@ -1921,12 +2114,12 @@ mod tests {
         let version: i64 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 17);
+        assert_eq!(version, 18);
         init(&connection).unwrap();
         let version: i64 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 17);
+        assert_eq!(version, 18);
     }
 
     #[test]
@@ -1987,7 +2180,7 @@ mod tests {
         let version: i64 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 17);
+        assert_eq!(version, 18);
         // The table is usable, and a second run is a no-op.
         let columns: i64 = connection
             .query_row(
@@ -2036,7 +2229,7 @@ mod tests {
         let version: i64 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 17);
+        assert_eq!(version, 18);
         // `color` is gone, and the row survived with its tile intact.
         let has_color: i64 = connection
             .query_row(
@@ -2081,7 +2274,7 @@ mod tests {
         let version: i64 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 17);
+        assert_eq!(version, 18);
         let favorited: i64 = connection
             .query_row(
                 "SELECT favorited FROM pictures WHERE path = 'a.png'",
@@ -2141,7 +2334,7 @@ mod tests {
         let version: i64 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 17);
+        assert_eq!(version, 18);
         // The existing visit survives with an unknown duration and a log
         // origin, which is the only way it could have been recorded.
         let (duration, source): (Option<i64>, String) = connection
@@ -2281,6 +2474,7 @@ mod tests {
             favorited_only: false,
             never_visited: false,
             untagged: false,
+            exclude: Vec::new(),
             author_id: String::new(),
             author_name: String::new(),
             sort: default_sort(),
@@ -2339,6 +2533,7 @@ mod tests {
                 favorited_only: false,
                 never_visited: false,
                 untagged: false,
+                exclude: Vec::new(),
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "added".into(),
@@ -2358,6 +2553,7 @@ mod tests {
                 favorited_only: false,
                 never_visited: false,
                 untagged: false,
+                exclude: Vec::new(),
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "name".into(),
@@ -2377,6 +2573,7 @@ mod tests {
                 favorited_only: false,
                 never_visited: false,
                 untagged: false,
+                exclude: Vec::new(),
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "name".into(),
@@ -2395,6 +2592,7 @@ mod tests {
                 favorited_only: false,
                 never_visited: false,
                 untagged: false,
+                exclude: Vec::new(),
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "added".into(),
@@ -2413,6 +2611,7 @@ mod tests {
                 favorited_only: false,
                 never_visited: false,
                 untagged: false,
+                exclude: Vec::new(),
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "visits".into(),
@@ -2434,6 +2633,7 @@ mod tests {
                 favorited_only: false,
                 never_visited: false,
                 untagged: false,
+                exclude: Vec::new(),
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "visits".into(),
@@ -2453,6 +2653,7 @@ mod tests {
                 favorited_only: true,
                 never_visited: false,
                 untagged: false,
+                exclude: Vec::new(),
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "updated".into(),
@@ -2472,6 +2673,7 @@ mod tests {
                 favorited_only: false,
                 never_visited: false,
                 untagged: false,
+                exclude: Vec::new(),
                 author_id: "usr_1".into(),
                 author_name: String::new(),
                 sort: "added".into(),
@@ -2491,6 +2693,7 @@ mod tests {
                 favorited_only: false,
                 never_visited: false,
                 untagged: false,
+                exclude: Vec::new(),
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "added".into(),
@@ -2509,6 +2712,7 @@ mod tests {
                 favorited_only: false,
                 never_visited: false,
                 untagged: false,
+                exclude: Vec::new(),
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "name".into(),
@@ -2527,6 +2731,7 @@ mod tests {
                 favorited_only: false,
                 never_visited: false,
                 untagged: false,
+                exclude: Vec::new(),
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "added".into(),
@@ -2546,6 +2751,7 @@ mod tests {
                 favorited_only: false,
                 never_visited: false,
                 untagged: false,
+                exclude: Vec::new(),
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "name".into(),
@@ -2565,6 +2771,7 @@ mod tests {
                 favorited_only: false,
                 never_visited: false,
                 untagged: false,
+                exclude: Vec::new(),
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "added".into(),
@@ -2584,6 +2791,7 @@ mod tests {
                 favorited_only: false,
                 never_visited: false,
                 untagged: false,
+                exclude: Vec::new(),
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "added".into(),
@@ -2663,6 +2871,7 @@ mod tests {
                 favorited_only: false,
                 never_visited: false,
                 untagged: false,
+                exclude: Vec::new(),
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "timespent".into(),
@@ -2682,6 +2891,7 @@ mod tests {
                 favorited_only: false,
                 never_visited: true,
                 untagged: false,
+                exclude: Vec::new(),
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "added".into(),
@@ -2705,6 +2915,7 @@ mod tests {
                 favorited_only: false,
                 never_visited: true,
                 untagged: false,
+                exclude: Vec::new(),
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "added".into(),
@@ -2744,6 +2955,7 @@ mod tests {
                 favorited_only: false,
                 never_visited: false,
                 untagged: true,
+                exclude: Vec::new(),
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "added".into(),
@@ -2765,6 +2977,7 @@ mod tests {
                 favorited_only: false,
                 never_visited: false,
                 untagged: true,
+                exclude: Vec::new(),
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "added".into(),
@@ -2956,6 +3169,7 @@ mod tests {
                 favorited_only: false,
                 never_visited: false,
                 untagged: false,
+                exclude: Vec::new(),
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "added".into(),
@@ -2975,6 +3189,7 @@ mod tests {
                 favorited_only: false,
                 never_visited: false,
                 untagged: false,
+                exclude: Vec::new(),
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "added".into(),
@@ -2993,6 +3208,7 @@ mod tests {
                 favorited_only: false,
                 never_visited: false,
                 untagged: false,
+                exclude: Vec::new(),
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "added".into(),
@@ -3013,6 +3229,7 @@ mod tests {
                 favorited_only: true,
                 never_visited: false,
                 untagged: true,
+                exclude: Vec::new(),
                 sort: "name".into(),
                 author_id: "usr_1".into(),
                 author_name: "Someone".into(),
@@ -3194,6 +3411,7 @@ mod tests {
                 favorited_only: false,
                 never_visited: false,
                 untagged: false,
+                exclude: Vec::new(),
                 author_id: String::new(),
                 author_name: String::new(),
                 sort: "myvisits".into(),
@@ -3379,6 +3597,7 @@ mod tests {
                 favorited_only: false,
                 never_visited: false,
                 untagged: false,
+                exclude: Vec::new(),
                 sort: "added".into(),
                 author_id: String::new(),
                 author_name: String::new(),
@@ -3413,5 +3632,294 @@ mod tests {
         assert_eq!(deleted, 2);
         assert!(!world_exists(&connection, "wrld_a").unwrap());
         assert!(!world_exists(&connection, "wrld_b").unwrap());
+    }
+
+    /// A database that reached v17 before saved filters could exclude a chip
+    /// gains the column, and its existing rows read as "nothing excluded".
+    #[test]
+    fn a_version_seventeen_database_gains_the_exclude_column() {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE saved_filters (
+                    id INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+                    query TEXT NOT NULL DEFAULT '',
+                    tags TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(tags)),
+                    platforms TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(platforms)),
+                    release_statuses TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(release_statuses)),
+                    favorited_only INTEGER NOT NULL DEFAULT 0 CHECK (favorited_only IN (0, 1)),
+                    never_visited INTEGER NOT NULL DEFAULT 0 CHECK (never_visited IN (0, 1)),
+                    untagged INTEGER NOT NULL DEFAULT 0 CHECK (untagged IN (0, 1)),
+                    sort TEXT NOT NULL DEFAULT 'added',
+                    author_id TEXT NOT NULL DEFAULT '',
+                    author_name TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+                INSERT INTO saved_filters (name, created_at) VALUES ('old', '');
+                PRAGMA user_version = 17;",
+            )
+            .unwrap();
+
+        init(&connection).unwrap();
+
+        let listed = list_saved_filters(&connection).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].exclude.is_empty());
+        init(&connection).unwrap();
+    }
+
+    fn sorted_names(connection: &Connection, sort: &str) -> Vec<String> {
+        search(
+            connection,
+            &SearchQuery {
+                sort: sort.into(),
+                ..SearchQuery::default()
+            },
+        )
+        .unwrap()
+        .into_iter()
+        .map(|world| world.name)
+        .collect()
+    }
+
+    /// A leading `-` inverts a sort key. Only `name` reads naturally ascending,
+    /// so `-name` is Z to A while `-updated` puts the oldest first.
+    #[test]
+    fn search_inverts_the_sort_direction() {
+        let connection = open_memory().unwrap();
+        let mut alpha = sample();
+        alpha.id = "wrld_aaaaaaaa-0000-4000-8000-000000000001".into();
+        alpha.name = "Alpha".into();
+        alpha.updated_at = Some("2026-01-01T00:00:00Z".into());
+        save_mapped(&connection, &alpha, None, "2026-11-26T01:00:00Z").unwrap();
+        let mut beta = sample();
+        beta.id = "wrld_bbbbbbbb-0000-4000-8000-000000000002".into();
+        beta.name = "Beta".into();
+        beta.updated_at = Some("2026-06-01T00:00:00Z".into());
+        save_mapped(&connection, &beta, None, "2026-11-26T02:00:00Z").unwrap();
+
+        assert_eq!(sorted_names(&connection, "name"), vec!["Alpha", "Beta"]);
+        assert_eq!(sorted_names(&connection, "-name"), vec!["Beta", "Alpha"]);
+        assert_eq!(sorted_names(&connection, "updated"), vec!["Beta", "Alpha"]);
+        assert_eq!(sorted_names(&connection, "-updated"), vec!["Alpha", "Beta"]);
+
+        // A world with no name has nothing to order on, so it stays last in
+        // both directions instead of changing ends when the sort inverts.
+        let mut nameless = sample();
+        nameless.id = "wrld_dddddddd-0000-4000-8000-000000000004".into();
+        nameless.name = String::new();
+        save_mapped(&connection, &nameless, None, "2026-11-26T05:00:00Z").unwrap();
+        assert_eq!(
+            sorted_names(&connection, "name"),
+            vec!["Alpha", "Beta", ""]
+        );
+        assert_eq!(
+            sorted_names(&connection, "-name"),
+            vec!["Beta", "Alpha", ""]
+        );
+    }
+
+    /// A world with no value for the sort key stays at the bottom whichever way
+    /// the key is pointing: inverting must not float the blanks to the top.
+    #[test]
+    fn search_keeps_worlds_with_no_value_last_when_inverted() {
+        let connection = open_memory().unwrap();
+        let mut alpha = sample();
+        alpha.id = "wrld_aaaaaaaa-0000-4000-8000-000000000001".into();
+        alpha.name = "Alpha".into();
+        alpha.updated_at = Some("2026-01-01T00:00:00Z".into());
+        save_mapped(&connection, &alpha, None, "2026-11-26T01:00:00Z").unwrap();
+        let mut blank = sample();
+        blank.id = "wrld_cccccccc-0000-4000-8000-000000000003".into();
+        blank.name = "Blank".into();
+        blank.updated_at = None;
+        save_mapped(&connection, &blank, None, "2026-11-26T03:00:00Z").unwrap();
+        let mut beta = sample();
+        beta.id = "wrld_bbbbbbbb-0000-4000-8000-000000000002".into();
+        beta.name = "Beta".into();
+        beta.updated_at = Some("2026-06-01T00:00:00Z".into());
+        save_mapped(&connection, &beta, None, "2026-11-26T04:00:00Z").unwrap();
+
+        assert_eq!(
+            sorted_names(&connection, "updated"),
+            vec!["Beta", "Alpha", "Blank"]
+        );
+        assert_eq!(
+            sorted_names(&connection, "-updated"),
+            vec!["Alpha", "Beta", "Blank"]
+        );
+    }
+
+    #[test]
+    fn search_excludes_a_platform() {
+        let connection = open_memory().unwrap();
+        let mut pc_only = sample();
+        pc_only.id = "wrld_aaaaaaaa-0000-4000-8000-000000000001".into();
+        pc_only.name = "PC Only".into();
+        pc_only.platforms = vec!["standalonewindows".into()];
+        save_mapped(&connection, &pc_only, None, "2026-11-26T01:00:00Z").unwrap();
+        let mut quest_only = sample();
+        quest_only.id = "wrld_bbbbbbbb-0000-4000-8000-000000000002".into();
+        quest_only.name = "Quest Only".into();
+        quest_only.platforms = vec!["android".into()];
+        save_mapped(&connection, &quest_only, None, "2026-11-26T02:00:00Z").unwrap();
+
+        let hits = search(
+            &connection,
+            &SearchQuery {
+                exclude: vec!["android".into()],
+                sort: "name".into(),
+                ..SearchQuery::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "PC Only");
+    }
+
+    #[test]
+    fn search_excludes_never_visited_and_untagged() {
+        let connection = open_memory().unwrap();
+        let mut visited = sample();
+        visited.id = "wrld_aaaaaaaa-0000-4000-8000-000000000001".into();
+        visited.name = "Visited".into();
+        save_mapped(&connection, &visited, None, "2026-11-26T01:00:00Z").unwrap();
+        let mut unvisited = sample();
+        unvisited.id = "wrld_bbbbbbbb-0000-4000-8000-000000000002".into();
+        unvisited.name = "Unvisited".into();
+        save_mapped(&connection, &unvisited, None, "2026-11-26T02:00:00Z").unwrap();
+        note_visit(&connection, &visited.id, "Visited", "a:1", "2026-11-27T10:00:00").unwrap();
+        set_user_tags(&connection, &visited.id, &["chill".into()]).unwrap();
+
+        // Excluding "unvisited" keeps only the worlds with a visit row.
+        let visited_only = search(
+            &connection,
+            &SearchQuery {
+                exclude: vec!["never_visited".into()],
+                sort: "name".into(),
+                ..SearchQuery::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(visited_only.len(), 1);
+        assert_eq!(visited_only[0].name, "Visited");
+
+        // Excluding "untagged" keeps only the worlds with a user tag.
+        let tagged_only = search(
+            &connection,
+            &SearchQuery {
+                exclude: vec!["untagged".into()],
+                sort: "name".into(),
+                ..SearchQuery::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(tagged_only.len(), 1);
+        assert_eq!(tagged_only[0].name, "Visited");
+
+        // Excluding "favorited" is the inverse of the favorite chip.
+        set_favorite(&connection, &visited.id, true).unwrap();
+        let unfavorited = search(
+            &connection,
+            &SearchQuery {
+                exclude: vec!["favorited".into()],
+                sort: "name".into(),
+                ..SearchQuery::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(unfavorited.len(), 1);
+        assert_eq!(unfavorited[0].name, "Unvisited");
+    }
+
+    /// Inverting the time-spent order must not float a world whose visits were
+    /// never timed (sum zero) above one with a measured total: zero is an
+    /// unknown, so it stays last in both directions.
+    #[test]
+    fn search_keeps_untimed_worlds_last_when_time_spent_is_inverted() {
+        let connection = open_memory().unwrap();
+        let mut measured = sample();
+        measured.id = "wrld_aaaaaaaa-0000-4000-8000-000000000001".into();
+        measured.name = "Measured".into();
+        save_mapped(&connection, &measured, None, "2026-11-26T01:00:00Z").unwrap();
+        let mut untimed = sample();
+        untimed.id = "wrld_bbbbbbbb-0000-4000-8000-000000000002".into();
+        untimed.name = "Untimed".into();
+        save_mapped(&connection, &untimed, None, "2026-11-26T02:00:00Z").unwrap();
+
+        // The measured world has a visit with a known length; the other has a
+        // visit whose length is unknown, so it sums to zero.
+        note_visit(&connection, &measured.id, "Measured", "a:1", "2026-11-27T10:00:00").unwrap();
+        note_leave(&connection, &measured.id, "2026-11-27T10:00:00", 45 * 60 * 1000).unwrap();
+        note_visit(&connection, &untimed.id, "Untimed", "a:2", "2026-11-27T12:00:00").unwrap();
+
+        assert_eq!(
+            sorted_names(&connection, "timespent"),
+            vec!["Measured", "Untimed"]
+        );
+        assert_eq!(
+            sorted_names(&connection, "-timespent"),
+            vec!["Measured", "Untimed"]
+        );
+    }
+
+    /// A stale filter that asks for a chip both ways must not match nothing:
+    /// the include list wins and the exclusion is dropped.
+    #[test]
+    fn search_drops_an_exclusion_that_is_also_included() {
+        let connection = open_memory().unwrap();
+        let mut quest = sample();
+        quest.id = "wrld_aaaaaaaa-0000-4000-8000-000000000001".into();
+        quest.name = "Quest Room".into();
+        quest.platforms = vec!["android".into()];
+        save_mapped(&connection, &quest, None, "2026-11-26T01:00:00Z").unwrap();
+
+        let hits = search(
+            &connection,
+            &SearchQuery {
+                platforms: vec!["android".into()],
+                exclude: vec!["android".into(), "ANDROID".into(), "  ".into()],
+                sort: "name".into(),
+                ..SearchQuery::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "Quest Room");
+    }
+
+    #[test]
+    fn saved_filter_round_trips_the_exclude_list_and_inverted_sort() {
+        let connection = open_memory().unwrap();
+        let saved = save_filter(
+            &connection,
+            &SavedFilter {
+                id: 0,
+                name: "Not PC".into(),
+                query: String::new(),
+                tags: Vec::new(),
+                platforms: Vec::new(),
+                release_statuses: Vec::new(),
+                favorited_only: false,
+                never_visited: false,
+                untagged: false,
+                exclude: vec!["standalonewindows".into(), "favorited".into()],
+                sort: "-name".into(),
+                author_id: String::new(),
+                author_name: String::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(saved.exclude, vec!["standalonewindows", "favorited"]);
+        assert_eq!(saved.sort, "-name");
+
+        let listed = list_saved_filters(&connection).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(
+            listed[0].exclude,
+            vec!["standalonewindows".to_string(), "favorited".to_string()]
+        );
+        assert_eq!(listed[0].sort, "-name");
     }
 }
