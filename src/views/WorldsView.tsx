@@ -47,6 +47,28 @@ const CARD_SIZE_MIN = 160;
 const CARD_SIZE_MAX = 520;
 const CARD_SIZE_DEFAULT = 320;
 
+/** Only `name` reads naturally A to Z; every other key is newest/largest first. */
+function naturalDescending(key: SortKey): boolean {
+  return key !== "name";
+}
+
+/**
+ * The arrow the direction button shows. It points the way the list is actually
+ * ordered, so a descending key at rest shows `↓` and the same key inverted
+ * shows `↑`.
+ */
+function sortArrow(key: SortKey, desc: boolean): string {
+  const descending = naturalDescending(key) !== desc;
+  return descending ? "\u2193" : "\u2191";
+}
+
+/** A stored sort string, split into its key and whether it is inverted. */
+function parseSort(value: string): { key: SortKey; desc: boolean } {
+  const inverted = value.startsWith("-");
+  const key = inverted ? value.slice(1) : value;
+  return isSortKey(key) ? { key, desc: inverted } : { key: "added", desc: false };
+}
+
 function readLayout(): Layout {
   try {
     return localStorage.getItem("vrccm.worldLayout") === "gallery" ? "gallery" : "list";
@@ -103,11 +125,15 @@ export function WorldsView({
   const [favoritedOnly, setFavoritedOnly] = useState(false);
   const [neverVisited, setNeverVisited] = useState(false);
   const [untagged, setUntagged] = useState(false);
+  const [exclude, setExclude] = useState<string[]>([]);
   const [authorId, setAuthorId] = useState("");
   const [authorName, setAuthorName] = useState("");
   const [sort, setSort] = useState<SortKey>("added");
+  const [sortDesc, setSortDesc] = useState(false);
   const [worlds, setWorlds] = useState<World[]>([]);
   const [tagCounts, setTagCounts] = useState<TagCount[]>([]);
+  /** The sort key with a leading `-` when inverted; what every query sends. */
+  const sortValue = sortDesc ? `-${sort}` : sort;
   const libraryFilterRef = useRef<SearchArgs>({
     query: "",
     tags: [],
@@ -116,6 +142,7 @@ export function WorldsView({
     favoritedOnly: false,
     neverVisited: false,
     untagged: false,
+    exclude: [],
     authorId: "",
     authorName: "",
     sort: "added",
@@ -128,9 +155,10 @@ export function WorldsView({
     favoritedOnly,
     neverVisited,
     untagged,
+    exclude,
     authorId,
     authorName,
-    sort,
+    sort: sortValue,
   };
   const [savedFilters, setSavedFilters] = useState<SavedFilter[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -176,6 +204,7 @@ export function WorldsView({
     favoritedOnly ||
     neverVisited ||
     untagged ||
+    exclude.length > 0 ||
     authorId.length > 0 ||
     authorName.length > 0 ||
     queryDraft.trim().length > 0;
@@ -251,7 +280,7 @@ export function WorldsView({
 
   useEffect(() => {
     let cancelled = false;
-    const filter = { query, tags, platforms, releaseStatuses, favoritedOnly, neverVisited, untagged, authorId, authorName, sort };
+    const filter = { query, tags, platforms, releaseStatuses, favoritedOnly, neverVisited, untagged, exclude, authorId, authorName, sort: sortValue };
     worldsSearch(filter)
       .then((rows) => {
         if (!cancelled) {
@@ -283,7 +312,7 @@ export function WorldsView({
     return () => {
       cancelled = true;
     };
-  }, [query, tags, platforms, releaseStatuses, favoritedOnly, neverVisited, untagged, authorId, authorName, sort, revision, visitTick]);
+  }, [query, tags, platforms, releaseStatuses, favoritedOnly, neverVisited, untagged, exclude, authorId, authorName, sortValue, revision, visitTick]);
 
   useEffect(() => {
     if (revision === 0) {
@@ -699,8 +728,52 @@ export function WorldsView({
     }
   }
 
-  function toggleIn(list: string[], value: string, setList: (next: string[]) => void) {
-    setList(list.includes(value) ? list.filter((item) => item !== value) : [...list, value]);
+  /**
+   * Off -> include -> exclude -> off for one chip.
+   *
+   * `excludeId` is what the exclusion list carries (the lowercase chip id the
+   * backend compares) while `includeValue` is what the include list stores,
+   * which for release chips is the capitalised label. The three states are
+   * mutually exclusive, so a chip is never both included and excluded.
+   */
+  function cycleList(
+    excludeId: string,
+    includeValue: string,
+    list: string[],
+    setList: (next: string[]) => void,
+  ) {
+    if (exclude.includes(excludeId)) {
+      setExclude(exclude.filter((item) => item !== excludeId));
+    } else if (list.includes(includeValue)) {
+      setList(list.filter((item) => item !== includeValue));
+      setExclude([...exclude, excludeId]);
+    } else {
+      setList([...list, includeValue]);
+      setExclude(exclude.filter((item) => item !== excludeId));
+    }
+  }
+
+  /** The same cycle for a chip backed by a boolean flag. */
+  function cycleFlag(id: string, value: boolean, setValue: (next: boolean) => void) {
+    if (exclude.includes(id)) {
+      setExclude(exclude.filter((item) => item !== id));
+    } else if (value) {
+      setValue(false);
+      setExclude([...exclude, id]);
+    } else {
+      setValue(true);
+      setExclude(exclude.filter((item) => item !== id));
+    }
+  }
+
+  /** `chip not` / `chip on` / `chip`, plus whether the chip is inverted. */
+  function chipState(id: string, included: boolean) {
+    const excluded = exclude.includes(id);
+    return {
+      className: excluded ? "chip not" : included ? "chip on" : "chip",
+      pressed: !excluded && included,
+      excluded,
+    };
   }
 
   function filterTag(tag: string, extend: boolean) {
@@ -721,7 +794,7 @@ export function WorldsView({
   }
   function applyFilter(filter: SavedFilter) {
     showLibrary();
-    const nextSort = isSortKey(filter.sort) ? filter.sort : "added";
+    const next = parseSort(filter.sort);
     setQueryDraft(filter.query);
     setQuery(filter.query);
     setTags(filter.tags);
@@ -730,9 +803,11 @@ export function WorldsView({
     setFavoritedOnly(filter.favoritedOnly);
     setNeverVisited(filter.neverVisited);
     setUntagged(filter.untagged);
+    setExclude(filter.exclude ?? []);
     setAuthorId(filter.authorId);
     setAuthorName(filter.authorName);
-    setSort(nextSort);
+    setSort(next.key);
+    setSortDesc(next.desc);
   }
 
   function clearFilters() {
@@ -744,8 +819,10 @@ export function WorldsView({
     setFavoritedOnly(false);
     setNeverVisited(false);
     setUntagged(false);
+    setExclude([]);
     setAuthorId("");
     setAuthorName("");
+    setSortDesc(false);
   }
 
   async function refreshMeta() {
@@ -769,9 +846,10 @@ export function WorldsView({
       favoritedOnly,
       neverVisited,
       untagged,
+      exclude,
       authorId,
       authorName,
-      sort,
+      sort: sortValue,
     });
     await refreshMeta();
   }
@@ -835,9 +913,10 @@ export function WorldsView({
       favoritedOnly,
       neverVisited,
       untagged,
+      exclude,
       authorId,
       authorName,
-      sort,
+      sort: sortValue,
     });
     setWorlds(rows);
     await refreshMeta();
@@ -910,9 +989,10 @@ export function WorldsView({
         favoritedOnly,
         neverVisited,
         untagged,
+        exclude,
         authorId,
         authorName,
-        sort,
+        sort: sortValue,
       });
       setWorlds(rows);
       await refreshMeta();
@@ -957,9 +1037,10 @@ export function WorldsView({
           favoritedOnly,
           neverVisited,
           untagged,
+          exclude,
           authorId,
           authorName,
-          sort,
+          sort: sortValue,
         });
         setWorlds(rows);
         await refreshMeta();
@@ -1109,7 +1190,7 @@ export function WorldsView({
     try {
       await worldsSetTags([...selection.selected], add, remove);
       setWorlds(
-        await worldsSearch({ query, tags, platforms, releaseStatuses, favoritedOnly, neverVisited, untagged, authorId, authorName, sort }),
+        await worldsSearch({ query, tags, platforms, releaseStatuses, favoritedOnly, neverVisited, untagged, exclude, authorId, authorName, sort: sortValue }),
       );
       await refreshMeta();
     } catch (reason) {
@@ -1145,7 +1226,7 @@ export function WorldsView({
         );
       }
       setWorlds(
-        await worldsSearch({ query, tags, platforms, releaseStatuses, favoritedOnly, neverVisited, untagged, authorId, authorName, sort }),
+        await worldsSearch({ query, tags, platforms, releaseStatuses, favoritedOnly, neverVisited, untagged, exclude, authorId, authorName, sort: sortValue }),
       );
       await refreshMeta();
     } catch (reason) {
@@ -1179,7 +1260,7 @@ export function WorldsView({
       setSelectedId(null);
       setNotice(`Removed ${removed} ${removed === 1 ? "world" : "worlds"}`);
       setWorlds(
-        await worldsSearch({ query, tags, platforms, releaseStatuses, favoritedOnly, neverVisited, untagged, authorId, authorName, sort }),
+        await worldsSearch({ query, tags, platforms, releaseStatuses, favoritedOnly, neverVisited, untagged, exclude, authorId, authorName, sort: sortValue }),
       );
       await refreshMeta();
     } catch (reason) {
@@ -1302,70 +1383,92 @@ export function WorldsView({
               fourth chip never orphans itself onto a line of its own. */}
           <div className="rail-chips">
             <div className="rail-chip-row">
-              {PLATFORM_FILTERS.map((platform) => (
-                <button
-                  key={platform.id}
-                  type="button"
-                  className={platforms.includes(platform.id) ? "chip on" : "chip"}
-                  aria-pressed={platforms.includes(platform.id)}
-                  onClick={() => {
-                    showLibrary();
-                    toggleIn(platforms, platform.id, setPlatforms);
-                  }}
-                >
-                  {platform.label}
-                </button>
-              ))}
+              {PLATFORM_FILTERS.map((platform) => {
+                const state = chipState(platform.id, platforms.includes(platform.id));
+                return (
+                  <button
+                    key={platform.id}
+                    type="button"
+                    className={state.className}
+                    aria-pressed={state.pressed}
+                    aria-label={state.excluded ? `${platform.label} (excluded)` : undefined}
+                    title={state.excluded ? "Excluded: this filter is inverted" : undefined}
+                    onClick={() => {
+                      showLibrary();
+                      cycleList(platform.id, platform.id, platforms, setPlatforms);
+                    }}
+                  >
+                    {platform.label}
+                  </button>
+                );
+              })}
             </div>
             <div className="rail-chip-row">
-              {RELEASE_FILTERS.map((status) => (
-                <button
-                  key={status}
-                  type="button"
-                  className={releaseStatuses.includes(status) ? "chip on" : "chip"}
-                  aria-pressed={releaseStatuses.includes(status)}
-                  onClick={() => {
-                    showLibrary();
-                    toggleIn(releaseStatuses, status, setReleaseStatuses);
-                  }}
-                >
-                  {status}
-                </button>
-              ))}
+              {RELEASE_FILTERS.map((status) => {
+                const state = chipState(status.toLowerCase(), releaseStatuses.includes(status));
+                return (
+                  <button
+                    key={status}
+                    type="button"
+                    className={state.className}
+                    aria-pressed={state.pressed}
+                    aria-label={state.excluded ? `${status} (excluded)` : undefined}
+                    title={state.excluded ? "Excluded: this filter is inverted" : undefined}
+                    onClick={() => {
+                      showLibrary();
+                      cycleList(status.toLowerCase(), status, releaseStatuses, setReleaseStatuses);
+                    }}
+                  >
+                    {status}
+                  </button>
+                );
+              })}
             </div>
             <div className="rail-chip-row">
               <button
                 type="button"
-                className={favoritedOnly ? "chip on" : "chip"}
-                aria-pressed={favoritedOnly}
+                className={chipState("favorited", favoritedOnly).className}
+                aria-pressed={chipState("favorited", favoritedOnly).pressed}
+                aria-label={exclude.includes("favorited") ? "Favorited (excluded)" : undefined}
+                title={exclude.includes("favorited") ? "Excluded: this filter is inverted" : undefined}
                 onClick={() => {
                   showLibrary();
-                  setFavoritedOnly((value) => !value);
+                  cycleFlag("favorited", favoritedOnly, setFavoritedOnly);
                 }}
               >
                 Favorited
               </button>
               <button
                 type="button"
-                className={neverVisited ? "chip on" : "chip"}
-                aria-pressed={neverVisited}
+                className={chipState("never_visited", neverVisited).className}
+                aria-pressed={chipState("never_visited", neverVisited).pressed}
+                aria-label={exclude.includes("never_visited") ? "Unvisited (excluded)" : undefined}
+                title={
+                  exclude.includes("never_visited")
+                    ? "Excluded: this filter is inverted"
+                    : "Worlds with no visit recorded"
+                }
                 onClick={() => {
                   showLibrary();
-                  setNeverVisited((value) => !value);
+                  cycleFlag("never_visited", neverVisited, setNeverVisited);
                 }}
-                title="Worlds with no visit recorded"
               >
                 Unvisited
               </button>
               <button
                 type="button"
-                className={untagged ? "chip on" : "chip"}
-                aria-pressed={untagged}
+                className={chipState("untagged", untagged).className}
+                aria-pressed={chipState("untagged", untagged).pressed}
+                aria-label={exclude.includes("untagged") ? "Untagged (excluded)" : undefined}
+                title={
+                  exclude.includes("untagged")
+                    ? "Excluded: this filter is inverted"
+                    : "Worlds with none of your tags"
+                }
                 onClick={() => {
                   showLibrary();
-                  setUntagged((value) => !value);
+                  cycleFlag("untagged", untagged, setUntagged);
                 }}
-                title="Worlds with none of your tags"
               >
                 Untagged
               </button>
@@ -1498,7 +1601,11 @@ export function WorldsView({
               <select
                 value={sort}
                 aria-label="Sort"
-                onChange={(event) => setSort(event.target.value as SortKey)}
+                onChange={(event) => {
+                  setSort(event.target.value as SortKey);
+                  // Each key starts at its natural direction.
+                  setSortDesc(false);
+                }}
               >
                 <option value="added">Recently added</option>
                 <option value="visited">Recently visited</option>
@@ -1512,6 +1619,16 @@ export function WorldsView({
                 <option value="created">Created</option>
               </select>
             </label>
+            <button
+              type="button"
+              className="sort-direction"
+              aria-label="Sort direction"
+              aria-pressed={sortDesc}
+              title={sortArrow(sort, sortDesc) === "\u2193" ? "Descending" : "Ascending"}
+              onClick={() => setSortDesc((value) => !value)}
+            >
+              {sortArrow(sort, sortDesc)}
+            </button>
             <div className="switcher" role="group" aria-label="Library layout">
               <button
                 type="button"

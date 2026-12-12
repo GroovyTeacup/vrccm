@@ -967,6 +967,19 @@ textarea {
   border-color: var(--accent);
 }
 
+/* A chip in its third state: the filter is inverted, so it reads as a NOT
+   against `.chip.on`'s accent fill rather than as a second kind of "on". */
+.chip.not {
+  background: var(--chip);
+  color: var(--danger);
+  border-color: #5a3030;
+}
+
+.chip.not:where(:not(:disabled):not([aria-disabled="true"])):is(:hover, :focus-visible) {
+  background: rgba(255, 141, 141, 0.12);
+  border-color: var(--danger);
+}
+
 .library .search {
   width: auto;
   flex: 1;
@@ -1089,6 +1102,17 @@ textarea {
   height: 32px;
   padding: 0 8px;
   font-size: 13px;
+}
+
+/* The direction toggle sits against the select, so the pair reads as one
+   control. Square and the same height as the 32px controls around it. */
+.list-meta .sort-direction {
+  width: 32px;
+  min-height: 32px;
+  height: 32px;
+  padding: 0;
+  font-size: 13px;
+  line-height: 1;
 }
 
 .list-meta {

@@ -124,9 +124,12 @@ export type SearchArgs = {
   neverVisited: boolean;
   /** Only worlds with no user tags; VRChat's own tags do not count. */
   untagged: boolean;
+  /** Chip ids to invert, e.g. `["standalonewindows"]` for "not PC". */
+  exclude: string[];
   authorId: string;
   authorName: string;
-  sort: SortKey;
+  /** A sort key, optionally prefixed with `-` to invert its natural direction. */
+  sort: string;
 };
 
 export type SortKey =
@@ -166,9 +169,12 @@ export type SavedFilter = {
   neverVisited: boolean;
   /** Only worlds with no user tags; VRChat's own tags do not count. */
   untagged: boolean;
+  /** Chip ids that are inverted in this filter, e.g. "not PC". */
+  exclude: string[];
   authorId: string;
   authorName: string;
-  sort: SortKey;
+  /** A sort key, optionally prefixed with `-` to invert its natural direction. */
+  sort: string;
 };
 
 export type TagMap = {
