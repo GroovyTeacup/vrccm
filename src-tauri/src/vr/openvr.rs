@@ -630,6 +630,54 @@ struct Runtime {
     generic: VrGetGenericInterface,
 }
 
+fn initialize_background(init: VrInitInternal, server_available: bool) -> Result<(), Status> {
+    if !server_available {
+        return Err(Status::WaitingForSteamVR);
+    }
+    let mut error = 0;
+    // SAFETY: the loaded runtime owns this export for the duration of the call.
+    let context = unsafe { init(&mut error, VR_APPLICATION_BACKGROUND) };
+    if context.is_null() || error != VR_INIT_ERROR_NONE {
+        return Err(match error {
+            VR_INIT_ERROR_NO_SERVER_FOR_BACKGROUND_APP => Status::WaitingForSteamVR,
+            VR_INIT_ERROR_HMD_NOT_FOUND => Status::WaitingForHeadset,
+            _ => Status::Failed {
+                detail: format!("VR_InitInternal failed with error {error}."),
+            },
+        });
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn named_pipe_available(name: &[u16]) -> bool {
+    extern "system" {
+        fn WaitNamedPipeW(name: *const u16, timeout: u32) -> i32;
+    }
+    // SAFETY: callers supply a NUL-terminated UTF-16 pipe name. One millisecond
+    // avoids the potentially long server-default wait when every instance is busy.
+    if unsafe { WaitNamedPipeW(name.as_ptr(), 1) } != 0 {
+        return true;
+    }
+    // Only a missing pipe proves absence. Busy/access errors must still allow init.
+    std::io::Error::last_os_error().raw_os_error() != Some(2)
+}
+
+fn server_available() -> bool {
+    #[cfg(windows)]
+    {
+        let name: Vec<u16> = r"\\.\pipe\SteamVR_Namespace"
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        named_pipe_available(&name)
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
 impl Runtime {
     fn load() -> Result<Self, Status> {
         let path = runtime_path().ok_or_else(|| Status::Unavailable {
@@ -682,22 +730,7 @@ impl Runtime {
     /// couple of seconds, and reloading a library that is not going to change is
     /// wasted work.
     fn open(self: &Arc<Self>) -> Result<Session, Status> {
-        let mut error: i32 = 0;
-        // SAFETY: `init` is VR_InitInternal from the loaded runtime.
-        let context = unsafe { (self.init)(&mut error, VR_APPLICATION_BACKGROUND) };
-        if context.is_null() || error != VR_INIT_ERROR_NONE {
-            if error == VR_INIT_ERROR_NO_SERVER_FOR_BACKGROUND_APP {
-                // SteamVR is not running. Not an error: starting it is the
-                // user's call, not ours, and the next retry picks it up.
-                return Err(Status::WaitingForSteamVR);
-            }
-            if error == VR_INIT_ERROR_HMD_NOT_FOUND {
-                return Err(Status::WaitingForHeadset);
-            }
-            return Err(Status::Failed {
-                detail: format!("VR_InitInternal failed with error {error}."),
-            });
-        }
+        initialize_background(self.init, server_available())?;
 
         let mut overlay_error: i32 = 0;
         // SAFETY: the interface name must match the header the indices were
@@ -3127,12 +3160,90 @@ mod tests {
             "the overlay must not initialise as an overlay application: that starts SteamVR"
         );
         let init = source
-            .find("(self.init)(")
+            .find("unsafe { init(")
             .expect("the runtime init call is missing");
         assert!(
-            source[init..].starts_with("(self.init)(&mut error, VR_APPLICATION_BACKGROUND)"),
+            source[init..].starts_with("unsafe { init(&mut error, VR_APPLICATION_BACKGROUND)"),
             "VR_InitInternal must be called as a background application"
         );
+    }
+
+    #[test]
+    fn absent_steamvr_skips_init_and_starting_or_restarting_attempts_it() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn init(error: *mut i32, application: i32) -> *mut c_void {
+            assert_eq!(application, VR_APPLICATION_BACKGROUND);
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            unsafe { *error = VR_INIT_ERROR_HMD_NOT_FOUND };
+            std::ptr::null_mut()
+        }
+
+        for _ in 0..3 {
+            assert_eq!(initialize_background(init, false), Err(Status::WaitingForSteamVR));
+        }
+        assert_eq!(CALLS.load(Ordering::SeqCst), 0);
+        assert_eq!(initialize_background(init, true), Err(Status::WaitingForHeadset));
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(initialize_background(init, false), Err(Status::WaitingForSteamVR));
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(initialize_background(init, true), Err(Status::WaitingForHeadset));
+        assert_eq!(CALLS.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn available_server_preserves_init_success_and_failure_statuses() {
+        unsafe extern "C" fn ready(error: *mut i32, _: i32) -> *mut c_void {
+            unsafe { *error = VR_INIT_ERROR_NONE };
+            std::ptr::dangling_mut::<c_void>()
+        }
+        unsafe extern "C" fn stopped(error: *mut i32, _: i32) -> *mut c_void {
+            unsafe { *error = VR_INIT_ERROR_NO_SERVER_FOR_BACKGROUND_APP };
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn failed(error: *mut i32, _: i32) -> *mut c_void {
+            unsafe { *error = 118 };
+            std::ptr::null_mut()
+        }
+        assert_eq!(initialize_background(ready, true), Ok(()));
+        assert_eq!(initialize_background(stopped, true), Err(Status::WaitingForSteamVR));
+        assert_eq!(initialize_background(failed, true), Err(Status::Failed {
+            detail: "VR_InitInternal failed with error 118.".into(),
+        }));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn server_probe_tracks_pipe_creation_busy_state_and_removal() {
+        extern "system" {
+            fn CreateNamedPipeW(name: *const u16, mode: u32, pipe_mode: u32, instances: u32,
+                out_size: u32, in_size: u32, timeout: u32, security: *const c_void) -> *mut c_void;
+            fn CreateFileW(name: *const u16, access: u32, share: u32, security: *const c_void,
+                creation: u32, flags: u32, template: *mut c_void) -> *mut c_void;
+            fn CloseHandle(handle: *mut c_void) -> i32;
+        }
+        struct Handle(*mut c_void);
+        impl Drop for Handle {
+            fn drop(&mut self) {
+                unsafe { CloseHandle(self.0) };
+            }
+        }
+        let name: Vec<u16> = format!(r"\\.\pipe\vrccm-probe-{}", std::process::id())
+            .encode_utf16().chain(Some(0)).collect();
+        assert!(!named_pipe_available(&name));
+        let server = Handle(unsafe {
+            CreateNamedPipeW(name.as_ptr(), 3, 0, 1, 4096, 4096, 0, std::ptr::null())
+        });
+        assert_ne!(server.0 as isize, -1);
+        assert!(named_pipe_available(&name));
+        let client = Handle(unsafe {
+            CreateFileW(name.as_ptr(), 0xc0000000, 0, std::ptr::null(), 3, 0, std::ptr::null_mut())
+        });
+        assert_ne!(client.0 as isize, -1);
+        assert!(named_pipe_available(&name), "a busy server must still permit initialization");
+        drop(client);
+        drop(server);
+        assert!(!named_pipe_available(&name));
     }
 
     /// Every overlay drawn over the picture must be placed with the panel.
