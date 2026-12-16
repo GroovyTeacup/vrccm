@@ -299,8 +299,8 @@ fn poll(app: &AppHandle, mut files: HashMap<String, FileCursor>, caught_up: bool
                     // The only bound is this join, and that gap includes time
                     // in the menu and loading screens, so the previous visit's
                     // length is genuinely unknown. It stays NULL rather than
-                    // being filled with a number that over-counts.
-                    open_visit = None;
+                    // being filled with a number that over-counts, so the open
+                    // visit is simply replaced below without recording a leave.
                     // The visit starts when the room was entered, not when the
                     // join was requested: the request can sit in a loading
                     // screen for a while, and that is not time in the world.
