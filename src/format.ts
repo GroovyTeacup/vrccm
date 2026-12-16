@@ -90,6 +90,11 @@ export function youtubeUrl(id: string | null): string | null {
   return `https://www.youtube.com/watch?v=${id}`;
 }
 
+/** The web page for a world, which is what "Copy link" hands out. */
+export function worldPageUrl(worldId: string): string {
+  return `https://vrchat.com/home/world/${worldId}`;
+}
+
 /**
  * A launch URL for a fresh instance of a world.
  *

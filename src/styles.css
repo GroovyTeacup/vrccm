@@ -302,12 +302,12 @@ textarea {
   justify-content: space-between;
   gap: 8px;
   width: 100%;
-  min-height: 36px;
+  min-height: 28px;
   padding: 0 10px;
   text-align: left;
   background: transparent;
   border-color: transparent;
-  border-radius: 999px;
+  border-radius: 9px;
 }
 
 .tag-row.on {
@@ -380,6 +380,62 @@ textarea {
   height: 28px;
   padding: 0 8px;
   font: inherit;
+}
+
+/* Right-click menu for a world card or row. Shares the tag menu's surface, but
+   is wider because it carries a name header and longer action labels. */
+.world-ctx {
+  position: fixed;
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  min-width: 200px;
+  max-width: 260px;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #182433;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.45);
+  outline: none;
+}
+
+.world-ctx-title {
+  margin: 0;
+  padding: 4px 10px 6px;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.world-ctx-row {
+  display: flex;
+  align-items: center;
+  min-height: 32px;
+  padding: 0 10px;
+  text-align: left;
+  background: transparent;
+  border-color: transparent;
+  border-radius: 6px;
+  white-space: nowrap;
+}
+
+.world-ctx-row:hover:not(:disabled),
+.world-ctx-row:focus-visible {
+  background: var(--chip-on);
+}
+
+.world-ctx-row.danger {
+  color: var(--danger);
+}
+
+.world-ctx-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--line);
 }
 
 /* Right-click menu, fixed at the pointer so the rail's scroll container cannot
@@ -773,6 +829,288 @@ textarea {
   gap: 8px;
 }
 
+.tag-palette-launcher {
+  position: relative;
+  display: flex;
+  align-self: flex-start;
+  z-index: 5;
+}
+
+.tag-palette-trigger {
+  min-height: 26px;
+  padding: 0 9px;
+  font-size: 11px;
+}
+
+.tag-palette-menu {
+  /* Portalled to the body and placed in viewport coordinates, so a card's
+     `overflow: hidden` or a virtualized scroller can never clip it. */
+  position: fixed;
+  z-index: 30;
+  display: grid;
+  grid-template-columns: 118px minmax(0, 1fr);
+  /* Nine categories plus the search row; the component sets this inline too. */
+  grid-template-rows: repeat(10, 30px);
+  width: 240px;
+  pointer-events: none;
+  filter: drop-shadow(0 8px 12px rgba(0, 0, 0, 0.4));
+}
+
+/* Search results flow in two columns, so the pane widens past the category rail. */
+.tag-palette-menu.tag-palette-menu-search {
+  width: 424px;
+  max-width: calc(100vw - 16px);
+}
+
+.tag-marker {
+  --marker: var(--accent);
+  /* Only the open (or hovered) row wears the category color. Inactive rows keep
+     a trace of it in the chevron edge so the rail still belongs to one family,
+     but their label is the ordinary muted text: nine tinted, near-white labels
+     read as noise and compete with the pane beside them. */
+  --marker-line: color-mix(in srgb, var(--marker) 18%, var(--line));
+  --marker-fill: color-mix(in srgb, var(--marker) 4%, var(--panel));
+  position: relative;
+  z-index: 1;
+  isolation: isolate;
+  grid-column: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 3px;
+  width: 118px;
+  min-height: 30px;
+  height: 30px;
+  padding: 0 19px 0 8px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  pointer-events: auto;
+  --button-press-offset: 0px;
+}
+
+.tag-marker::before,
+.tag-marker::after {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  pointer-events: none;
+  clip-path: polygon(0 0, calc(100% - 15px) 0, 100% 50%, calc(100% - 15px) 100%, 0 100%);
+}
+
+.tag-marker::before {
+  inset: 0;
+  background: var(--marker-line);
+}
+
+.tag-marker::after {
+  inset: 1px;
+  background: var(--marker-fill);
+}
+
+/* A category holding selections sits between an inert row and the active one:
+   its label brightens just enough to catch the eye while the saturated count
+   carries the color. It must never reach `--text`, or every tagged category
+   competes with the open pane again. Declared before the active/hover rule so
+   an open or hovered category still wins on source order. */
+.tag-marker.has-tags {
+  color: color-mix(in srgb, var(--muted) 55%, var(--text));
+}
+
+.tag-marker:where(:not(:disabled)):is(:hover, :focus-visible, :active),
+.tag-marker.on {
+  --marker-line: color-mix(in srgb, var(--marker) 76%, var(--line));
+  --marker-fill: color-mix(in srgb, var(--marker) 24%, var(--panel));
+  background: transparent;
+  box-shadow: none;
+  color: var(--text);
+}
+
+.tag-marker:focus-visible {
+  outline: none;
+  --marker-line: var(--text);
+}
+
+/* The search row is a utility tab: same silhouette, real input inside. */
+.tag-marker-search {
+  padding: 0 18px 0 8px;
+  cursor: text;
+}
+
+.tag-marker-search input {
+  flex: 1;
+  min-width: 0;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  text-overflow: ellipsis;
+  outline: none;
+}
+
+/* The row itself shows focus, so the inner input must not add its own ring. */
+.tag-marker-search input:focus-visible {
+  outline: none;
+}
+
+.tag-marker-search input::placeholder {
+  color: color-mix(in srgb, var(--marker) 55%, var(--muted));
+  opacity: 1;
+}
+
+.tag-marker-search:focus-within {
+  --marker-line: color-mix(in srgb, var(--marker) 76%, var(--line));
+  --marker-fill: color-mix(in srgb, var(--marker) 24%, var(--panel));
+  color: var(--text);
+}
+
+.tag-palette-empty {
+  margin: 0;
+  padding: 6px 5px;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.3;
+  opacity: 0.8;
+}
+
+/* The full tag catalogue can be long; keep the pane compact instead of growing
+   to the whole clip area the way a handful of preset tags would. The floor
+   matches the category column's height so a one- or two-result search still
+   fills down to the search row and lands beside the cursor, without making the
+   box taller than the categories it hangs off. Entries flow in two columns so
+   the 48-tag catalogue fits in far fewer rows. */
+.tag-palette-options.tag-palette-options-search {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  /* Fill the first column top-to-bottom, then the second, rather than
+     alternating items across columns row by row. The row count is set inline
+     from the item count so the two columns stay balanced. */
+  grid-auto-flow: column;
+  column-gap: 4px;
+  align-content: start;
+  min-height: min(var(--tag-column-height, 300px), var(--tag-pane-max-height, calc(100vh - 16px)));
+  max-height: min(var(--tag-column-height, 300px), var(--tag-pane-max-height, calc(100vh - 16px)));
+}
+
+/* Keep the empty message and any single-column content spanning the grid. */
+.tag-palette-options.tag-palette-options-search > .tag-palette-empty {
+  grid-column: 1 / -1;
+}
+
+.tag-marker-count {
+  font-size: 9px;
+  color: var(--marker);
+  font-variant-numeric: tabular-nums;
+}
+
+.tag-palette-options {
+  grid-column: 2;
+  grid-row: 1 / -1;
+  /* The box expands symmetrically around the whole category column, as before.
+     The entries inside it are centered on the active category's row: JS sets
+     --tag-pane-pad-top so they fan out from the parent in both directions. */
+  align-self: unsafe center;
+  position: relative;
+  top: var(--tag-pane-offset, 0px);
+  min-height: min(180px, var(--tag-pane-max-height, calc(100vh - 16px)));
+  max-height: var(--tag-pane-max-height, calc(100vh - 16px));
+  justify-content: flex-start;
+  /* Slide the pane under the chevron tips so no gap shows between the columns. */
+  width: calc(100% + 16px);
+  margin-left: -16px;
+  padding: var(--tag-pane-pad-top, 3px) 4px 3px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  overflow-y: auto;
+  border: 1px solid color-mix(in srgb, var(--marker) 36%, var(--line));
+  border-radius: 7px;
+  background: var(--panel);
+  pointer-events: auto;
+  transform-origin: center;
+  animation: tag-palette-fill 110ms ease-out;
+}
+
+/* The pane grows out of the active category's row, in both directions. */
+@keyframes tag-palette-fill {
+  from {
+    opacity: 0;
+    transform: scaleY(0.86);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tag-palette-options {
+    animation: none;
+  }
+}
+
+.tag-option {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 4px;
+  min-height: 27px;
+  padding: 0 5px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.tag-option:where(:not(:disabled)):focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.tag-option-mark {
+  display: inline-grid;
+  place-items: center;
+  width: 10px;
+  flex: 0 0 10px;
+  font-size: 10px;
+  color: transparent;
+}
+
+.tag-option.on {
+  border-color: color-mix(in srgb, var(--marker) 45%, transparent);
+  background: color-mix(in srgb, var(--marker) 18%, var(--chip));
+  color: var(--text);
+}
+
+.tag-option.on .tag-option-mark {
+  color: color-mix(in srgb, var(--marker) 70%, var(--text));
+}
+
+/* User tags show their full path, truncated rather than wrapped. */
+.tag-option-path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .tag-add {
   flex-wrap: nowrap;
   align-items: flex-start;
@@ -800,7 +1138,7 @@ textarea {
   margin: 0;
   padding: 4px;
   list-style: none;
-  max-height: 220px;
+  max-height: min(50vh, 360px);
   overflow: auto;
   border: 1px solid #7d93ab;
   border-radius: 10px;
@@ -811,8 +1149,10 @@ textarea {
 
 .tag-suggest-list button {
   width: 100%;
-  min-height: 36px;
+  min-height: 28px;
+  height: 28px;
   padding: 0 10px;
+  font-size: 14px;
   text-align: left;
   background: transparent;
   border-color: transparent;
@@ -1418,6 +1758,61 @@ button:is(.card-open, .world-shot, .nearby-frame):where(:not(:disabled):not([ari
   color: var(--accent);
 }
 
+/* Tag picker trigger: hidden at rest, revealed by hovering or focusing the card
+   or row it belongs to. It stays in place (opacity, not display) so revealing it
+   never shifts the layout, and it sits above `.card-open` so its own click wins. */
+.card-tags,
+.row-tags {
+  opacity: 0;
+  pointer-events: none;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  background: rgba(0, 0, 0, 0);
+  color: #fff;
+  --button-press-offset: 0px;
+  transition: opacity 120ms ease-out, color 120ms ease-out;
+}
+
+.card-tags {
+  position: absolute;
+  right: 32px;
+  bottom: 0;
+  z-index: 1;
+  width: 32px;
+  height: 32px;
+  min-height: 32px;
+  border-radius: 8px;
+}
+
+.row-tags {
+  flex: 0 0 auto;
+  width: 30px;
+  height: 30px;
+  min-height: 30px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--chip);
+  color: var(--muted);
+}
+
+.card:hover .card-tags,
+.card:focus-within .card-tags,
+.row:hover .row-tags,
+.row:focus-within .row-tags,
+.card-tags[aria-expanded="true"],
+.row-tags[aria-expanded="true"] {
+  opacity: 0.72;
+  pointer-events: auto;
+}
+
+.card-tags:where(:not(:disabled):not([aria-disabled="true"])):is(:hover, :focus-visible, :active),
+.row-tags:where(:not(:disabled):not([aria-disabled="true"])):is(:hover, :focus-visible, :active) {
+  opacity: 1;
+  color: var(--accent);
+}
+
 .row-actions {
   display: flex;
   align-items: center;
@@ -1432,7 +1827,7 @@ button:is(.card-open, .world-shot, .nearby-frame):where(:not(:disabled):not([ari
   display: flex;
   flex-direction: column;
   gap: 2px;
-  padding: 20px 40px 10px 8px;
+  padding: 20px 72px 10px 8px;
   background: linear-gradient(to top, rgba(0, 0, 0, 0.92), rgba(0, 0, 0, 0.35) 70%, transparent);
   text-align: left;
   pointer-events: none;
@@ -1467,7 +1862,7 @@ button:is(.card-open, .world-shot, .nearby-frame):where(:not(:disabled):not([ari
   bottom: 6px;
   z-index: 2;
   width: max-content;
-  max-width: calc(100% - 48px);
+  max-width: calc(100% - 72px);
   font-size: 11px;
   line-height: 1.2;
   text-align: left;

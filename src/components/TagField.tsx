@@ -1,7 +1,9 @@
-import { useEffect, useId, useState, type KeyboardEvent } from "react";
+import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
 
 import { tagsList } from "../api";
+import { appliedCount, TAG_CATEGORIES } from "../tagPalette";
 import { TagName } from "./TagName";
+import { TagPaletteDialog } from "./TagPaletteDialog";
 
 type Props = {
   tags: string[];
@@ -12,6 +14,10 @@ type Props = {
 
 export function TagField({ tags, busy = false, onChange, onActivate }: Props) {
   const [draft, setDraft] = useState("");
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const paletteId = useId();
+  const paletteTriggerRef = useRef<HTMLButtonElement>(null);
+  const presetCount = TAG_CATEGORIES.reduce((count, category) => count + appliedCount(tags, category), 0);
 
   function addTag(name: string) {
     const next = name.trim();
@@ -57,6 +63,36 @@ export function TagField({ tags, busy = false, onChange, onActivate }: Props) {
           ))}
         </div>
       ) : null}
+      <div className="tag-palette-launcher">
+        <button
+          ref={paletteTriggerRef}
+          type="button"
+          className="secondary tag-palette-trigger"
+          disabled={busy}
+          aria-expanded={paletteOpen}
+          aria-controls={paletteOpen ? paletteId : undefined}
+          onClick={() => setPaletteOpen((open) => !open)}
+          onKeyDown={(event) => {
+            if (event.key === "ArrowDown") {
+              event.preventDefault();
+              setPaletteOpen(true);
+              requestAnimationFrame(() => document.getElementById(paletteId)?.querySelector<HTMLButtonElement>("button")?.focus());
+            }
+          }}
+        >
+          Browse tags{presetCount > 0 ? ` · ${presetCount} applied` : ""}
+        </button>
+        {paletteOpen ? (
+          <TagPaletteDialog
+            id={paletteId}
+            anchorRef={paletteTriggerRef}
+            tags={tags}
+            busy={busy}
+            onChange={onChange}
+            onClose={() => setPaletteOpen(false)}
+          />
+        ) : null}
+      </div>
       <div className="tag-add">
         <TagAutocomplete
           tags={tags}
@@ -233,6 +269,5 @@ function suggestTags(known: string[], current: string[], draft: string): string[
       const leftPrefix = needle && left.toLowerCase().startsWith(needle) ? 0 : 1;
       const rightPrefix = needle && right.toLowerCase().startsWith(needle) ? 0 : 1;
       return leftPrefix - rightPrefix || left.localeCompare(right);
-    })
-    .slice(0, 8);
+    });
 }

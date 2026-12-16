@@ -1,6 +1,6 @@
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type MouseEvent } from "react";
 
 import {
   openExternal,
@@ -27,7 +27,7 @@ import {
   worldsVrchatSearch,
   worldPreview,
 } from "../api";
-import { instanceLaunchUrl, PLATFORM_FILTERS, RELEASE_FILTERS } from "../format";
+import { instanceLaunchUrl, PLATFORM_FILTERS, RELEASE_FILTERS, worldPageUrl } from "../format";
 import type { Presence, RefreshProgress, SavedFilter, SearchArgs, SortKey, TagCount, VrchatWorldHit, World } from "../types";
 import { isSortKey, SavedMenu } from "../components/FilterMenus";
 import { pageScrollKey } from "../keyboardScroll";
@@ -37,6 +37,8 @@ import { TagName } from "../components/TagName";
 import { WorldDrawer } from "../components/WorldDrawer";
 import { VrchatSearchList } from "../components/VrchatSearchList";
 import { WorldResults, type WorldResultsHandle } from "../components/WorldResults";
+import { TagPaletteDialog } from "../components/TagPaletteDialog";
+import { WorldContextMenu, type CopyKind } from "../components/WorldContextMenu";
 import { useWorldSelection } from "../useWorldSelection";
 import { useInstanceType, useOwnUserId } from "../useOwnUserId";
 
@@ -187,6 +189,15 @@ export function WorldsView({
   const ownUserId = useOwnUserId();
   const [instanceType] = useInstanceType();
   const [bulkBusy, setBulkBusy] = useState(false);
+  /** The card/row tag picker: which world is open, and the button it hangs from. */
+  const [cardPaletteId, setCardPaletteId] = useState<string | null>(null);
+  const cardPaletteAnchor = useRef<HTMLButtonElement | null>(null);
+  const cardPaletteDialogId = useId();
+  /** How the picker was opened: under the tag button, or beside the right-click menu. */
+  const [cardPalettePlacement, setCardPalettePlacement] = useState<"below" | "right">("below");
+  /** The world right-click menu, at the pointer that opened it. */
+  const [cardMenu, setCardMenu] = useState<{ id: string; x: number; y: number } | null>(null);
+  const cardMenuAnchor = useRef<HTMLDivElement | null>(null);
   const [refreshProgress, setRefreshProgress] = useState<RefreshProgress | null>(null);
   const parentRef = useRef<HTMLDivElement>(null);
   const resultsRef = useRef<WorldResultsHandle>(null);
@@ -430,6 +441,49 @@ export function WorldsView({
     };
   }, [presence?.worldId, presence?.inLibrary, presenceWorld?.id, presenceWorld?.thumbnailPath]);
 
+  function openCardPalette(world: World, anchor: HTMLButtonElement) {
+    if (cardPaletteId === world.id && cardPalettePlacement === "below") {
+      setCardPaletteId(null);
+      return;
+    }
+    cardPaletteAnchor.current = anchor;
+    setCardPalettePlacement("below");
+    setCardPaletteId(world.id);
+  }
+
+  function closeCardPalette() {
+    // Keep the anchor: the dialog focuses it after Escape, and `openCardPalette`
+    // replaces it on the next open.
+    setCardPaletteId(null);
+  }
+
+  /** Right-click on a card or row: the actions menu, with the tag cascade beside it. */
+  function openCardMenu(world: World, event: MouseEvent) {
+    setCardMenu({ id: world.id, x: event.clientX, y: event.clientY });
+    // The menu is the cascade's anchor, so the picker lands immediately to its
+    // right instead of under a tag button the user never pressed.
+    setCardPalettePlacement("right");
+    setCardPaletteId(world.id);
+  }
+
+  function closeCardMenu() {
+    setCardMenu(null);
+    setCardPaletteId(null);
+  }
+
+  const cardPaletteWorld = cardPaletteId ? worlds.find((world) => world.id === cardPaletteId) ?? null : null;
+  const cardMenuWorld = cardMenu ? worlds.find((world) => world.id === cardMenu.id) ?? null : null;
+
+  async function copyWorld(world: World, kind: CopyKind) {
+    const text = kind === "id" ? world.id : kind === "link" ? worldPageUrl(world.id) : world.name || world.id;
+    try {
+      await navigator.clipboard.writeText(text);
+      setNotice(`Copied ${kind === "id" ? "id" : kind === "link" ? "link" : "name"}`);
+    } catch {
+      setError("Could not write to the clipboard.");
+    }
+  }
+
   function scrollWorldIntoView(id: string) {
     const list = worldsRef.current;
     const index = list.findIndex((world) => world.id === id);
@@ -629,7 +683,9 @@ export function WorldsView({
       }
       // `.selection-bar` and `.remote-list` must be here: without them, pressing a
       // button in either clears the selection on pointerdown, before that click runs.
-      if (target.closest(".rail, .drawer, .card, .row, .remote-list, .presence-card, .selection-bar")) {
+      // `.tag-palette-menu` is portalled to the body, so it is no longer inside
+      // the `.card` / `.row` that opened it. `.world-ctx` is the right-click menu.
+      if (target.closest(".rail, .drawer, .card, .row, .remote-list, .presence-card, .selection-bar, .tag-palette-menu, .world-ctx")) {
         return;
       }
       selection.clear();
@@ -931,9 +987,13 @@ export function WorldsView({
     }
   }
 
-  function replaceWorld(world: World) {
+  function updateWorld(world: World) {
     setWorlds((current) => current.map((item) => (item.id === world.id ? world : item)));
     setPresenceWorld((current) => (current?.id === world.id ? world : current));
+  }
+
+  function replaceWorld(world: World) {
+    updateWorld(world);
     setPreviewing(false);
     setSelectedId(world.id);
     setSelected(world);
@@ -1129,12 +1189,19 @@ export function WorldsView({
     }
   }
 
-  async function saveTags(id: string, next: string[]) {
+  async function saveTags(id: string, next: string[], revealDrawer = true) {
     if (!claimWorld(id)) {
       return;
     }
     try {
-      replaceWorld(await worldSetTags(id, next));
+      const world = await worldSetTags(id, next);
+      // The card picker edits tags in place; opening the drawer for it would be
+      // a surprise, so only the drawer path reveals the selection.
+      if (revealDrawer) {
+        replaceWorld(world);
+      } else {
+        updateWorld(world);
+      }
       await refreshMeta();
     } catch (reason) {
       setError(messageOf(reason));
@@ -1723,10 +1790,45 @@ export function WorldsView({
               onFilterTag={filterTag}
               onOpenInGame={openInGame}
               onFavorite={(id, favorited) => void favoriteWorld(id, favorited)}
+              onEditTags={openCardPalette}
+              onContextMenu={openCardMenu}
+              paletteId={cardPaletteId}
+              paletteControls={cardPaletteDialogId}
             />
           )}
         </div>
       </section>
+      {cardMenu && cardMenuWorld ? (
+        <WorldContextMenu
+          key={`menu-${cardMenuWorld.id}`}
+          world={cardMenuWorld}
+          busy={busyWorlds.has(cardMenuWorld.id)}
+          x={cardMenu.x}
+          y={cardMenu.y}
+          menuRef={cardMenuAnchor}
+          paletteOpen={cardPaletteId === cardMenuWorld.id}
+          onClose={closeCardMenu}
+          onFavorite={(id, favorited) => void favoriteWorld(id, favorited)}
+          onOpenInGame={openInGame}
+          onCopy={(kind) => void copyWorld(cardMenuWorld, kind)}
+          onDelete={(id) => {
+            closeCardMenu();
+            void removeWorld(id);
+          }}
+        />
+      ) : null}
+      {cardPaletteId && cardPaletteWorld ? (
+        <TagPaletteDialog
+          key={cardPaletteWorld.id}
+          id={cardPaletteDialogId}
+          anchorRef={cardPalettePlacement === "right" ? cardMenuAnchor : cardPaletteAnchor}
+          placement={cardPalettePlacement}
+          tags={cardPaletteWorld.userTags}
+          busy={busyWorlds.has(cardPaletteWorld.id)}
+          onChange={(next) => void saveTags(cardPaletteWorld.id, next, false)}
+          onClose={closeCardPalette}
+        />
+      ) : null}
       {selected ? (
         <WorldDrawer
           key={drawerKey}

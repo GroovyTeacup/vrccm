@@ -46,6 +46,15 @@ type Props = {
   onFilterTag: (tag: string, extend: boolean) => void;
   onOpenInGame: (id: string) => void;
   onFavorite: (id: string, favorited: boolean) => void;
+  /** Opens the preset tag picker for a card or row, anchored on its tag button. */
+  onEditTags: (world: World, anchor: HTMLButtonElement) => void;
+  /** Right-click on a card or row. The view owns the menu, not the list. */
+  onContextMenu: (world: World, event: MouseEvent) => void;
+  /** The world whose picker is open, so its trigger stays visible while the
+   *  pointer is over the portalled menu instead of the card. */
+  paletteId: string | null;
+  /** The open picker's element id, for the trigger's `aria-controls`. */
+  paletteControls: string;
 };
 
 function listRowHeight(world: World): number {
@@ -80,6 +89,10 @@ export const WorldResults = memo(
       onFilterTag,
       onOpenInGame,
       onFavorite,
+      onEditTags,
+      onContextMenu,
+      paletteId,
+      paletteControls,
     },
     ref,
   ) {
@@ -249,6 +262,10 @@ export const WorldResults = memo(
                     onSelect={onSelect}
                     onFilterAuthor={onFilterAuthor}
                     onOpenInGame={onOpenInGame}
+                    onEditTags={onEditTags}
+                    onContextMenu={onContextMenu}
+                    paletteOpen={paletteId === world.id}
+                    paletteControls={paletteControls}
                   />
                 ))}
               </div>
@@ -280,6 +297,10 @@ export const WorldResults = memo(
               onFilterTag={onFilterTag}
               onOpenInGame={onOpenInGame}
               onFavorite={onFavorite}
+              onEditTags={onEditTags}
+              onContextMenu={onContextMenu}
+              paletteOpen={paletteId === world.id}
+              paletteControls={paletteControls}
             />
           );
         })}
@@ -297,6 +318,10 @@ const GalleryCard = memo(function GalleryCard({
   onSelect,
   onFilterAuthor,
   onOpenInGame,
+  onEditTags,
+  onContextMenu,
+  paletteOpen,
+  paletteControls,
 }: {
   world: World;
   width: number;
@@ -306,11 +331,26 @@ const GalleryCard = memo(function GalleryCard({
   onSelect: (id: string, event?: MouseEvent) => void;
   onFilterAuthor: (world: World) => void;
   onOpenInGame: (id: string) => void;
+  onEditTags: (world: World, anchor: HTMLButtonElement) => void;
+  onContextMenu: (world: World, event: MouseEvent) => void;
+  paletteOpen: boolean;
+  paletteControls: string;
 }) {
   const title = world.name || world.id;
   const className = `card${selected ? " selected" : ""}${picked ? " picked" : ""}${last ? " last" : ""}`;
   return (
-    <div className={className} data-world-id={world.id} style={{ width }}>
+    <div
+      className={className}
+      data-world-id={world.id}
+      style={{ width }}
+      onContextMenu={(event) => {
+        // The card is the click target for selection; a right-click must not
+        // also select it or clear an open multi-selection.
+        event.preventDefault();
+        event.stopPropagation();
+        onContextMenu(world, event);
+      }}
+    >
       <button type="button" className="card-open" onClick={(event) => onSelect(world.id, event)}>
         <Thumb world={world} fill />
         <span className="card-caption">
@@ -331,6 +371,19 @@ const GalleryCard = memo(function GalleryCard({
       ) : (
         <span className="card-author">Unknown author</span>
       )}
+      <button
+        type="button"
+        className="card-tags"
+        aria-label={`Edit tags for ${title}`}
+        aria-expanded={paletteOpen}
+        aria-controls={paletteOpen ? paletteControls : undefined}
+        onClick={(event) => {
+          event.stopPropagation();
+          onEditTags(world, event.currentTarget);
+        }}
+      >
+        <TagIcon />
+      </button>
       <button
         type="button"
         className="card-launch"
@@ -356,6 +409,10 @@ const ListRow = memo(function ListRow({
   onFilterTag,
   onOpenInGame,
   onFavorite,
+  onEditTags,
+  onContextMenu,
+  paletteOpen,
+  paletteControls,
 }: {
   world: World;
   height: number;
@@ -369,6 +426,10 @@ const ListRow = memo(function ListRow({
   onFilterTag: (tag: string, extend: boolean) => void;
   onOpenInGame: (id: string) => void;
   onFavorite: (id: string, favorited: boolean) => void;
+  onEditTags: (world: World, anchor: HTMLButtonElement) => void;
+  onContextMenu: (world: World, event: MouseEvent) => void;
+  paletteOpen: boolean;
+  paletteControls: string;
 }) {
   const title = world.name || world.id;
   const className = `row${selected ? " selected" : ""}${picked ? " picked" : ""}${last ? " last" : ""}`;
@@ -378,6 +439,11 @@ const ListRow = memo(function ListRow({
       data-world-id={world.id}
       style={{ height, transform: `translateY(${offset}px)` }}
       onClick={(event) => onSelect(world.id, event)}
+      onContextMenu={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        onContextMenu(world, event);
+      }}
     >
       <Thumb world={world} />
       <div className="row-text">
@@ -424,6 +490,19 @@ const ListRow = memo(function ListRow({
       <div className="row-actions">
         <button
           type="button"
+          className="row-tags"
+          aria-label={`Edit tags for ${title}`}
+          aria-expanded={paletteOpen}
+          aria-controls={paletteOpen ? paletteControls : undefined}
+          onClick={(event) => {
+            event.stopPropagation();
+            onEditTags(world, event.currentTarget);
+          }}
+        >
+          <TagIcon />
+        </button>
+        <button
+          type="button"
           onClick={(event) => {
             event.stopPropagation();
             onOpenInGame(world.id);
@@ -454,6 +533,17 @@ function LaunchIcon() {
       <path
         fill="currentColor"
         d="M14 4h6v6h-2V7.4l-7.3 7.3-1.4-1.4L16.6 6H14V4zM6 6h5v2H8v8h8v-3h2v5H6V6z"
+      />
+    </svg>
+  );
+}
+
+function TagIcon() {
+  return (
+    <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true">
+      <path
+        fill="currentColor"
+        d="M12.4 3.5H20v7.6l-8.9 8.9a1.4 1.4 0 0 1-2 0l-6.6-6.6a1.4 1.4 0 0 1 0-2l8.9-8.9zm4.3 2.8a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3z"
       />
     </svg>
   );
