@@ -29,11 +29,10 @@ body,
   height: 100%;
 }
 
-* {
-  scrollbar-width: thin;
-  scrollbar-color: rgba(231, 237, 244, 0.35) transparent;
-}
-
+/* No `scrollbar-width`/`scrollbar-color` here: on Chromium those standard
+   properties take precedence over `::-webkit-scrollbar` and bring back the
+   classic arrow buttons. The webkit rules below own the look: borderless
+   thumb, transparent track. */
 *::-webkit-scrollbar {
   width: 10px;
   height: 10px;
@@ -1912,8 +1911,6 @@ button.world-pictures-link:where(:not(:disabled):not([aria-disabled="true"])):is
   gap: 6px;
   overflow-x: auto;
   padding-bottom: 4px;
-  scrollbar-width: thin;
-  scrollbar-color: var(--line) transparent;
 }
 
 .world-shot-strip::-webkit-scrollbar {
