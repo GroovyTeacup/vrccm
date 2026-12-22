@@ -18,6 +18,9 @@ mod worlds;
 
 mod vr;
 
+#[cfg(test)]
+mod agent_fixture;
+
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
