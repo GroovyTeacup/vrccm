@@ -1,0 +1,114 @@
+name: Windows build
+
+on:
+  push:
+    branches: [master]
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Test and build Windows x64
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Select stable Rust
+        run: rustup default stable-x86_64-pc-windows-msvc
+
+      - name: Check release version
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        run: |
+          $version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $crate = (cargo metadata --manifest-path src-tauri/Cargo.toml --no-deps --locked --format-version 1 | ConvertFrom-Json).packages[0].version
+          $package = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          if ($env:GITHUB_REF_NAME -cne "v$version" -or $crate -ne $version -or $package -ne $version) {
+            throw "Tag $env:GITHUB_REF_NAME must match Tauri ($version), Cargo ($crate) and npm ($package)."
+          }
+
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-windows-x64-${{ hashFiles('src-tauri/Cargo.lock') }}
+          restore-keys: cargo-windows-x64-
+
+      - run: npm ci
+      - run: npm test
+
+      - name: Check frontend for pull requests
+        if: github.event_name == 'pull_request'
+        run: npm run build
+
+      # Tauri runs npm run build before compiling. Both paths need dist/ for Rust tests.
+      - name: Build release executable and NSIS installer
+        if: github.event_name != 'pull_request'
+        run: npm run tauri -- build --ci --bundles nsis -- --locked
+
+      - name: Test Rust without VR hardware
+        working-directory: src-tauri
+        run: 'cargo test --lib --locked -- --skip vr::'
+
+      - name: Check application for pull requests
+        if: github.event_name == 'pull_request'
+        working-directory: src-tauri
+        run: cargo check --locked --bins
+
+
+      - name: Collect binaries and SHA-256 checksums
+        if: github.event_name != 'pull_request'
+        run: |
+          $release = 'src-tauri/target/release'
+          $version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          New-Item -ItemType Directory -Path windows-x64
+          Copy-Item "$release/vrccm.exe" windows-x64/VRCCM.exe
+          Copy-Item "$release/bundle/nsis/VRCCM_${version}_x64-setup.exe" windows-x64/VRCCM-Setup.exe
+          $checksums = Get-FileHash windows-x64/*.exe -Algorithm SHA256 | ForEach-Object {
+            '{0}  {1}' -f $_.Hash.ToLowerInvariant(), (Split-Path $_.Path -Leaf)
+          }
+          # Linux sha256sum must not read a Windows carriage return as part of the filename.
+          ($checksums -join "`n") + "`n" | Set-Content windows-x64/SHA256SUMS.txt -Encoding ascii -NoNewline
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: github.event_name != 'pull_request'
+        with:
+          name: VRCCM-windows-x64
+          path: windows-x64/
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: VRCCM-windows-x64
+      - name: Verify and publish tagged binaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum --check SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "VRCCM $GITHUB_REF_NAME" --generate-notes \
+            VRCCM.exe VRCCM-Setup.exe SHA256SUMS.txt
