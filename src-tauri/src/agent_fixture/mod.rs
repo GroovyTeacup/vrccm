@@ -359,6 +359,7 @@ routes! { self, args;
     "auth_account" ["no account"] => { decode::<NoArgs>(args)?; Ok(Value::Null) },
     "presence_get" ["no log watcher"] => { decode::<NoArgs>(args)?; Ok(Value::Null) },
     "vr_take_pending_open" ["no VR overlay"] => { decode::<NoArgs>(args)?; Ok(Value::Null) },
+    "vrcx_world_favorites" ["no VRCX discovery or native file picker"] => Ok(Value::Null),
     "vrcx_status" ["no VRCX discovery"] => {
         decode::<NoArgs>(args)?;
         encode(vrcx::VrcxStatus { imported_visits: vrcx::imported_count(&self.connection)?, ..Default::default() })

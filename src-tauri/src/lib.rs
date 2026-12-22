@@ -108,6 +108,7 @@ pub fn run() {
         .plugin(tauri_plugin_deep_link::init())
         .plugin(logging::plugin(&identifier))
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_drag::init())
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
@@ -261,6 +262,7 @@ pub fn run() {
             commands::world_visit_history,
             commands::visits_recent,
             commands::vrcx_status,
+            commands::vrcx_world_favorites,
             commands::vrcx_preview,
             commands::vrcx_import,
             commands::vrcx_clear,

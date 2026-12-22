@@ -69,6 +69,11 @@ export type VisitEntry = {
   source: "log" | "vrcx";
 };
 
+export type VrcxWorldFavorites = {
+  path: string;
+  categories: { name: string; worldIds: string[] }[];
+};
+
 export type VrcxStatus = {
   found: boolean;
   path: string | null;

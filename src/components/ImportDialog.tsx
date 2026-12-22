@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 
 import { worldsImport, worldsImportCancel } from "../api";
 import { TagField } from "./TagField";
+import { VrcxFavoritesPicker } from "./VrcxFavoritesPicker";
 import type { ImportProgress, ImportReport } from "../types";
 
 type Props = {
@@ -19,6 +20,33 @@ type LogLine = {
   message: string;
 };
 
+// For a VRCX export, only the ID cell identifies a world; a name can contain a world ID too.
+function csvFields(line: string): string[] {
+  return Array.from(`,${line}`.matchAll(/,(?:"((?:[^"]|"")*)"[^\S\r\n]*(?=,|$)|([^,]*))/g),
+    ([, quoted, plain]) => quoted === undefined ? plain.trim() : quoted.replaceAll('""', '"'));
+}
+
+function appendWorldIds(text: string, ids: string[]): string {
+  const lines = text.split(/\r?\n/).map((line) => line.trim());
+  const columns = ["ID", "Name", "Author ID", "Author Name", "Thumbnail"];
+  const header = lines.findIndex((line) => {
+    const fields = csvFields(line);
+    return fields.includes("ID") && fields.every((field) => columns.includes(field));
+  });
+  const idColumn = header < 0 ? -1 : csvFields(lines[header]).indexOf("ID");
+  const existing = new Set(lines.flatMap((line, index) => {
+    if (!line || index === header) return [];
+    const fields = idColumn < 0 ? [line] : csvFields(line);
+    const cell = fields[fields.length === 1 ? 0 : idColumn] ?? "";
+    const start = cell.indexOf("wrld_");
+    return start < 0 ? [] : [cell.slice(start, start + 41).toLowerCase()];
+  }));
+  const additions = [...new Set(ids)].filter((id) => !existing.has(id));
+  if (!additions.length) return text;
+  const newline = text.includes("\r\n") ? "\r\n" : "\n";
+  return text + (text && !text.endsWith("\n") ? newline : "") + additions.join(newline);
+}
+
 export function ImportDialog({ onClose, onPrepare, onWorldsChanged }: Props) {
   const [text, setText] = useState("");
   const [tags, setTags] = useState<string[]>([]);
@@ -32,8 +60,8 @@ export function ImportDialog({ onClose, onPrepare, onWorldsChanged }: Props) {
   const stickRef = useRef(true);
 
   useEffect(() => {
-    boxRef.current?.focus();
-  }, []);
+    if (!report) boxRef.current?.focus();
+  }, [report]);
 
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
@@ -50,16 +78,26 @@ export function ImportDialog({ onClose, onPrepare, onWorldsChanged }: Props) {
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose, running]);
 
-  async function run() {
-    if (!text.trim() || running) {
-      return;
-    }
-    setRunning(true);
+  function resetResult() {
     setError(null);
     setReport(null);
     setProgress(null);
     setLines([]);
     stickRef.current = true;
+  }
+
+  function startNewImport() {
+    setText("");
+    setTags([]);
+    resetResult();
+  }
+
+  async function run() {
+    if (!text.trim() || running || report) {
+      return;
+    }
+    setRunning(true);
+    resetResult();
     let unlisten: (() => void) | undefined;
     try {
       unlisten = await listen<ImportProgress>("worlds-import", (event) => {
@@ -117,6 +155,7 @@ export function ImportDialog({ onClose, onPrepare, onWorldsChanged }: Props) {
           page. Worlds already saved are reused. New worlds are fetched one at a time. If VRChat asks for a pause,
           that request waits and tries again.
         </p>
+        <VrcxFavoritesPicker disabled={running || report !== null} onAdd={(ids) => setText((current) => appendWorldIds(current, ids))} />
         <label>
           Worlds
           <textarea
@@ -125,6 +164,7 @@ export function ImportDialog({ onClose, onPrepare, onWorldsChanged }: Props) {
             spellCheck={false}
             rows={12}
             disabled={running}
+            readOnly={report !== null}
             className={lines.length > 0 ? "collapsed" : undefined}
             placeholder={"wrld_...\nhttps://vrchat.com/home/world/wrld_..."}
             onChange={(event) => setText(event.target.value)}
@@ -132,7 +172,7 @@ export function ImportDialog({ onClose, onPrepare, onWorldsChanged }: Props) {
         </label>
         <div className="tag-editor">
           <h3>Tags for imported worlds</h3>
-          <TagField tags={tags} busy={running} onChange={setTags} />
+          <TagField key={report ? "complete" : "editing"} tags={tags} busy={running || report !== null} onChange={setTags} />
           <p className="hint">
             Added on top of any auto-mapped tags. Worlds already in the library keep the tags they have.
           </p>
@@ -177,9 +217,14 @@ export function ImportDialog({ onClose, onPrepare, onWorldsChanged }: Props) {
         ) : null}
         <div className="action-row">
           {report ? (
-            <button type="button" className="primary" onClick={onClose}>
-              Close
-            </button>
+            <>
+              <button type="button" className="primary" onClick={startNewImport}>
+                New import
+              </button>
+              <button type="button" className="secondary" onClick={onClose}>
+                Close
+              </button>
+            </>
           ) : (
             <>
               <button type="submit" className="primary" disabled={running || text.trim().length === 0}>

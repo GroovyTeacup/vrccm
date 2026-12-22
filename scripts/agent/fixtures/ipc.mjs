@@ -5,6 +5,7 @@ export class ContractError extends Error {}
 const reads = {
   settings_get: { hasAuthCookie: false, hasTwoFactorCookie: false, cookieRevision: 0, pictureFolders: [], tagMaps: [], autoAddWorlds: false, loadError: null },
   auth_account: null, presence_get: null, vr_take_pending_open: null, own_user_id: '',
+  vrcx_world_favorites: null,
   vrcx_status: { found: false, path: null, importedVisits: 0 }, capabilities: { vr: true, steamvr: false },
   saved_filters_list: [], tags_list: [],
 };
@@ -39,7 +40,10 @@ export function reply({ worlds, pictures, tagged }, cmd, args = {}) {
     return found;
   };
   if (Object.hasOwn(reads, cmd)) {
-    exact({});
+    if (cmd === 'vrcx_world_favorites') {
+      requireMatch(typeof args.browse === 'boolean');
+      exact({ browse: args.browse });
+    } else exact({});
     if (tagged && cmd === 'tags_list') return ['Film', 'Quiet'];
     return structuredClone(reads[cmd]);
   }

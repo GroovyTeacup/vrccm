@@ -1804,6 +1804,34 @@ pub fn vrcx_status(state: State<AppState>) -> Result<vrcx::VrcxStatus, String> {
     vrcx::status(&connection)
 }
 
+#[tauri::command]
+pub async fn vrcx_world_favorites(
+    window: tauri::WebviewWindow,
+    browse: bool,
+) -> Result<Option<vrcx::WorldFavorites>, String> {
+    use tauri_plugin_dialog::DialogExt;
+
+    tokio::task::spawn_blocking(move || {
+        let path = if browse {
+            let Some(file) = window
+                .dialog()
+                .file()
+                .set_parent(&window)
+                .add_filter("SQLite database", &["sqlite3", "sqlite", "db"])
+                .blocking_pick_file()
+            else {
+                return Ok(None);
+            };
+            Some(file.into_path().map_err(|error| error.to_string())?)
+        } else {
+            None
+        };
+        vrcx::world_favorites(path.as_deref())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 /// What an import would do, without doing it.
 #[tauri::command]
 pub fn vrcx_preview(

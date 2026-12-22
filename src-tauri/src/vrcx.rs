@@ -1,4 +1,4 @@
-//! Importing visit history from VRCX.
+//! Reading local world favorites and importing visit history from VRCX.
 //!
 //! VRCX keeps its game log in `%APPDATA%\VRCX\VRCX.sqlite3`, in a table called
 //! `gamelog_location` with one row per room entry. Years of that history is
@@ -19,11 +19,10 @@
 //!   fullwidth/halfwidth differences are common. Imported names only fill a
 //!   blank.
 //!
-//! The database is opened read-only and VRCX is never written to. A read-only
-//! WAL reader still needs the `-shm` index, so if opening in place fails the
-//! trio is copied to a temporary directory and read from there.
+//! Both readers use normal SQLite locking and read-only connections. Never
+//! copy live database files: the WAL can change between individual copies.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Local, NaiveDateTime, Utc};
@@ -137,8 +136,7 @@ fn resolve(path: Option<&str>) -> Result<PathBuf, String> {
         return Ok(path);
     }
     find_database().ok_or_else(|| {
-        "VRCX's database was not found. Pick VRCX.sqlite3 by hand, or copy it somewhere and pick that."
-            .to_string()
+        "VRCX's database was not found. Select VRCX.sqlite3 or a SQLite backup.".to_string()
     })
 }
 
@@ -151,44 +149,87 @@ pub fn status(connection: &Connection) -> Result<VrcxStatus, String> {
     })
 }
 
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorldFavoriteCategory {
+    name: String,
+    world_ids: Vec<String>,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorldFavorites {
+    path: String,
+    categories: Vec<WorldFavoriteCategory>,
+}
+
+pub fn world_favorites(path: Option<&Path>) -> Result<Option<WorldFavorites>, String> {
+    let path = match path {
+        Some(path) => path.to_path_buf(),
+        None => match find_database() {
+            Some(path) => path,
+            None => return Ok(None),
+        },
+    };
+    let categories = read_favorite_categories(&path)
+        .map_err(|error| read_error("VRCX world favorites", error))?;
+    Ok(Some(WorldFavorites {
+        path: path.display().to_string(),
+        categories,
+    }))
+}
+
+fn read_favorite_categories(path: &Path) -> rusqlite::Result<Vec<WorldFavoriteCategory>> {
+    let connection = open_read_only(path)?;
+    // VRCX derives local categories from memberships, not a separate table.
+    let mut statement = connection.prepare(
+        "SELECT DISTINCT group_name, world_id FROM favorite_world
+             WHERE typeof(group_name) = 'text' AND typeof(world_id) = 'text'
+             ORDER BY group_name COLLATE BINARY, world_id COLLATE BINARY",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut groups = BTreeMap::<String, Vec<String>>::new();
+    for row in rows {
+        let (name, id) = row?;
+        if !name.trim().is_empty() && crate::worlds::is_canonical_world_id(&id) {
+            groups.entry(name).or_default().push(id);
+        }
+    }
+    Ok(groups
+        .into_iter()
+        .map(|(name, world_ids)| WorldFavoriteCategory { name, world_ids })
+        .collect())
+}
+
 /// Read the visits out of a VRCX database, without touching our own.
 ///
 /// Drop missing or noncanonical world IDs and the `traveling` placeholder
 /// VRCX writes while changing instances.
 fn read_visits(path: &Path) -> Result<(Vec<Visit>, i64), String> {
-    let connection = open_read_only(path)?;
-    let total: i64 = connection
-        .query_row("SELECT COUNT(*) FROM gamelog_location", [], |row| {
-            row.get(0)
-        })
-        .map_err(|error| format!("Could not read VRCX's game log: {error}"))?;
-    let mut statement = connection
-        .prepare(
-            "SELECT created_at, location, world_id, world_name, time
-             FROM gamelog_location
-             ORDER BY id ASC",
-        )
-        .map_err(|error| format!("Could not read VRCX's game log: {error}"))?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok(RawRow {
-                created_at: row.get(0)?,
-                location: row.get(1)?,
-                world_id: row.get(2)?,
-                world_name: row.get(3)?,
-                time: row.get(4)?,
-            })
-        })
-        .map_err(|error| format!("Could not read VRCX's game log: {error}"))?;
+    let rows = read_visit_rows(path).map_err(|error| read_error("VRCX's game log", error))?;
+    let total = rows.len() as i64;
+    Ok((rows.into_iter().filter_map(convert).collect(), total))
+}
 
-    let mut visits = Vec::new();
-    for row in rows {
-        let row = row.map_err(|error| error.to_string())?;
-        if let Some(visit) = convert(row) {
-            visits.push(visit);
-        }
-    }
-    Ok((visits, total))
+// Release the snapshot before timestamp conversion or any local library work.
+fn read_visit_rows(path: &Path) -> rusqlite::Result<Vec<RawRow>> {
+    let connection = open_read_only(path)?;
+    let mut statement = connection.prepare(
+        "SELECT created_at, location, world_id, world_name, time
+         FROM gamelog_location ORDER BY id ASC",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok(RawRow {
+            created_at: row.get(0)?,
+            location: row.get(1)?,
+            world_id: row.get(2)?,
+            world_name: row.get(3)?,
+            time: row.get(4)?,
+        })
+    })?;
+    rows.collect()
 }
 
 fn convert(row: RawRow) -> Option<Visit> {
@@ -238,56 +279,23 @@ fn local_stamp(value: &str) -> Option<String> {
     None
 }
 
-/// Open VRCX's database read-only, falling back to a temporary copy.
-///
-/// Read-only is the whole point: this must never be able to damage someone's
-/// VRCX history. The copy exists because a read-only WAL reader needs the
-/// `-shm` index, and acquiring it can fail while VRCX holds the file.
-fn open_read_only(path: &Path) -> Result<Connection, String> {
+fn open_read_only(path: &Path) -> rusqlite::Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    if let Ok(connection) = Connection::open_with_flags(path, flags) {
-        // Touching the table proves it is readable and has the schema expected;
-        // opening alone can succeed against a locked file.
-        if connection
-            .prepare("SELECT 1 FROM gamelog_location LIMIT 1")
-            .is_ok()
-        {
-            return Ok(connection);
-        }
-    }
-    let copy = copy_for_reading(path)?;
-    let connection = Connection::open_with_flags(&copy, flags)
-        .map_err(|error| format!("Could not open a copy of VRCX's database: {error}"))?;
-    connection
-        .prepare("SELECT 1 FROM gamelog_location LIMIT 1")
-        .map_err(|_| {
-            "That file is a SQLite database, but it has no VRCX game log in it.".to_string()
-        })?;
+    let connection = Connection::open_with_flags(path, flags)?;
+    connection.busy_timeout(std::time::Duration::from_millis(500))?;
+    connection.pragma_update(None, "query_only", true)?;
     Ok(connection)
 }
 
-/// Copy the database and its WAL siblings somewhere private.
-fn copy_for_reading(path: &Path) -> Result<PathBuf, String> {
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis())
-        .unwrap_or_default();
-    let folder = std::env::temp_dir().join(format!("vrccm-vrcx-{stamp}"));
-    std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
-    let target = folder.join("VRCX.sqlite3");
-    for suffix in ["-wal", "-shm"] {
-        let sidecar = PathBuf::from(format!("{}{suffix}", path.display()));
-        if sidecar.exists() {
-            let _ = std::fs::copy(&sidecar, folder.join(format!("VRCX.sqlite3{suffix}")));
-        }
+fn read_error(source: &str, error: rusqlite::Error) -> String {
+    use rusqlite::ErrorCode;
+    match error.sqlite_error_code() {
+        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) =>
+            "VRCX's database is busy. Try again, close VRCX temporarily, or select a backup.".into(),
+        Some(ErrorCode::CannotOpen | ErrorCode::ReadOnly | ErrorCode::PermissionDenied) =>
+            format!("Could not open {source} for reading. Check file permissions or select a readable backup. ({error})"),
+        _ => format!("Could not read {source}. Select a valid VRCX database or backup. ({error})"),
     }
-    std::fs::copy(path, &target).map_err(|error| {
-        format!(
-            "Could not copy VRCX's database from {}: {error}",
-            path.display()
-        )
-    })?;
-    Ok(target)
 }
 
 /// Describe what an import would change, without changing anything.
@@ -564,6 +572,201 @@ mod tests {
             time: Some(0),
         };
         assert_eq!(convert(row).unwrap().duration_ms, None);
+    }
+
+    fn source_fixture() -> (tempfile::TempDir, PathBuf, Connection) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("VRCX.sqlite3");
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch(
+                "CREATE TABLE favorite_world (group_name TEXT, world_id TEXT);
+             CREATE TABLE gamelog_location (id INTEGER PRIMARY KEY, created_at TEXT,
+                 location TEXT, world_id TEXT, world_name TEXT, time INTEGER);",
+            )
+            .unwrap();
+        (dir, path, writer)
+    }
+
+    #[test]
+    fn source_reader_is_query_only_with_a_short_lock_wait() {
+        let (_dir, path, _writer) = source_fixture();
+        let reader = open_read_only(&path).unwrap();
+        assert!(reader.is_readonly("main").unwrap());
+        assert!(reader
+            .query_row("PRAGMA query_only", [], |r| r.get::<_, bool>(0))
+            .unwrap());
+        assert_eq!(
+            reader
+                .query_row("PRAGMA busy_timeout", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            500
+        );
+        assert!(reader.execute("DELETE FROM favorite_world", []).is_err());
+        assert!(reader
+            .execute("CREATE TEMP TABLE forbidden (id INTEGER)", [])
+            .is_err());
+    }
+
+    #[test]
+    fn exclusive_lock_stops_both_importers_until_retry() {
+        let (_dir, path, writer) = source_fixture();
+        writer
+            .execute_batch("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE;")
+            .unwrap();
+        for error in [
+            read_visits(&path).unwrap_err(),
+            world_favorites(Some(&path)).unwrap_err(),
+        ] {
+            assert!(
+                error.contains("busy") && error.contains("backup"),
+                "{error}"
+            );
+        }
+        writer.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(read_visits(&path).unwrap().1, 0);
+        assert!(world_favorites(Some(&path))
+            .unwrap()
+            .unwrap()
+            .categories
+            .is_empty());
+        assert_eq!(
+            writer
+                .query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))
+                .unwrap(),
+            "delete"
+        );
+    }
+
+    #[test]
+    fn wal_reads_see_only_committed_rows_and_do_not_block_the_writer() {
+        let (_dir, path, writer) = source_fixture();
+        writer
+            .execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
+            .unwrap();
+        let insert = |id: &str| {
+            writer
+                .execute("INSERT INTO favorite_world VALUES ('Games', ?1)", [id])
+                .unwrap();
+            writer
+                .execute(
+                    "INSERT INTO gamelog_location (created_at, location, world_id, time)
+                            VALUES ('2026-01-01T10:00:00Z', 'fixture', ?1, 1000)",
+                    [id],
+                )
+                .unwrap();
+        };
+        insert(WORLD_B);
+        let reader = open_read_only(&path).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        let count = || {
+            reader
+                .query_row("SELECT count(*) FROM favorite_world", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap()
+        };
+        assert_eq!(count(), 1);
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        insert(WORLD_C);
+        let check = |expected: &[&str]| {
+            let result = world_favorites(Some(&path)).unwrap().unwrap();
+            assert_eq!(result.categories[0].world_ids, expected);
+            let (visits, total) = read_visits(&path).unwrap();
+            assert_eq!(total as usize, expected.len());
+            assert_eq!(
+                visits
+                    .iter()
+                    .map(|v| v.world_id.as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        };
+        check(&[WORLD_B]);
+        writer.execute_batch("COMMIT").unwrap();
+        assert_eq!(count(), 1);
+        for _ in 0..3 {
+            check(&[WORLD_B, WORLD_C]);
+        }
+        reader.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(
+            writer
+                .query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))
+                .unwrap(),
+            "wal"
+        );
+        assert_eq!(
+            writer
+                .query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))
+                .unwrap(),
+            "ok"
+        );
+    }
+
+    #[test]
+    fn world_favorites_reads_local_groups_without_a_game_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("favorites.sqlite3");
+        let source = Connection::open(&path).unwrap();
+        source.execute_batch("CREATE TABLE favorite_world (id INTEGER PRIMARY KEY, created_at TEXT, world_id TEXT, group_name TEXT);
+                              CREATE TABLE favorite_avatar (avatar_id TEXT, group_name TEXT);").unwrap();
+        assert!(world_favorites(Some(&path))
+            .unwrap()
+            .unwrap()
+            .categories
+            .is_empty());
+        let first = "wrld_00000000-0000-4000-8000-000000000001";
+        let second = "wrld_00000000-0000-4000-8000-000000000002";
+        for (id, group) in [
+            (second, "景色"),
+            (first, "景色"),
+            (first, "Games"),
+            (first, "Games"),
+            ("bad ID", "Invalid"),
+            (second, "  "),
+        ] {
+            source
+                .execute(
+                    "INSERT INTO favorite_world (world_id, group_name) VALUES (?1, ?2)",
+                    [id, group],
+                )
+                .unwrap();
+        }
+        source
+            .execute(
+                "INSERT INTO favorite_world (world_id, group_name) VALUES (NULL, 'Invalid')",
+                [],
+            )
+            .unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let result = world_favorites(Some(&path)).unwrap().unwrap();
+        assert_eq!(result.path, path.display().to_string());
+        assert_eq!(
+            result.categories,
+            vec![
+                WorldFavoriteCategory {
+                    name: "Games".into(),
+                    world_ids: vec![first.into()]
+                },
+                WorldFavoriteCategory {
+                    name: "景色".into(),
+                    world_ids: vec![first.into(), second.into()]
+                },
+            ]
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn world_favorites_rejects_unrelated_sqlite_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("unrelated.db");
+        let source = Connection::open(&path).unwrap();
+        source
+            .execute_batch("CREATE TABLE other (name TEXT);")
+            .unwrap();
+        let error = world_favorites(Some(&path)).unwrap_err();
+        assert!(error.contains("VRCX world favorites"), "{error}");
     }
 
     /// Build a throwaway VRCX-shaped database to import from.

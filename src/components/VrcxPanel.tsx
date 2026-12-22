@@ -116,7 +116,7 @@ export function VrcxPanel({ onVisitsChanged }: { onVisitsChanged?: () => void })
               Found <span className="mono">{status.path}</span>
             </>
           ) : (
-            "No VRCX database found. Drop VRCX.sqlite3 on this window, or copy it here and try again."
+            "No VRCX database found. Drop VRCX.sqlite3 or a VRCX backup (.sqlite or .sqlite3) on this window."
           )}
           {status.importedVisits > 0 ? ` ${formatCount(status.importedVisits)} visits imported so far.` : ""}
         </p>

@@ -26,6 +26,7 @@ import type {
   VrcxPreview,
   VrcxReport,
   VrcxStatus,
+  VrcxWorldFavorites,
   WorldPictures,
   MonthCount,
   ReceiptPreview,
@@ -303,6 +304,10 @@ export function visitsRecent(limit?: number | "all"): Promise<RecentVisit[]> {
 /** Whether VRCX's database can be found, and how much was imported before. */
 export function vrcxStatus(): Promise<VrcxStatus> {
   return invoke("vrcx_status");
+}
+
+export function vrcxWorldFavorites(browse: boolean): Promise<VrcxWorldFavorites | null> {
+  return invoke("vrcx_world_favorites", { browse });
 }
 
 /** What an import would do, without doing it. */

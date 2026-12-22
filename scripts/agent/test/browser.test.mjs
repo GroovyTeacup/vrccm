@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { withBrowser, withPage, allowedRequest } from '../browser.mjs';
 import { bounded } from '../deadline.mjs';
+import { reply } from '../fixtures/ipc.mjs';
 import { BACK, CLOSE, makeRecipe } from '../registry.mjs';
 import { mkdtemp, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -49,6 +50,47 @@ test('React boots with hidden-view reads, isolated preferences and no live bridg
     await assert.rejects(withPage(recipe, ({ page }) => page.evaluate(async () => {
       await window.__TAURI_INTERNALS__.invoke('unknown').catch(() => {});
     })), /ipc/);
+  });
+});
+
+test('VRCX category picker accepts keyboard input and adds worlds without importing', async () => {
+  const first = 'wrld_00000000-0000-4000-8000-000000000001';
+  const second = 'wrld_00000000-0000-4000-8000-000000000002';
+  await withBrowser(process.cwd(), async ({ withPage }) => {
+    await withPage(recipe, async ({ page, ledger }) => {
+      await page.getByRole('button', { name: 'Settings', exact: true }).click();
+      await page.getByRole('button', { name: 'Import worlds', exact: true }).click();
+      const dialog = page.getByRole('dialog', { name: 'Import worlds' });
+      const picker = dialog.getByRole('button', { name: /VRCX Local Favorites/ });
+      const worlds = dialog.getByRole('textbox', { name: 'Worlds', exact: true });
+      await worlds.fill(first);
+
+      await picker.click();
+      const rows = dialog.getByRole('group', { name: 'VRCX favorite categories' }).locator('label');
+      const rowHeights = await rows.evaluateAll(labels => labels.map(label => label.getBoundingClientRect().height));
+      assert.equal(rowHeights.length, 2);
+      assert.ok(rowHeights.every(height => height >= 20 && height <= 26), `category row heights: ${rowHeights}`);
+      await dialog.getByRole('checkbox', { name: /Scenic/ }).press('Space');
+      await dialog.getByRole('checkbox', { name: /Scenic/ }).press('Escape');
+      assert.equal(await picker.getAttribute('aria-expanded'), 'false');
+      assert.equal(await picker.evaluate(element => document.activeElement === element), true);
+      await picker.click();
+      await worlds.focus();
+      assert.equal(await picker.getAttribute('aria-expanded'), 'false');
+      await picker.click();
+      await dialog.getByRole('checkbox', { name: /Games/ }).check();
+      assert.equal(await dialog.getByText('2 unique worlds', { exact: true }).isVisible(), true);
+      const priorCalls = ledger.events.length;
+      await dialog.getByRole('button', { name: 'Add to list' }).click();
+      assert.equal(await worlds.inputValue(), `${first}\n${second}`);
+      assert.equal(await picker.getAttribute('aria-expanded'), 'false');
+      assert.equal(ledger.events.length, priorCalls);
+    }, { respond: (data, cmd, args) => {
+      const fallback = reply(data, cmd, args);
+      return cmd === 'vrcx_world_favorites' ? {
+        path: 'fixture.sqlite3', categories: [{ name: 'Games', worldIds: [first] }, { name: 'Scenic', worldIds: [first, second] }],
+      } : fallback;
+    } });
   });
 });
 

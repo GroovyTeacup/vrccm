@@ -10,11 +10,18 @@ pub struct ParsedImport {
 }
 
 pub fn parse_import(text: &str) -> ParsedImport {
-    let lines: Vec<&str> = text.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
     let header = lines.iter().enumerate().find_map(|(index, line)| {
         let fields = parse_csv_line(line);
         let id_column = fields.iter().position(|field| field == "ID")?;
-        if fields.iter().all(|field| VRCX_COLUMNS.contains(&field.as_str())) {
+        if fields
+            .iter()
+            .all(|field| VRCX_COLUMNS.contains(&field.as_str()))
+        {
             Some((index, id_column))
         } else {
             None
@@ -29,10 +36,11 @@ pub fn parse_import(text: &str) -> ParsedImport {
             continue;
         }
         let cell = match header {
-            Some((_, id_column)) => parse_csv_line(line)
-                .into_iter()
-                .nth(id_column)
-                .unwrap_or_default(),
+            Some((_, id_column)) => {
+                let fields = parse_csv_line(line);
+                let column = if fields.len() == 1 { 0 } else { id_column };
+                fields.into_iter().nth(column).unwrap_or_default()
+            }
             None => (*line).to_string(),
         };
         match parse_world_id(&cell) {
@@ -130,16 +138,36 @@ mod tests {
         let parsed = parse_import(
             "wrld_00000000-0000-4000-8000-000000000005,Sample World,usr_00000000-0000-4000-8000-0000000000b8,SampleAuthor,https://api.vrchat.cloud/api/1/image/file_00000000-0000-4000-8000-000000000001/5/256\nID,Name,Author ID,Author Name,Thumbnail\n",
         );
-        assert_eq!(parsed.ids, vec!["wrld_00000000-0000-4000-8000-000000000005".to_string()]);
+        assert_eq!(
+            parsed.ids,
+            vec!["wrld_00000000-0000-4000-8000-000000000005".to_string()]
+        );
         assert!(parsed.rejected.is_empty());
     }
 
     #[test]
     fn reads_the_id_column_when_a_name_contains_a_comma() {
-        let parsed = parse_import(
-            "Name,ID\n\"Pool, of Light\",wrld_00000000-0000-4000-8000-000000000005\n",
+        let parsed =
+            parse_import("Name,ID\n\"Pool, of Light\",wrld_00000000-0000-4000-8000-000000000005\n");
+        assert_eq!(
+            parsed.ids,
+            vec!["wrld_00000000-0000-4000-8000-000000000005".to_string()]
         );
-        assert_eq!(parsed.ids, vec!["wrld_00000000-0000-4000-8000-000000000005".to_string()]);
+    }
+
+    #[test]
+    fn accepts_plain_ids_appended_to_a_csv_with_a_later_id_column() {
+        let parsed = parse_import(
+            "Name,ID\n\"Pool, of Light\",wrld_00000000-0000-4000-8000-000000000005\nwrld_00000000-0000-4000-8000-000000000001\n",
+        );
+        assert_eq!(
+            parsed.ids,
+            vec![
+                "wrld_00000000-0000-4000-8000-000000000005",
+                "wrld_00000000-0000-4000-8000-000000000001",
+            ]
+        );
+        assert!(parsed.rejected.is_empty());
     }
 
     #[test]

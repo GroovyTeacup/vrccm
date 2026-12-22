@@ -474,6 +474,8 @@ fn dispatch(app: &AppHandle, cmd: &str, args: &Value) -> Result<Value, String> {
             opt!(args, "all"),
         )?),
         "vrcx_status" => to_value(commands::vrcx_status(state)?),
+        // The browser bridge must not discover or open personal VRCX files.
+        "vrcx_world_favorites" => Ok(serde_json::Value::Null),
         "vrcx_preview" => to_value(commands::vrcx_preview(state, opt!(args, "path"))?),
         "vrcx_import" => to_value(commands::vrcx_import(state, opt!(args, "path"))?),
         "vrcx_clear" => to_value(commands::vrcx_clear(state)?),

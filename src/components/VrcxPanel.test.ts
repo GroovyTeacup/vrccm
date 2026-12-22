@@ -4,10 +4,12 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 import { App } from "../App";
-import { settingsGet, settingsSet, vrcxClear, vrcxImport, vrcxPreview, vrcxStatus, worldsImport } from "../api";
+import { settingsGet, settingsSet, vrcxClear, vrcxImport, vrcxPreview, vrcxStatus, vrcxWorldFavorites, worldsImport } from "../api";
 import { SettingsView } from "../views/SettingsView";
 import { WorldsView } from "../views/WorldsView";
 import { ImportDialog } from "./ImportDialog";
+import { TagField } from "./TagField";
+import { VrcxFavoritesPicker } from "./VrcxFavoritesPicker";
 import { VrcxPanel } from "./VrcxPanel";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: async () => null }));
@@ -17,7 +19,7 @@ vi.mock("../views/PicturesView", () => ({ PicturesView: () => null }));
 vi.mock("../api", () => ({
   settingsGet: async () => ({ hasAuthCookie: false, hasTwoFactorCookie: false, cookieRevision: 0, tagMaps: [], pictureFolders: [], autoAddWorlds: false, loadError: null }),
   settingsSet: vi.fn(), worldsImport: vi.fn(),
-  vrcxStatus: vi.fn(), vrcxPreview: vi.fn(), vrcxImport: vi.fn(), vrcxClear: vi.fn(),
+  vrcxStatus: vi.fn(), vrcxPreview: vi.fn(), vrcxImport: vi.fn(), vrcxClear: vi.fn(), vrcxWorldFavorites: vi.fn(),
 }));
 
 let root: Root;
@@ -26,9 +28,17 @@ let settings: ReactNode;
 let panel: ReactNode;
 let dialog: ReactNode;
 
+let favorites: ReactNode;
+
+function FavoritesProbe(props: ComponentProps<typeof VrcxFavoritesPicker>) {
+  favorites = VrcxFavoritesPicker(props);
+  return null;
+}
+
 function DialogProbe(props: ComponentProps<typeof ImportDialog>) {
   dialog = ImportDialog(props);
-  return null;
+  const picker = elements(dialog).find((item) => item.type === VrcxFavoritesPicker)!;
+  return createElement(FavoritesProbe, picker.props as ComponentProps<typeof VrcxFavoritesPicker>);
 }
 
 function elements(node: ReactNode): React.ReactElement<Record<string, any>>[] {
@@ -72,6 +82,7 @@ beforeEach(async () => {
   vi.mocked(listen).mockResolvedValue(() => {});
   vi.mocked(settingsSet).mockImplementation(settingsGet);
   vi.mocked(vrcxStatus).mockResolvedValue(status);
+  vi.mocked(vrcxWorldFavorites).mockResolvedValue(null);
   vi.mocked(vrcxPreview).mockResolvedValue({
     path: status.path, rowsTotal: 2, rowsUsable: 2, worlds: 1, firstAt: null, lastAt: null,
     totalMs: 120_000, newVisits: 2, backfilled: 0, unchanged: 0,
@@ -145,6 +156,46 @@ async function submitWorldImport() {
   await act(async () => form.props.onSubmit({ preventDefault() {} }));
 }
 
+it("adds selected VRCX worlds once without changing pasted CSV or starting an import", async () => {
+  const existing = "wrld_00000000-0000-4000-8000-000000000001";
+  const added = "wrld_00000000-0000-4000-8000-000000000002";
+  const csv = `Name,ID\r\n"Pool, ${added}" ,${existing}`;
+  vi.mocked(vrcxWorldFavorites).mockResolvedValueOnce({ path: "fixture.sqlite3", categories: [
+    { name: "Games", worldIds: [existing, added] },
+    { name: "Scenic", worldIds: [added] },
+  ] });
+  await openWorldImport();
+  const textarea = () => elements(dialog).find((item) => item.type === "textarea")!;
+  const button = (label: string) => elements(favorites).find((item) => item.type === "button" && item.props.children === label)!;
+  await act(async () => textarea().props.onChange({ target: { value: csv } }));
+  await act(async () => button("VRCX Local Favorites ▾").props.onClick());
+  const boxes = () => elements(favorites).filter((item) => item.props.type === "checkbox");
+  await act(async () => boxes()[1].props.onChange());
+  await act(async () => boxes()[2].props.onChange());
+  expect(textarea().props.value).toBe(csv);
+  await act(async () => button("Add to list").props.onClick());
+  expect(textarea().props.value).toBe(`${csv}\r\n${added}`);
+  expect(button("VRCX Local Favorites ▾").props["aria-expanded"]).toBe(false);
+  expect(boxes().every((box) => !box.props.checked)).toBe(true);
+  expect(worldsImport).not.toHaveBeenCalled();
+  vi.mocked(worldsImport).mockResolvedValue({ added: 2, updated: 0, cancelled: false, duplicates: 0, failed: [] });
+  await submitWorldImport();
+  expect(worldsImport).toHaveBeenCalledWith(`${csv}\r\n${added}`, []);
+});
+
+it("can browse when no VRCX database was detected and leaves pasted input alone on failure", async () => {
+  await openWorldImport();
+  const browse = () => elements(favorites).find((item) => item.props.children === "Choose VRCX database…")!;
+  vi.mocked(vrcxWorldFavorites).mockRejectedValueOnce("Not a VRCX database");
+  await act(async () => browse().props.onClick());
+  expect(elements(favorites).find((item) => item.props.role === "alert")?.props.children).toBe("Not a VRCX database");
+  expect(elements(dialog).find((item) => item.type === "textarea")?.props.value).toBe("wrld_fixture_a\nwrld_fixture_b");
+  vi.mocked(vrcxWorldFavorites).mockResolvedValueOnce({ path: "backup.db", categories: [] });
+  await act(async () => browse().props.onClick());
+  expect(elements(favorites).some((item) => item.props.children === "No local world favorites found.")).toBe(true);
+  expect(vi.mocked(vrcxWorldFavorites).mock.calls).toEqual([[false], [true], [true]]);
+});
+
 it.each([
   { added: 2, updated: 0, cancelled: false, revision: 1 },
   { added: 0, updated: 2, cancelled: false, revision: 1 },
@@ -168,6 +219,38 @@ it("refreshes Worlds when saving succeeded but attaching import tags failed", as
   await submitWorldImport();
   expect(worlds.revision).toBe(1);
   expect(elements(dialog).some((item) => item.props.children === "Close")).toBe(true);
+});
+
+it("starts a fresh import in the same dialog and keeps the loaded VRCX categories", async () => {
+  const next = "wrld_00000000-0000-4000-8000-000000000001";
+  vi.mocked(vrcxWorldFavorites).mockResolvedValueOnce({ path: "fixture.sqlite3", categories: [{ name: "Games", worldIds: [next] }] });
+  vi.mocked(worldsImport).mockResolvedValue({ added: 1, updated: 0, cancelled: false, duplicates: 0, failed: [] });
+  const input = () => elements(dialog).find((item) => item.type === "textarea")!;
+  const tags = () => elements(dialog).find((item) => item.type === TagField)!;
+  const pickerButton = (label: string) => elements(favorites).find((item) => item.type === "button" && item.props.children === label)!;
+  await openWorldImport();
+  await act(async () => tags().props.onChange(["First batch"]));
+  await act(async () => pickerButton("VRCX Local Favorites ▾").props.onClick());
+  await act(async () => elements(favorites).find((item) => item.props.type === "checkbox")!.props.onChange());
+  await submitWorldImport();
+  const newImport = elements(dialog).find((item) => item.type === "button" && item.props.children === "New import");
+  expect(newImport).toBeDefined();
+  await submitWorldImport();
+  expect(worldsImport).toHaveBeenCalledTimes(1);
+  await act(async () => newImport!.props.onClick());
+  expect(input().props.value).toBe("");
+  expect(tags().props.tags).toEqual([]);
+  expect(elements(dialog).some((item) => item.props.className === "notice")).toBe(false);
+  await act(async () => pickerButton("VRCX Local Favorites ▾").props.onClick());
+  await act(async () => elements(favorites).find((item) => item.props.type === "checkbox")!.props.onChange());
+  await act(async () => pickerButton("Add to list").props.onClick());
+  expect(input().props.value).toBe(next);
+  await submitWorldImport();
+  expect(worldsImport).toHaveBeenCalledTimes(2);
+  expect(worldsImport).toHaveBeenNthCalledWith(1, "wrld_fixture_a\nwrld_fixture_b", ["First batch"]);
+  expect(worldsImport).toHaveBeenNthCalledWith(2, next, []);
+  expect(vrcxWorldFavorites).toHaveBeenCalledTimes(1);
+  expect(worlds.revision).toBe(2);
 });
 
 it("lets the user retry a failed progress subscription without starting the import twice", async () => {

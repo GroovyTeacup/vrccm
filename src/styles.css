@@ -2958,8 +2958,57 @@ button.chip {
   min-height: 96px;
 }
 
+.vrcx-favorites-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.vrcx-favorites-panel {
+  margin-top: 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--row);
+}
+
+.vrcx-favorites-panel label {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  min-height: 24px;
+  padding-block: 2px;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.vrcx-favorites-panel input[type="checkbox"] {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  accent-color: var(--accent);
+  cursor: inherit;
+}
+
+.vrcx-favorites-list {
+  max-height: 180px;
+  overflow: auto;
+  margin-bottom: 8px;
+}
+
+.vrcx-favorites-list .hint,
+.vrcx-favorites-panel .vrcx-favorites-actions button {
+  margin-left: auto;
+}
+
 .import-log {
-  max-height: 240px;
+  flex: none;
+  height: clamp(160px, 32vh, 300px);
   margin: 0;
   padding: 0;
   overflow: auto;
