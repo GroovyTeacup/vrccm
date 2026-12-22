@@ -5,7 +5,6 @@ use std::time::Duration;
 
 use reqwest::header::{COOKIE, SET_COOKIE};
 use reqwest::redirect::Policy;
-use serde::Serialize;
 use url::Url;
 
 use crate::worlds::{self, MappedWorld};
@@ -564,8 +563,6 @@ struct ReadyResponse<'a> {
 /// VRChat answers `GET /auth/user` with either the signed-in user or a list of
 /// the challenges it still wants satisfied, and only sets the `auth` cookie on
 /// the former. Both are `200`, so the shape of the body decides, not the status.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct LoginOutcome {
     /// The signed-in user, once every challenge is satisfied.
     pub user_id: String,
@@ -611,7 +608,7 @@ fn login_outcome(parsed: &serde_json::Value, cookies: SetCookies) -> LoginOutcom
 }
 
 /// The two cookies a login cares about, harvested from `Set-Cookie`.
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct SetCookies {
     auth: String,
     two_factor: String,

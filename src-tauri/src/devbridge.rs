@@ -13,10 +13,9 @@
 //!
 //! * It binds `127.0.0.1` only, so nothing off the machine can reach it.
 //! * It requires a bearer token, because any local process can talk to a
-//!   loopback port, and this surface can read the library and mutate it. Note
-//!   that `settings_get` returns the VRChat auth cookie, so the token is the
-//!   only thing protecting it: never run the bridge with a guessable token, and
-//!   never enable the feature in a release build.
+//!   loopback port, and this surface can read and mutate the library and run
+//!   authenticated VRChat commands. Never run it with a guessable token or
+//!   enable the feature in a release build.
 //! * `GET /file` is restricted to the configured picture folders and the
 //!   thumbnail directory, so it cannot be used to read arbitrary files.
 //!
@@ -254,6 +253,10 @@ fn read_allowed_file(app: &AppHandle, requested: &str) -> Result<Vec<u8>, String
         .map_err(|error| format!("{requested}: {error}"))?;
     if !canonical.is_file() {
         return Err(format!("{requested}: not a file"));
+    }
+
+    if app.asset_protocol_scope().is_forbidden(&canonical) {
+        return Err("file is not available through the bridge".into());
     }
 
     let state = app.state::<AppState>();

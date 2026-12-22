@@ -46,7 +46,8 @@ function LaunchProbe() {
 }
 
 const saved: Settings = {
-  authCookie: "first", twoFactorCookie: "device", tagMaps: [], pictureFolders: [], autoAddWorlds: false, loadError: null,
+  hasAuthCookie: true, hasTwoFactorCookie: true, cookieRevision: 0,
+  tagMaps: [], pictureFolders: [], autoAddWorlds: false, loadError: null,
 };
 
 beforeEach(() => {
@@ -55,10 +56,9 @@ beforeEach(() => {
   const ownerDocument = { nodeType: 9, defaultView: window, addEventListener() {} };
   root = createRoot({ nodeType: 1, tagName: "DIV", ownerDocument, addEventListener() {} } as unknown as Element);
   vi.mocked(settingsGet).mockResolvedValue(saved);
-  vi.mocked(settingsSet).mockImplementation(async (authCookie, twoFactorCookie) => {
-    const result = { ...saved, authCookie: authCookie.trim(), twoFactorCookie: twoFactorCookie.trim() };
-    vi.mocked(settingsGet).mockResolvedValue(result);
-    return result;
+  vi.mocked(settingsSet).mockImplementation(async (_tags, _folders, _autoAdd, cookies) => {
+    const current = await settingsGet();
+    return cookies ? { ...current, cookieRevision: current.cookieRevision + 1 } : current;
   });
   vi.mocked(authAccount).mockResolvedValue({ userId: "usr_first", displayName: "First" });
   vi.mocked(settingsTest).mockResolvedValue({ ok: true, code: "ok", message: "ok", name: null });
@@ -82,37 +82,41 @@ async function click(tree: ReactNode, label: string) {
   await act(async () => button.props.onClick());
 }
 
-it.each([["Save", "second", 0], ["Test", "", 0], ["Save cookies", "other", 1]] as const)(
-  "%s invalidates launch credentials and rechecks the account after a raw edit (%s)", async (action, value, index) => {
+it.each([["authCookie", "second", 0], ["twoFactorCookie", "other", 1]] as const)(
+  "manual replacement of %s rechecks the account even when both cookies remain set", async (key, value, index) => {
     const listener = vi.fn();
     const unsubscribe = subscribeOwnUserId(listener);
     try {
       await act(async () => root.render(createElement(SettingsProbe)));
       await editCookie(value, index);
-      if (action === "Test") {
-        const field = elements(settings).find((item) => item.type === "input" && item.props.value === "")!;
-        await act(async () => field.props.onChange({ target: { value: "wrld_fixture" } }));
-      }
-      vi.mocked(authAccount).mockResolvedValue(value ? { userId: "usr_second", displayName: "Second" } : null);
-      await click(settings, action);
-      expect(settingsSet).toHaveBeenCalledTimes(1);
+      vi.mocked(authAccount).mockResolvedValue({ userId: "usr_second", displayName: "Second" });
+      await click(settings, "Save cookies");
+      expect(settingsSet).toHaveBeenCalledExactlyOnceWith([], [], false, { [key]: value });
       expect(listener).toHaveBeenCalledTimes(1);
       expect(authAccount).toHaveBeenCalledTimes(2);
-      expect(elements(panel).some((item) => item.props.children === (value ? "Second" : "Sign in"))).toBe(true);
-      expect(settingsTest).toHaveBeenCalledTimes(action === "Test" ? 1 : 0);
+      expect(elements(panel).some((item) => item.props.children === "Second")).toBe(true);
+      expect(elements(settings).filter((item) => item.type === "textarea").map((item) => item.props.value))
+        .toEqual(["", ""]);
     } finally {
       unsubscribe();
     }
   },
 );
 
+it("never pre-fills stored credentials in the manual cookie fields", async () => {
+  await act(async () => root.render(createElement(SettingsProbe)));
+  expect(elements(settings).filter((item) => item.type === "textarea").map((item) => item.props.value))
+    .toEqual(["", ""]);
+});
+
 it("does not reset the account for a normalized no-op or failed save", async () => {
   await act(async () => root.render(createElement(SettingsProbe)));
   await editCookie(" first ");
-  await click(settings, "Save");
+  vi.mocked(settingsSet).mockResolvedValueOnce(saved);
+  await click(settings, "Save cookies");
   await editCookie("other");
   vi.mocked(settingsSet).mockRejectedValueOnce("write failed");
-  await click(settings, "Save");
+  await click(settings, "Save cookies");
   expect(authAccount).toHaveBeenCalledTimes(1);
 });
 
@@ -164,10 +168,10 @@ it("does not save a rejected cookie again after the initial account check clears
   let complete!: (value: null) => void;
   vi.mocked(authAccount).mockReturnValueOnce(new Promise((resolve) => { complete = resolve; }));
   await act(async () => root.render(createElement(SettingsProbe)));
-  vi.mocked(settingsGet).mockResolvedValue({ ...saved, authCookie: "" });
+  vi.mocked(settingsGet).mockResolvedValue({ ...saved, hasAuthCookie: false, cookieRevision: 1 });
   await act(async () => complete(null));
   await click(settings, "Save");
-  expect(vi.mocked(settingsSet).mock.calls[0][0]).toBe("");
+  expect(settingsSet).toHaveBeenCalledExactlyOnceWith([], [], false, undefined);
 });
 
 it("shows account check errors rather than silently treating a failed write as logout", async () => {
@@ -180,7 +184,7 @@ it.each(["success", "local write failure", "remote failure"])(
   "holds launch identity empty from logout dispatch through reconciliation: %s", async (outcome) => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     const localFailed = outcome === "local write failure";
-    const next = localFailed ? saved : { ...saved, authCookie: "" };
+    const next = localFailed ? saved : { ...saved, hasAuthCookie: false, cookieRevision: 1 };
     let finish!: () => void;
     let readBack!: () => void;
     const logout = new Promise<void>((resolve) => { finish = resolve; });
@@ -232,7 +236,7 @@ it("ignores a launch lookup that started before logout and resolves during it", 
   vi.mocked(ownUserId).mockReturnValueOnce(new Promise((resolve) => { resolveOld = resolve; })).mockResolvedValue("");
   vi.mocked(authLogout).mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
   await act(async () => root.render([createElement(SettingsProbe, { key: "settings" }), createElement(LaunchProbe, { key: "grid" })]));
-  vi.mocked(settingsGet).mockResolvedValue({ ...saved, authCookie: "" });
+  vi.mocked(settingsGet).mockResolvedValue({ ...saved, hasAuthCookie: false, cookieRevision: 1 });
   await click(panel, "Sign out");
   try {
     await act(async () => resolveOld("usr_first"));
@@ -250,7 +254,7 @@ it("keeps logout retryable after a failed write", async () => {
   vi.mocked(authLogout).mockRejectedValueOnce("write failed");
   await click(panel, "Sign out");
   expect(elements(panel).some((item) => item.props.children === "write failed")).toBe(true);
-  vi.mocked(settingsGet).mockResolvedValue({ ...saved, authCookie: "" });
+  vi.mocked(settingsGet).mockResolvedValue({ ...saved, hasAuthCookie: false, cookieRevision: 1 });
   await click(panel, "Sign out");
   expect(authLogout).toHaveBeenCalledTimes(2);
   expect(elements(panel).some((item) => item.props.children === "Sign in")).toBe(true);
@@ -263,14 +267,14 @@ it("never restores the old draft on a save after logout", async () => {
   await click(panel, "Sign out");
   const save = elements(settings).find((item) => item.props.children === "Save")!;
   if (!save.props.disabled) await click(settings, "Save");
-  expect(vi.mocked(settingsSet).mock.calls.some(([auth]) => auth === "first")).toBe(false);
+  expect(vi.mocked(settingsSet).mock.calls.every(([, , , cookies]) => cookies === undefined)).toBe(true);
 });
 
 it("reconciles a local logout if the remote session could not be closed", async () => {
   await act(async () => root.render(createElement(SettingsProbe)));
   vi.mocked(authLogout).mockRejectedValueOnce("remote logout failed");
   vi.mocked(authAccount).mockResolvedValue(null);
-  vi.mocked(settingsGet).mockResolvedValue({ ...saved, authCookie: "" });
+  vi.mocked(settingsGet).mockResolvedValue({ ...saved, hasAuthCookie: false, cookieRevision: 1 });
   const listener = vi.fn();
   const unsubscribe = subscribeOwnUserId(listener);
   try {
@@ -283,31 +287,46 @@ it("reconciles a local logout if the remote session could not be closed", async 
   }
 });
 
-it("refreshes a verified device cookie even if fetching the account afterwards failed", async () => {
+it("reconciles a changed device cookie even if fetching the account afterwards failed", async () => {
   vi.mocked(authAccount).mockResolvedValue(null);
-  vi.mocked(settingsGet).mockResolvedValue({ ...saved, authCookie: "" });
+  vi.mocked(settingsGet).mockResolvedValue({ ...saved, hasAuthCookie: false });
   await act(async () => root.render(createElement(SettingsProbe)));
   vi.mocked(authLogin).mockResolvedValueOnce({ account: null, requiresTwoFactor: ["totp"], remembered: false });
-  vi.mocked(settingsGet).mockResolvedValue({ ...saved, authCookie: "challenge" });
+  vi.mocked(settingsGet).mockResolvedValue({ ...saved, cookieRevision: 1 });
   const submit = () => elements(panel).find((item) => item.type === "form")!.props.onSubmit({ preventDefault() {} });
   await act(async () => submit());
   vi.mocked(authTwoFactor).mockRejectedValueOnce("account unavailable");
   vi.mocked(authAccount).mockResolvedValue({ userId: "usr_second", displayName: "Second" });
-  vi.mocked(settingsGet).mockResolvedValue({ ...saved, authCookie: "challenge", twoFactorCookie: "verified" });
+  vi.mocked(settingsGet).mockResolvedValue({ ...saved, cookieRevision: 2 });
   await act(async () => submit());
   expect(authTwoFactor).toHaveBeenCalledTimes(1);
-  expect(elements(settings).filter((item) => item.type === "textarea")[1].props.value).toBe("verified");
+  expect(elements(settings).filter((item) => item.type === "textarea")[1].props.value).toBe("");
   expect(elements(panel).some((item) => item.props.children === "Second")).toBe(true);
 });
 
-it("synchronizes a challenge cookie before any unrelated settings save", async () => {
+it("does not submit cookies when saving preferences during a challenge", async () => {
   vi.mocked(authAccount).mockResolvedValue(null);
-  vi.mocked(settingsGet).mockResolvedValue({ ...saved, authCookie: "" });
+  vi.mocked(settingsGet).mockResolvedValue({ ...saved, hasAuthCookie: false });
   await act(async () => root.render(createElement(SettingsProbe)));
   vi.mocked(authLogin).mockResolvedValueOnce({ account: null, requiresTwoFactor: ["totp"], remembered: false });
-  vi.mocked(settingsGet).mockResolvedValue({ ...saved, authCookie: "challenge" });
+  vi.mocked(settingsGet).mockResolvedValue({ ...saved, cookieRevision: 1 });
   const form = elements(panel).find((item) => item.type === "form")!;
   await act(async () => form.props.onSubmit({ preventDefault() {} }));
   await click(settings, "Save");
-  expect(vi.mocked(settingsSet).mock.calls[0][0]).toBe("challenge");
+  expect(settingsSet).toHaveBeenCalledExactlyOnceWith([], [], false, undefined);
+});
+
+it("keeps a manual draft out of Save and Test, and sends an explicit clear on Save cookies", async () => {
+  await act(async () => root.render(createElement(SettingsProbe)));
+  await editCookie("unsaved-token");
+  await click(settings, "Save");
+  const worldField = elements(settings).find((item) => item.type === "input" && item.props.value === "")!;
+  await act(async () => worldField.props.onChange({ target: { value: "wrld_fixture" } }));
+  await click(settings, "Test");
+  expect(settingsTest).toHaveBeenCalledExactlyOnceWith("wrld_fixture");
+  expect(vi.mocked(settingsSet).mock.calls.map(([, , , cookies]) => cookies)).toEqual([undefined, undefined]);
+  const clear = elements(settings).find((item) => item.type === "input" && item.props.type === "checkbox")!;
+  await act(async () => clear.props.onChange({ target: { checked: true } }));
+  await click(settings, "Save cookies");
+  expect(settingsSet).toHaveBeenLastCalledWith([], [], false, { authCookie: "" });
 });

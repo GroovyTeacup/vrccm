@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -89,12 +89,16 @@ pub fn load(path: &Path) -> Result<Config, String> {
     Ok(config)
 }
 
+pub(crate) fn temporary_path(path: &Path) -> PathBuf {
+    path.with_extension("json.tmp")
+}
+
 pub fn save(path: &Path, config: &Config) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
     let text = serde_json::to_string_pretty(config).map_err(|error| error.to_string())?;
-    let temporary = path.with_extension("json.tmp");
+    let temporary = temporary_path(path);
     let result = std::fs::write(&temporary, text).and_then(|_| std::fs::rename(&temporary, path));
     if result.is_err() {
         // A failed replacement must not leave a second copy of the cookies.
@@ -132,6 +136,39 @@ pub fn normalize_cookies(auth_field: &str, two_field: &str) -> (String, String) 
         two = two_field.to_string();
     }
     (auth, two)
+}
+
+/// Apply only the cookies supplied by the manual settings form. A pasted
+/// Cookie header can supply both; an explicitly empty value clears one.
+pub fn cookie_patch(
+    auth: Option<&str>,
+    two_factor: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    fn parse(field: Option<&str>, is_auth: bool) -> (Option<&str>, Option<&str>) {
+        let Some(field) = field else {
+            return (None, None);
+        };
+        let mut pair = (None, None);
+        for part in field.split(';').map(str::trim) {
+            if let Some(value) = part.strip_prefix("auth=") {
+                pair.0 = Some(value.trim());
+            } else if let Some(value) = part.strip_prefix("twoFactorAuth=") {
+                pair.1 = Some(value.trim());
+            }
+        }
+        match pair {
+            (None, None) if is_auth => (Some(field.trim()), None),
+            (None, None) => (None, Some(field.trim())),
+            other => other,
+        }
+    }
+
+    let from_auth = parse(auth, true);
+    let from_device = parse(two_factor, false);
+    (
+        from_auth.0.or(from_device.0).map(str::to_owned),
+        from_device.1.or(from_auth.1).map(str::to_owned),
+    )
 }
 
 /// Merge cookies from a login or verify response. A response normally carries
@@ -236,6 +273,28 @@ mod tests {
         assert_eq!(
             normalize_cookies("auth=abc; twoFactorAuth=def", ""),
             ("abc".into(), "def".into())
+        );
+    }
+
+    #[test]
+    fn manual_cookie_patch_distinguishes_header_omission_and_clear() {
+        assert_eq!(cookie_patch(None, None), (None, None));
+        assert_eq!(cookie_patch(Some(""), None), (Some(String::new()), None));
+        assert_eq!(
+            cookie_patch(None, Some("token==")),
+            (None, Some("token==".into()))
+        );
+        assert_eq!(
+            cookie_patch(Some("auth=new"), None),
+            (Some("new".into()), None)
+        );
+        assert_eq!(
+            cookie_patch(Some("auth=new; twoFactorAuth=device"), None),
+            (Some("new".into()), Some("device".into())),
+        );
+        assert_eq!(
+            cookie_patch(Some(""), Some("auth=other; twoFactorAuth=device")),
+            (Some(String::new()), Some("device".into())),
         );
     }
 

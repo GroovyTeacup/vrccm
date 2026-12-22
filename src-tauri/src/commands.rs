@@ -32,11 +32,11 @@ pub struct TestResult {
     pub name: Option<String>,
 }
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsUpdate {
-    pub auth_cookie: String,
-    pub two_factor_cookie: String,
+    pub auth_cookie: Option<String>,
+    pub two_factor_cookie: Option<String>,
     #[serde(default)]
     pub tag_maps: Vec<TagMap>,
     #[serde(default)]
@@ -48,8 +48,9 @@ pub struct SettingsUpdate {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsDto {
-    pub auth_cookie: String,
-    pub two_factor_cookie: String,
+    pub has_auth_cookie: bool,
+    pub has_two_factor_cookie: bool,
+    pub cookie_revision: u64,
     pub tag_maps: Vec<TagMap>,
     pub picture_folders: Vec<String>,
     pub auto_add_worlds: bool,
@@ -92,6 +93,7 @@ pub(crate) struct Session {
     config: Config,
     account: Option<Account>,
     revision: u64,
+    cookie_revision: u64,
 }
 
 impl std::ops::Deref for Session {
@@ -114,6 +116,7 @@ impl Session {
             config,
             account: None,
             revision: 0,
+            cookie_revision: 0,
         }
     }
 
@@ -145,9 +148,38 @@ impl Session {
         self.config = next;
         if changed {
             self.revision += 1;
+            self.cookie_revision += 1;
             self.account = None;
         }
         Ok(())
+    }
+
+    fn settings_dto(&self, load_error: Option<String>) -> SettingsDto {
+        SettingsDto {
+            has_auth_cookie: !self.auth_cookie.is_empty(),
+            has_two_factor_cookie: !self.two_factor_cookie.is_empty(),
+            cookie_revision: self.cookie_revision,
+            tag_maps: self.tag_maps.clone(),
+            picture_folders: self.picture_folders.clone(),
+            auto_add_worlds: self.auto_add_worlds,
+            load_error,
+        }
+    }
+
+    fn apply_settings(&mut self, update: SettingsUpdate) -> Result<SettingsDto, String> {
+        let (auth, two_factor) = settings::cookie_patch(
+            update.auth_cookie.as_deref(),
+            update.two_factor_cookie.as_deref(),
+        );
+        let next = Config {
+            auth_cookie: auth.unwrap_or_else(|| self.auth_cookie.clone()),
+            two_factor_cookie: two_factor.unwrap_or_else(|| self.two_factor_cookie.clone()),
+            tag_maps: settings::normalize_tag_maps(update.tag_maps)?,
+            picture_folders: settings::normalize_picture_folders(update.picture_folders),
+            auto_add_worlds: update.auto_add_worlds,
+        };
+        self.save_settings(next)?;
+        Ok(self.settings_dto(None))
     }
 
     fn save_cookies(
@@ -1031,14 +1063,7 @@ pub fn settings_get(state: State<AppState>) -> Result<SettingsDto, String> {
         .lock()
         .map_err(|_| "The settings lock was poisoned.".to_string())?
         .clone();
-    Ok(SettingsDto {
-        auth_cookie: config.auth_cookie.clone(),
-        two_factor_cookie: config.two_factor_cookie.clone(),
-        tag_maps: config.tag_maps.clone(),
-        picture_folders: config.picture_folders.clone(),
-        auto_add_worlds: config.auto_add_worlds,
-        load_error,
-    })
+    Ok(config.settings_dto(load_error))
 }
 
 #[tauri::command]
@@ -1047,30 +1072,12 @@ pub fn settings_set(
     state: State<AppState>,
     update: SettingsUpdate,
 ) -> Result<SettingsDto, String> {
-    let (auth_cookie, two_factor_cookie) =
-        settings::normalize_cookies(&update.auth_cookie, &update.two_factor_cookie);
-    let tag_maps = settings::normalize_tag_maps(update.tag_maps)?;
-    let picture_folders = settings::normalize_picture_folders(update.picture_folders);
-    let config = Config {
-        auth_cookie,
-        two_factor_cookie,
-        tag_maps,
-        picture_folders,
-        auto_add_worlds: update.auto_add_worlds,
-    };
-    lock_config(&state)?.save_settings(config.clone())?;
-    allow_picture_folders(&app, &config.picture_folders);
+    let settings = lock_config(&state)?.apply_settings(update)?;
+    allow_picture_folders(&app, &settings.picture_folders);
     if let Ok(mut error) = state.config_load_error.lock() {
         *error = None;
     }
-    Ok(SettingsDto {
-        auth_cookie: config.auth_cookie,
-        two_factor_cookie: config.two_factor_cookie,
-        tag_maps: config.tag_maps,
-        picture_folders: config.picture_folders,
-        auto_add_worlds: config.auto_add_worlds,
-        load_error: None,
-    })
+    Ok(settings)
 }
 
 #[tauri::command]
@@ -2535,6 +2542,43 @@ mod auth_tests {
             auth_cookie: auth.into(),
             two_factor_cookie: device.into(),
         }
+    }
+
+    #[test]
+    fn settings_ipc_returns_status_not_cookie_values() {
+        let (_scratch, mut session) = fixture();
+        let before = serde_json::to_value(session.settings_dto(None)).unwrap();
+        assert_eq!(before["hasAuthCookie"], true);
+        assert_eq!(before["hasTwoFactorCookie"], true);
+        assert!(before.get("authCookie").is_none());
+        assert!(before.get("twoFactorCookie").is_none());
+
+        let patch =
+            serde_json::from_value(serde_json::json!({ "authCookie": " replacement " })).unwrap();
+        let after = serde_json::to_value(session.apply_settings(patch).unwrap()).unwrap();
+        assert_eq!(after["hasAuthCookie"], true);
+        assert_ne!(after["cookieRevision"], before["cookieRevision"]);
+        assert!(after.get("authCookie").is_none());
+        assert!(after.get("twoFactorCookie").is_none());
+        assert_eq!(session.auth_cookie, "replacement");
+        assert_eq!(session.two_factor_cookie, "device");
+    }
+
+    #[test]
+    fn settings_save_without_cookie_fields_preserves_current_credentials() {
+        let (_scratch, mut session) = fixture();
+        let clear = serde_json::from_value(serde_json::json!({ "authCookie": "" })).unwrap();
+        let signed_out = session.apply_settings(clear).unwrap();
+        assert!(!signed_out.has_auth_cookie);
+        let update = serde_json::from_value(serde_json::json!({ "autoAddWorlds": true })).unwrap();
+        let after = session.apply_settings(update).unwrap();
+        assert!(!after.has_auth_cookie);
+        assert!(after.has_two_factor_cookie);
+        assert_eq!(after.cookie_revision, signed_out.cookie_revision);
+        let stored = settings::load(&session.path).unwrap();
+        assert!(stored.auto_add_worlds);
+        assert!(stored.auth_cookie.is_empty());
+        assert_eq!(stored.two_factor_cookie, "device");
     }
 
     #[test]

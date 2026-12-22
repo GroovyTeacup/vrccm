@@ -191,8 +191,9 @@ export type TagMap = {
 };
 
 export type Settings = {
-  authCookie: string;
-  twoFactorCookie: string;
+  hasAuthCookie: boolean;
+  hasTwoFactorCookie: boolean;
+  cookieRevision: number;
   tagMaps: TagMap[];
   pictureFolders: string[];
   autoAddWorlds: boolean;

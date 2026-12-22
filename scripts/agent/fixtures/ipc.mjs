@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 export class ContractError extends Error {}
 
 const reads = {
-  settings_get: { authCookie: '', twoFactorCookie: '', pictureFolders: [], tagMaps: [], autoAddWorlds: false, loadError: null },
+  settings_get: { hasAuthCookie: false, hasTwoFactorCookie: false, cookieRevision: 0, pictureFolders: [], tagMaps: [], autoAddWorlds: false, loadError: null },
   auth_account: null, presence_get: null, vr_take_pending_open: null, own_user_id: '',
   vrcx_status: { found: false, path: null, importedVisits: 0 }, capabilities: { vr: true, steamvr: false },
   saved_filters_list: [], tags_list: [],

@@ -15,7 +15,7 @@ vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
 vi.mock("../views/WorldsView", () => ({ WorldsView: () => null }));
 vi.mock("../views/PicturesView", () => ({ PicturesView: () => null }));
 vi.mock("../api", () => ({
-  settingsGet: async () => ({ authCookie: "", twoFactorCookie: "", tagMaps: [], pictureFolders: [], autoAddWorlds: false, loadError: null }),
+  settingsGet: async () => ({ hasAuthCookie: false, hasTwoFactorCookie: false, cookieRevision: 0, tagMaps: [], pictureFolders: [], autoAddWorlds: false, loadError: null }),
   settingsSet: vi.fn(), worldsImport: vi.fn(),
   vrcxStatus: vi.fn(), vrcxPreview: vi.fn(), vrcxImport: vi.fn(), vrcxClear: vi.fn(),
 }));

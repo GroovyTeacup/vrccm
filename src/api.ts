@@ -135,15 +135,16 @@ export function settingsGet(): Promise<Settings> {
   return invoke("settings_get");
 }
 
+export type CookieUpdate = { authCookie?: string; twoFactorCookie?: string };
+
 export function settingsSet(
-  authCookie: string,
-  twoFactorCookie: string,
   tagMaps: TagMap[],
   pictureFolders: string[],
   autoAddWorlds: boolean,
+  cookies?: CookieUpdate,
 ): Promise<Settings> {
   return invoke("settings_set", {
-    update: { authCookie, twoFactorCookie, tagMaps, pictureFolders, autoAddWorlds },
+    update: { tagMaps, pictureFolders, autoAddWorlds, ...cookies },
   });
 }
 

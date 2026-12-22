@@ -352,7 +352,7 @@ routes! { self, args;
     "tags_list" => { decode::<NoArgs>(args)?; encode(db::list_user_tags(&self.connection)?) },
     "settings_get" ["synthetic settings"] => {
         decode::<NoArgs>(args)?;
-        encode(crate::commands::SettingsDto { auth_cookie: String::new(), two_factor_cookie: String::new(),
+        encode(crate::commands::SettingsDto { has_auth_cookie: false, has_two_factor_cookie: false, cookie_revision: 0,
             picture_folders: vec![], tag_maps: vec![], auto_add_worlds: false, load_error: None })
     },
     "own_user_id" ["signed out"] => { decode::<NoArgs>(args)?; encode("") },

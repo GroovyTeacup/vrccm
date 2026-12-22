@@ -146,6 +146,9 @@ pub fn run() {
             };
             let client = api::VrchatClient::new()?;
             let scope = app.asset_protocol_scope();
+            // A picture folder may overlap app data. Explicit denies take precedence.
+            scope.forbid_file(&config_path)?;
+            scope.forbid_file(settings::temporary_path(&config_path))?;
             // Tiles are served to the webview through the same asset protocol as
             // the originals, so their folder has to be in the scope too.
             if let Err(error) = scope.allow_directory(&picture_thumbs_dir, true) {

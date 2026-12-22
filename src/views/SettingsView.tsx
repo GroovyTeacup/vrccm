@@ -1,8 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 
 import { pageScrollKey } from "../keyboardScroll";
 
-import { settingsGet, settingsSet, settingsTest } from "../api";
+import { settingsGet, settingsSet, settingsTest, type CookieUpdate } from "../api";
 import { ImportDialog } from "../components/ImportDialog";
 import { AccountPanel } from "../components/AccountPanel";
 import { VrcxPanel } from "../components/VrcxPanel";
@@ -12,14 +12,15 @@ import type { Navigation } from "../useNavigation";
 import { resetOwnUserId } from "../useOwnUserId";
 import type { Settings, TagMap } from "../types";
 
-type Cookies = Pick<Settings, "authCookie" | "twoFactorCookie">;
+type CookieStatus = Pick<Settings, "hasAuthCookie" | "hasTwoFactorCookie" | "cookieRevision">;
 
-function cookiesOf({ authCookie, twoFactorCookie }: Cookies): Cookies {
-  return { authCookie, twoFactorCookie };
+function cookiesOf({ hasAuthCookie, hasTwoFactorCookie, cookieRevision }: CookieStatus): CookieStatus {
+  return { hasAuthCookie, hasTwoFactorCookie, cookieRevision };
 }
 
-function changed(previous: Cookies, next: Cookies) {
-  return previous.authCookie !== next.authCookie || previous.twoFactorCookie !== next.twoFactorCookie;
+function changed(previous: CookieStatus, next: CookieStatus) {
+  return previous.cookieRevision !== next.cookieRevision ||
+    previous.hasAuthCookie !== next.hasAuthCookie || previous.hasTwoFactorCookie !== next.hasTwoFactorCookie;
 }
 
 type MapRow = TagMap & { key: number };
@@ -48,8 +49,8 @@ export function SettingsView({
   onWorldsChanged?: () => void;
 }) {
   const panelRef = useRef<HTMLElement>(null);
-  const [saved, setSaved] = useState<Cookies | null>(null);
-  const [draft, setDraft] = useState<Partial<Cookies>>({});
+  const [saved, setSaved] = useState<CookieStatus | null>(null);
+  const [draft, setDraft] = useState<CookieUpdate>({});
   const [authBusy, setAuthBusy] = useState(false);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [refreshFailed, setRefreshFailed] = useState(false);
@@ -135,34 +136,27 @@ export function SettingsView({
     return tagMaps.map(({ authorTag, userTag }) => ({ authorTag, userTag }));
   }
 
-  async function persistSettings() {
+  async function persistSettings(cookies?: CookieUpdate) {
     if (!saved || authBusy || refreshFailed) {
       throw new Error("Wait for the account settings to refresh before saving.");
     }
-    // Another account check can retire a rejected cookie while this view is
-    // hidden. Only send fields the user actually edited over the latest pair.
-    const previous = await settingsGet();
-    const settings = await settingsSet(
-      draft.authCookie ?? previous.authCookie,
-      draft.twoFactorCookie ?? previous.twoFactorCookie,
-      mapsToSave(), pictureFolders, autoAddWorlds,
-    );
+    const settings = await settingsSet(mapsToSave(), pictureFolders, autoAddWorlds, cookies);
     setSaved(cookiesOf(settings));
-    setDraft({});
+    if (cookies) setDraft({});
     setTagMaps((settings.tagMaps ?? []).map(rowFrom));
     setPictureFolders(settings.pictureFolders ?? []);
     setAutoAddWorlds(settings.autoAddWorlds ?? false);
     setLoadError(settings.loadError);
-    if (changed(previous, settings) || changed(saved, settings)) {
+    if (changed(saved, settings)) {
       resetOwnUserId();
       setAccountRevision((value) => value + 1);
     }
   }
 
-  async function save() {
+  async function save(cookies?: CookieUpdate) {
     setBusy(true);
     try {
-      await persistSettings();
+      await persistSettings(cookies);
       setStatus("Saved.");
     } catch (reason) {
       setStatus(reason instanceof Error ? reason.message : String(reason));
@@ -185,7 +179,6 @@ export function SettingsView({
         return true;
       }
     } catch {
-      // Never let an unrelated settings save replay credentials after logout.
       setRefreshFailed(true);
     }
     return false;
@@ -213,8 +206,8 @@ export function SettingsView({
   }
 
   function onSessionExpired() {
-    if (saved?.authCookie) {
-      setSaved({ ...saved, authCookie: "" });
+    if (saved?.hasAuthCookie) {
+      setSaved({ ...saved, hasAuthCookie: false });
       resetOwnUserId();
     }
   }
@@ -265,31 +258,48 @@ export function SettingsView({
       >
         <summary>Advanced: paste a cookie instead</summary>
         <p className="hint">
-          Only needed if signing in with a username and password is not possible or desirable.
+          Saved values are hidden. Leave a field blank to keep its value, or select Clear to remove it.
+          Use Save cookies to apply changes.
         </p>
-        <label>
-          Auth cookie
-          <textarea
-            value={draft.authCookie ?? saved?.authCookie ?? ""}
-            disabled={saveDisabled}
-            spellCheck={false}
-            autoComplete="off"
-            rows={4}
-            onChange={(event) => setDraft({ ...draft, authCookie: event.target.value })}
-          />
-        </label>
-        <label>
-          twoFactorAuth cookie
-          <textarea
-            value={draft.twoFactorCookie ?? saved?.twoFactorCookie ?? ""}
-            disabled={saveDisabled}
-            spellCheck={false}
-            autoComplete="off"
-            rows={3}
-            onChange={(event) => setDraft({ ...draft, twoFactorCookie: event.target.value })}
-          />
-        </label>
-        <button type="button" className="secondary" disabled={saveDisabled} onClick={() => void save()}>
+        {([
+          ["authCookie", "Auth cookie", saved?.hasAuthCookie, 4],
+          ["twoFactorCookie", "twoFactorAuth cookie", saved?.hasTwoFactorCookie, 3],
+        ] as const).map(([key, label, present, rows]) => (
+          <Fragment key={key}>
+            <label>
+              {label}
+              <textarea
+                value={draft[key] ?? ""}
+                placeholder={present ? "Saved" : "Not set"}
+                disabled={saveDisabled || draft[key] === ""}
+                spellCheck={false}
+                autoComplete="off"
+                rows={rows}
+                onChange={(event) => setDraft({ ...draft, [key]: event.target.value || undefined })}
+              />
+            </label>
+            {present && (
+              <label className="toggle-row">
+                <input
+                  type="checkbox"
+                  checked={draft[key] === ""}
+                  disabled={saveDisabled}
+                  onChange={(event) => setDraft({ ...draft, [key]: event.target.checked ? "" : undefined })}
+                />
+                Clear {label}
+              </label>
+            )}
+          </Fragment>
+        ))}
+        <button
+          type="button"
+          className="secondary"
+          disabled={saveDisabled || !Object.values(draft).some((value) => value === "" || value?.trim())}
+          onClick={() => void save({
+            authCookie: draft.authCookie === "" ? "" : draft.authCookie?.trim() || undefined,
+            twoFactorCookie: draft.twoFactorCookie === "" ? "" : draft.twoFactorCookie?.trim() || undefined,
+          })}
+        >
           Save cookies
         </button>
       </details>
@@ -388,7 +398,7 @@ export function SettingsView({
       </div>
 
       <h2>Test the connection</h2>
-      <p className="hint">Fetches one world and does not add it to the library.</p>
+      <p className="hint">Uses the saved connection to fetch one world without adding it to the library.</p>
       <label>
         World id or link
         <input value={worldId} onChange={(event) => setWorldId(event.target.value)} />
