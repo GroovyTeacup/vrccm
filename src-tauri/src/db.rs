@@ -72,6 +72,8 @@ pub struct RecentVisit {
     pub last_at: String,
     pub count: i64,
     pub in_library: bool,
+    pub thumbnail_path: Option<String>,
+    pub thumbnail_image_url: Option<String>,
     /// Total time spent, from the visits whose length is known.
     pub total_ms: i64,
 }
@@ -157,16 +159,31 @@ pub fn init(connection: &Connection) -> Result<(), String> {
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(|error| error.to_string())?;
     if version == 0 {
-        connection
+        let transaction = connection
+            .unchecked_transaction()
+            .map_err(|error| error.to_string())?;
+        transaction
             .execute_batch(SCHEMA)
             .map_err(|error| error.to_string())?;
         // Stamp the latest version: `schema.sql` already contains every later
         // column, so a lower stamp replays migrations against columns that
         // exist and fails on the first non-idempotent `ALTER TABLE ... ADD`.
-        connection
+        transaction
             .pragma_update(None, "user_version", 18_i64)
             .map_err(|error| error.to_string())?;
-    } else if version < 2 {
+        transaction.commit().map_err(|error| error.to_string())?;
+        return Ok(());
+    }
+    if version >= 18 {
+        return Ok(());
+    }
+    // One transaction for the chain: a failed or interrupted upgrade must not
+    // leave half-created tables with the old version stamp.
+    let migration = connection
+        .unchecked_transaction()
+        .map_err(|error| error.to_string())?;
+    let connection: &Connection = &migration;
+    if version < 2 {
         connection
             .execute_batch(
                 "CREATE TABLE IF NOT EXISTS saved_filters (
@@ -603,6 +620,7 @@ pub fn init(connection: &Connection) -> Result<(), String> {
             .pragma_update(None, "user_version", 18_i64)
             .map_err(|error| error.to_string())?;
     }
+    migration.commit().map_err(|error| error.to_string())?;
     Ok(())
 }
 
@@ -706,6 +724,32 @@ pub fn save_mapped(
     Ok(())
 }
 
+/// None for a visit outside the library, an empty path for a saved world without a tile.
+pub fn world_thumbnail_path(connection: &Connection, id: &str) -> Result<Option<String>, String> {
+    connection
+        .query_row(
+            "SELECT COALESCE(thumbnail_path, '') FROM worlds WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())
+}
+
+pub fn set_world_thumbnail_path(
+    connection: &Connection,
+    id: &str,
+    path: &str,
+) -> Result<(), String> {
+    connection
+        .execute(
+            "UPDATE worlds SET thumbnail_path = ?2 WHERE id = ?1",
+            params![id, path],
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 pub fn set_fetch_error(connection: &Connection, id: &str, message: &str) -> Result<(), String> {
     connection
         .execute(
@@ -739,6 +783,7 @@ pub fn replace_api_tags(connection: &Connection, id: &str, tags: &[String]) -> R
             )
             .map_err(|error| error.to_string())?;
     }
+    prune_orphan_tags(&transaction)?;
     transaction.commit().map_err(|error| error.to_string())?;
     Ok(())
 }
@@ -762,7 +807,11 @@ fn normalize_tags(tags: &[String]) -> Vec<String> {
 
 /// Replace a world's user tags without opening a transaction, so a caller that
 /// already holds one can batch several worlds.
-fn write_user_tags(connection: &Connection, id: &str, tags: &[String]) -> Result<(), String> {
+pub(crate) fn write_user_tags(
+    connection: &Connection,
+    id: &str,
+    tags: &[String],
+) -> Result<(), String> {
     let unique = normalize_tags(tags);
     connection
         .execute(
@@ -787,6 +836,7 @@ pub fn set_user_tags(connection: &Connection, id: &str, tags: &[String]) -> Resu
         .unchecked_transaction()
         .map_err(|error| error.to_string())?;
     write_user_tags(&transaction, id, tags)?;
+    prune_orphan_tags(&transaction)?;
     transaction.commit().map_err(|error| error.to_string())?;
     Ok(())
 }
@@ -857,6 +907,7 @@ pub fn set_user_tags_many(
         write_user_tags(&transaction, id, &next)?;
         changed += 1;
     }
+    prune_orphan_tags(&transaction)?;
     transaction.commit().map_err(|error| error.to_string())?;
     Ok(changed)
 }
@@ -1142,9 +1193,14 @@ pub fn set_favorite(connection: &Connection, id: &str, favorited: bool) -> Resul
 }
 
 pub fn delete_world(connection: &Connection, id: &str) -> Result<(), String> {
-    connection
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(|error| error.to_string())?;
+    transaction
         .execute("DELETE FROM worlds WHERE id = ?1", params![id])
         .map_err(|error| error.to_string())?;
+    prune_orphan_tags(&transaction)?;
+    transaction.commit().map_err(|error| error.to_string())?;
     Ok(())
 }
 
@@ -1160,6 +1216,7 @@ pub fn delete_worlds(connection: &Connection, ids: &[String]) -> Result<usize, S
             .execute("DELETE FROM worlds WHERE id = ?1", params![id])
             .map_err(|error| error.to_string())?;
     }
+    prune_orphan_tags(&transaction)?;
     transaction.commit().map_err(|error| error.to_string())?;
     Ok(deleted)
 }
@@ -2021,24 +2078,34 @@ pub fn refresh_visit_counts(connection: &Connection) -> Result<(), String> {
 
 /// Recently entered worlds, most recent first, whether or not they are in the
 /// library. `in_library` lets the caller offer an add action.
-pub fn recent_visits(connection: &Connection, limit: usize) -> Result<Vec<RecentVisit>, String> {
+pub fn recent_visits(
+    connection: &Connection,
+    limit: Option<usize>,
+) -> Result<Vec<RecentVisit>, String> {
+    // None requests all history. Only SQLite needs the negative LIMIT sentinel.
+    let limit = limit.map_or(-1, |n| n.clamp(1, 200) as i64);
     let mut statement = connection
         .prepare(
             "SELECT v.world_id,
-                    COALESCE(NULLIF(w.name, ''), NULLIF(v.world_name, ''), v.world_id),
+                    COALESCE(NULLIF(w.name, ''),
+                             (SELECT named.world_name FROM world_visits named
+                              WHERE named.world_id = v.world_id AND named.world_name <> ''
+                              ORDER BY named.entered_at DESC LIMIT 1),
+                             v.world_id),
                     MAX(v.entered_at),
                     COUNT(*),
                     w.id IS NOT NULL,
-                    COALESCE(SUM(v.duration_ms), 0)
+                    COALESCE(SUM(v.duration_ms), 0),
+                    w.thumbnail_path, w.thumbnail_image_url
              FROM world_visits v
              LEFT JOIN worlds w ON w.id = v.world_id
              GROUP BY v.world_id
-             ORDER BY MAX(v.entered_at) DESC
+             ORDER BY MAX(v.entered_at) DESC, v.world_id
              LIMIT ?1",
         )
         .map_err(|error| error.to_string())?;
     let rows = statement
-        .query_map(params![limit as i64], |row| {
+        .query_map(params![limit], |row| {
             Ok(RecentVisit {
                 world_id: row.get(0)?,
                 world_name: row.get(1)?,
@@ -2046,6 +2113,8 @@ pub fn recent_visits(connection: &Connection, limit: usize) -> Result<Vec<Recent
                 count: row.get(3)?,
                 in_library: row.get::<_, i64>(4)? != 0,
                 total_ms: row.get(5)?,
+                thumbnail_path: row.get(6)?,
+                thumbnail_image_url: row.get(7)?,
             })
         })
         .map_err(|error| error.to_string())?;
@@ -3330,7 +3399,7 @@ mod tests {
         // ...but the visit is still counted.
         assert_eq!(visit_stats(&connection, drifter).unwrap().count, 1);
 
-        let recent = recent_visits(&connection, 10).unwrap();
+        let recent = recent_visits(&connection, Some(10)).unwrap();
         assert_eq!(recent.len(), 1);
         assert_eq!(recent[0].world_id, drifter);
         assert_eq!(recent[0].world_name, "Somewhere Else");
@@ -3363,9 +3432,55 @@ mod tests {
         // The library entry is gone; where the user actually went is not.
         assert!(load_world(&connection, SAMPLE_WORLD_ID).unwrap().is_none());
         assert_eq!(visit_stats(&connection, SAMPLE_WORLD_ID).unwrap().count, 2);
-        let recent = recent_visits(&connection, 10).unwrap();
+        let recent = recent_visits(&connection, Some(10)).unwrap();
         assert_eq!(recent[0].count, 2);
         assert!(!recent[0].in_library);
+    }
+
+    #[test]
+    fn recent_visits_uses_latest_known_name_without_changing_last_entry() {
+        let connection = open_memory().unwrap();
+        let id = "wrld_aaaaaaaa-0000-0000-0000-000000000000";
+        note_visit(&connection, id, "Old", "", "2026-11-01T08:00:00").unwrap();
+        note_visit(&connection, id, "Garden", "", "2026-11-02T08:00:00").unwrap();
+        note_visit(&connection, id, "", "", "2026-11-03T08:00:00").unwrap();
+        let rows = recent_visits(&connection, Some(10)).unwrap();
+        assert_eq!(rows[0].world_name, "Garden");
+        assert_eq!(rows[0].last_at, "2026-11-03T08:00:00");
+        assert_eq!(rows[0].count, 3);
+    }
+
+    #[test]
+    fn recent_visits_can_include_all_worlds_and_saved_thumbnails() {
+        let connection = open_memory().unwrap();
+        for i in 0..201 {
+            let id = format!("wrld_{i:08}-0000-0000-0000-000000000000");
+            note_visit(&connection, &id, "Logged", "", "2026-11-01T08:00:00").unwrap();
+        }
+        let id = "wrld_00000000-0000-0000-0000-000000000000";
+        ensure_stub(&connection, id, "Saved", "2026-11-02T00:00:00").unwrap();
+        connection
+            .execute(
+                "UPDATE worlds SET thumbnail_path = 'cached.png',
+                                 thumbnail_image_url = 'https://example.invalid/image.png' WHERE id = ?1",
+                [id],
+            )
+            .unwrap();
+        let rows = recent_visits(&connection, None).unwrap();
+        assert_eq!(rows.len(), 201);
+        assert_eq!(rows[0].world_name, "Saved");
+        assert_eq!(rows[0].thumbnail_path.as_deref(), Some("cached.png"));
+        assert!(rows[0].in_library);
+        assert!(!rows[200].in_library);
+        assert_eq!(
+            rows[0].thumbnail_image_url.as_deref(),
+            Some("https://example.invalid/image.png")
+        );
+        assert_eq!(rows[200].thumbnail_path, None);
+        assert_eq!(rows[200].thumbnail_image_url, None);
+        assert_eq!(recent_visits(&connection, Some(20)).unwrap().len(), 20);
+        assert_eq!(recent_visits(&connection, Some(0)).unwrap().len(), 1);
+        assert_eq!(recent_visits(&connection, Some(201)).unwrap().len(), 200);
     }
 
     #[test]
@@ -3377,7 +3492,7 @@ mod tests {
         note_visit(&connection, b, "Newer", "", "2026-11-02T08:00:00").unwrap();
         note_visit(&connection, a, "Older", "", "2026-11-03T08:00:00").unwrap();
 
-        let recent = recent_visits(&connection, 10).unwrap();
+        let recent = recent_visits(&connection, Some(10)).unwrap();
         assert_eq!(recent.len(), 2);
         assert_eq!(recent[0].world_id, a);
         assert_eq!(recent[0].count, 2);
@@ -3710,10 +3825,7 @@ mod tests {
         nameless.id = "wrld_dddddddd-0000-4000-8000-000000000004".into();
         nameless.name = String::new();
         save_mapped(&connection, &nameless, None, "2026-11-26T05:00:00Z").unwrap();
-        assert_eq!(
-            sorted_names(&connection, "name"),
-            vec!["Alpha", "Beta", ""]
-        );
+        assert_eq!(sorted_names(&connection, "name"), vec!["Alpha", "Beta", ""]);
         assert_eq!(
             sorted_names(&connection, "-name"),
             vec!["Beta", "Alpha", ""]
@@ -3789,7 +3901,14 @@ mod tests {
         unvisited.id = "wrld_bbbbbbbb-0000-4000-8000-000000000002".into();
         unvisited.name = "Unvisited".into();
         save_mapped(&connection, &unvisited, None, "2026-11-26T02:00:00Z").unwrap();
-        note_visit(&connection, &visited.id, "Visited", "a:1", "2026-11-27T10:00:00").unwrap();
+        note_visit(
+            &connection,
+            &visited.id,
+            "Visited",
+            "a:1",
+            "2026-11-27T10:00:00",
+        )
+        .unwrap();
         set_user_tags(&connection, &visited.id, &["chill".into()]).unwrap();
 
         // Excluding "unvisited" keeps only the worlds with a visit row.
@@ -3850,9 +3969,29 @@ mod tests {
 
         // The measured world has a visit with a known length; the other has a
         // visit whose length is unknown, so it sums to zero.
-        note_visit(&connection, &measured.id, "Measured", "a:1", "2026-11-27T10:00:00").unwrap();
-        note_leave(&connection, &measured.id, "2026-11-27T10:00:00", 45 * 60 * 1000).unwrap();
-        note_visit(&connection, &untimed.id, "Untimed", "a:2", "2026-11-27T12:00:00").unwrap();
+        note_visit(
+            &connection,
+            &measured.id,
+            "Measured",
+            "a:1",
+            "2026-11-27T10:00:00",
+        )
+        .unwrap();
+        note_leave(
+            &connection,
+            &measured.id,
+            "2026-11-27T10:00:00",
+            45 * 60 * 1000,
+        )
+        .unwrap();
+        note_visit(
+            &connection,
+            &untimed.id,
+            "Untimed",
+            "a:2",
+            "2026-11-27T12:00:00",
+        )
+        .unwrap();
 
         assert_eq!(
             sorted_names(&connection, "timespent"),
@@ -3921,5 +4060,79 @@ mod tests {
             vec!["standalonewindows".to_string(), "favorited".to_string()]
         );
         assert_eq!(listed[0].sort, "-name");
+    }
+
+    #[test]
+    fn a_failed_migration_rolls_back_its_partial_schema() {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        // A v13 table missing a column makes the v14 copy fail after it has
+        // already created the replacement table.
+        connection
+            .execute_batch(
+                "CREATE TABLE picture_thumbs (
+                    path TEXT PRIMARY KEY,
+                    file_size INTEGER NOT NULL,
+                    modified_at INTEGER NOT NULL,
+                    thumb_file TEXT,
+                    color INTEGER,
+                    created_at TEXT NOT NULL
+                );
+                PRAGMA user_version = 13;",
+            )
+            .unwrap();
+
+        assert!(init(&connection).is_err());
+
+        let version: i64 = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 13);
+        let leftover: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'picture_thumbs_new'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(leftover, 0);
+    }
+
+    #[test]
+    fn orphan_tags_are_pruned_when_their_last_link_goes() {
+        let connection = open_memory().unwrap();
+        let tag_names = || {
+            let mut statement = connection
+                .prepare("SELECT name FROM tags ORDER BY name COLLATE NOCASE")
+                .unwrap();
+            statement
+                .query_map([], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        ensure_stub(&connection, "wrld_a", "A", "2026-11-26T00:00:00Z").unwrap();
+        ensure_stub(&connection, "wrld_b", "B", "2026-11-26T00:00:00Z").unwrap();
+
+        set_user_tags(&connection, "wrld_a", &["Solo".into(), "Shared".into()]).unwrap();
+        set_user_tags(&connection, "wrld_b", &["Shared".into()]).unwrap();
+        set_user_tags(&connection, "wrld_a", &["Shared".into()]).unwrap();
+        assert_eq!(tag_names(), vec!["Shared".to_string()]);
+
+        replace_api_tags(&connection, "wrld_a", &["ApiTemp".into()]).unwrap();
+        replace_api_tags(&connection, "wrld_a", &[]).unwrap();
+        assert_eq!(tag_names(), vec!["Shared".to_string()]);
+
+        set_user_tags(&connection, "wrld_b", &["OnlyB".into()]).unwrap();
+        assert_eq!(tag_names(), vec!["OnlyB".to_string(), "Shared".to_string()]);
+        delete_world(&connection, "wrld_b").unwrap();
+        assert_eq!(tag_names(), vec!["Shared".to_string()]);
+
+        delete_world(&connection, "wrld_a").unwrap();
+        assert!(tag_names().is_empty());
+
+        ensure_stub(&connection, "wrld_c", "C", "2026-11-26T00:00:00Z").unwrap();
+        set_user_tags(&connection, "wrld_c", &["OnlyC".into()]).unwrap();
+        delete_worlds(&connection, &["wrld_c".into()]).unwrap();
+        assert!(tag_names().is_empty());
     }
 }

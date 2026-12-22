@@ -95,9 +95,12 @@ pub fn save(path: &Path, config: &Config) -> Result<(), String> {
     }
     let text = serde_json::to_string_pretty(config).map_err(|error| error.to_string())?;
     let temporary = path.with_extension("json.tmp");
-    std::fs::write(&temporary, text).map_err(|error| error.to_string())?;
-    std::fs::rename(&temporary, path).map_err(|error| error.to_string())?;
-    Ok(())
+    let result = std::fs::write(&temporary, text).and_then(|_| std::fs::rename(&temporary, path));
+    if result.is_err() {
+        // A failed replacement must not leave a second copy of the cookies.
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result.map_err(|error| error.to_string())
 }
 
 /// Accept either a raw cookie value or a `auth=...; twoFactorAuth=...` fragment.
@@ -129,6 +132,27 @@ pub fn normalize_cookies(auth_field: &str, two_field: &str) -> (String, String) 
         two = two_field.to_string();
     }
     (auth, two)
+}
+
+/// Merge cookies from a login or verify response. A response normally carries
+/// only one of them: login sets auth, verification sets twoFactorAuth. Empty
+/// fields mean "not sent" and leave the saved value alone.
+pub fn merge_cookies(
+    auth: &mut String,
+    two_factor: &mut String,
+    incoming_auth: &str,
+    incoming_two_factor: &str,
+) -> bool {
+    let mut changed = false;
+    if !incoming_auth.is_empty() && *auth != incoming_auth {
+        *auth = incoming_auth.to_string();
+        changed = true;
+    }
+    if !incoming_two_factor.is_empty() && *two_factor != incoming_two_factor {
+        *two_factor = incoming_two_factor.to_string();
+        changed = true;
+    }
+    changed
 }
 
 pub fn normalize_tag_maps(maps: Vec<TagMap>) -> Result<Vec<TagMap>, String> {
@@ -213,6 +237,23 @@ mod tests {
             normalize_cookies("auth=abc; twoFactorAuth=def", ""),
             ("abc".into(), "def".into())
         );
+    }
+
+    #[test]
+    fn merged_login_cookies_keep_the_half_a_response_did_not_send() {
+        let mut auth = "saved_auth".to_string();
+        let mut two = String::new();
+        assert!(merge_cookies(&mut auth, &mut two, "", "device"));
+        assert_eq!(auth, "saved_auth");
+        assert_eq!(two, "device");
+
+        assert!(merge_cookies(&mut auth, &mut two, "new_auth", ""));
+        assert_eq!(auth, "new_auth");
+        assert_eq!(two, "device");
+
+        assert!(!merge_cookies(&mut auth, &mut two, "", ""));
+        assert_eq!(auth, "new_auth");
+        assert_eq!(two, "device");
     }
 
     #[test]

@@ -153,9 +153,8 @@ pub fn status(connection: &Connection) -> Result<VrcxStatus, String> {
 
 /// Read the visits out of a VRCX database, without touching our own.
 ///
-/// Rows that cannot be used are dropped rather than guessed at: a missing world
-/// id, a non-`wrld_` id, or the `traveling` placeholder VRCX writes while
-/// changing instances.
+/// Drop missing or noncanonical world IDs and the `traveling` placeholder
+/// VRCX writes while changing instances.
 fn read_visits(path: &Path) -> Result<(Vec<Visit>, i64), String> {
     let connection = open_read_only(path)?;
     let total: i64 = connection
@@ -193,8 +192,8 @@ fn read_visits(path: &Path) -> Result<(Vec<Visit>, i64), String> {
 }
 
 fn convert(row: RawRow) -> Option<Visit> {
-    let world_id = row.world_id?.trim().to_string();
-    if !world_id.starts_with("wrld_") {
+    let world_id = row.world_id?;
+    if !crate::worlds::is_canonical_world_id(&world_id) {
         return None;
     }
     let location = row.location.unwrap_or_default();
@@ -459,10 +458,25 @@ pub fn import(connection: &Connection, path: Option<&str>) -> Result<VrcxReport,
 
 /// Remove everything an import brought in, leaving log-recorded visits alone.
 pub fn clear_imported(connection: &Connection) -> Result<i64, String> {
-    let removed = connection
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(|error| error.to_string())?;
+    // Before deletion the imported rows still identify the affected worlds.
+    // MAX returns NULL when no visits will remain.
+    transaction
+        .execute(
+            "UPDATE worlds SET last_visited_at = (
+                SELECT MAX(entered_at) FROM world_visits
+                WHERE world_id = worlds.id AND source <> 'vrcx'
+             ) WHERE id IN (SELECT world_id FROM world_visits WHERE source = 'vrcx')",
+            [],
+        )
+        .map_err(|error| error.to_string())?;
+    let removed = transaction
         .execute("DELETE FROM world_visits WHERE source = 'vrcx'", [])
         .map_err(|error| error.to_string())?;
-    crate::db::refresh_visit_counts(connection)?;
+    crate::db::refresh_visit_counts(&transaction)?;
+    transaction.commit().map_err(|error| error.to_string())?;
     Ok(removed as i64)
 }
 
@@ -480,6 +494,10 @@ pub fn imported_count(connection: &Connection) -> Result<i64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::worlds::SAMPLE_WORLD_ID as WORLD_A;
+
+    const WORLD_B: &str = "wrld_00000000-0000-4000-8000-00000000000b";
+    const WORLD_C: &str = "wrld_00000000-0000-4000-8000-00000000000c";
 
     #[test]
     fn utc_stamps_become_local_wall_clock() {
@@ -506,8 +524,8 @@ mod tests {
     fn unusable_rows_are_dropped() {
         let base = RawRow {
             created_at: "2026-11-29T02:08:27.000Z".into(),
-            location: Some("wrld_a:1~region(us)".into()),
-            world_id: Some("wrld_a".into()),
+            location: Some(format!("{WORLD_A}:1~region(us)")),
+            world_id: Some(WORLD_A.into()),
             world_name: Some("  A World  ".into()),
             time: Some(60000),
         };
@@ -519,7 +537,7 @@ mod tests {
         let traveling = RawRow {
             created_at: "2026-11-29T02:08:27.000Z".into(),
             location: Some("traveling".into()),
-            world_id: Some("wrld_a".into()),
+            world_id: Some(WORLD_A.into()),
             world_name: None,
             time: None,
         };
@@ -528,7 +546,7 @@ mod tests {
         // Not a world at all.
         let junk = RawRow {
             created_at: "2026-11-29T02:08:27.000Z".into(),
-            location: Some("wrld_a:1".into()),
+            location: Some(format!("{WORLD_A}:1")),
             world_id: Some(String::new()),
             world_name: None,
             time: None,
@@ -540,8 +558,8 @@ mod tests {
     fn an_open_session_has_no_duration() {
         let row = RawRow {
             created_at: "2026-11-29T02:08:27.000Z".into(),
-            location: Some("wrld_a:1".into()),
-            world_id: Some("wrld_a".into()),
+            location: Some(format!("{WORLD_A}:1")),
+            world_id: Some(WORLD_A.into()),
             world_name: Some("A".into()),
             time: Some(0),
         };
@@ -549,8 +567,15 @@ mod tests {
     }
 
     /// Build a throwaway VRCX-shaped database to import from.
-    fn fake_vrcx(path: &Path, rows: &[(&str, &str, &str, i64)]) {
-        let connection = Connection::open(path).unwrap();
+    fn fake_vrcx(label: &str, rows: &[(&str, &str, &str, i64)]) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "vrccm-vrcx-{label}-{}.sqlite3",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let connection = Connection::open(&path).unwrap();
         connection
             .execute_batch(
                 "CREATE TABLE gamelog_location (
@@ -568,24 +593,69 @@ mod tests {
                 )
                 .unwrap();
         }
+        path
+    }
+
+    #[test]
+    fn preview_and_import_require_an_exact_world_id() {
+        let at = "2026-11-01T10:00:00.000Z";
+        let source = fake_vrcx(
+            "ids",
+            &[
+                (at, "wrld_", "Prefix", 1000),
+                (at, "wrld_a", "Short", 1000),
+                (
+                    at,
+                    "wrld_00000000-0000-4000-8000-00000000000g",
+                    "Nonhex",
+                    1000,
+                ),
+                (
+                    at,
+                    "wrld_0000000-00000-4000-8000-000000000001",
+                    "Groups",
+                    1000,
+                ),
+                (at, &format!("{WORLD_A}:1"), "Instance", 1000),
+                (at, &format!("{WORLD_A}extra"), "Suffix", 1000),
+                (at, &format!(" {WORLD_A} "), "Padded", 1000),
+                (at, &WORLD_C.replace('c', "C"), "Uppercase", 1000),
+                (at, &format!("{WORLD_A}&attach=0"), "Query", 1000),
+                (at, &format!("{}é", &WORLD_A[..40]), "Unicode", 1000),
+                (
+                    at,
+                    &format!("https://vrchat.com/home/world/{WORLD_A}"),
+                    "Link",
+                    1000,
+                ),
+                (at, WORLD_B, "Valid", 60000),
+            ],
+        );
+        let connection = crate::db::open_memory().unwrap();
+        let path = Some(source.to_str().unwrap());
+        let preview = preview(&connection, path).unwrap();
+        let report = import(&connection, path).unwrap();
+        std::fs::remove_file(source).unwrap();
+
+        assert_eq!(preview.rows_total, 12);
+        assert_eq!((preview.rows_usable, preview.new_visits), (1, 1));
+        assert_eq!((report.rows_usable, report.inserted), (1, 1));
+        assert_eq!(imported_count(&connection).unwrap(), 1);
+        assert_eq!(
+            crate::db::visit_stats(&connection, WORLD_B)
+                .unwrap()
+                .total_ms,
+            60000
+        );
     }
 
     #[test]
     fn import_inserts_new_visits_and_is_repeatable() {
-        let folder = std::env::temp_dir().join(format!(
-            "vrccm-vrcx-test-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&folder).unwrap();
-        let source = folder.join("VRCX.sqlite3");
-        fake_vrcx(
-            &source,
+        let source = fake_vrcx(
+            "repeat",
             &[
-                ("2026-11-01T10:00:00.000Z", "wrld_a", "A World", 3_600_000),
-                ("2026-11-02T10:00:00.000Z", "wrld_b", "B World", 1_800_000),
+                ("2026-11-01T10:00:00.000Z", WORLD_A, "A World", 3_600_000),
+                ("2026-11-02T10:00:00.000Z", WORLD_B, "B World", 1_800_000),
                 ("2026-11-03T10:00:00.000Z", "traveling", "", 0),
             ],
         );
@@ -603,7 +673,7 @@ mod tests {
         assert_eq!(again.unchanged, 2);
         assert_eq!(imported_count(&connection).unwrap(), 2);
 
-        let stats = crate::db::visit_stats(&connection, "wrld_a").unwrap();
+        let stats = crate::db::visit_stats(&connection, WORLD_A).unwrap();
         assert_eq!(stats.count, 1);
         assert_eq!(stats.total_ms, 3_600_000);
         assert_eq!(stats.timed_count, 1);
@@ -611,32 +681,90 @@ mod tests {
         // Clearing removes only what the import added.
         assert_eq!(clear_imported(&connection).unwrap(), 2);
         assert_eq!(
-            crate::db::visit_stats(&connection, "wrld_a").unwrap().count,
+            crate::db::visit_stats(&connection, WORLD_A).unwrap().count,
             0
         );
-        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::remove_file(source).unwrap();
+    }
+
+    #[test]
+    fn clear_imported_restores_last_visits_and_visited_order() {
+        use crate::db;
+
+        let connection = db::open_memory().unwrap();
+        for id in [WORLD_A, WORLD_B, WORLD_C] {
+            db::ensure_stub(&connection, id, id, "2026-10-31T00:00:00").unwrap();
+        }
+        let b_log = "2026-11-01T10:00:00";
+        let c_log = "2026-11-02T10:00:00";
+        db::note_visit(&connection, WORLD_B, "B", &format!("{WORLD_B}:1"), b_log).unwrap();
+        db::note_visit(&connection, WORLD_C, "C", &format!("{WORLD_C}:1"), c_log).unwrap();
+
+        let a_import = "2026-11-05T10:00:00.000Z";
+        let b_import = "2026-11-04T10:00:00.000Z";
+        let source = fake_vrcx(
+            "undo",
+            &[
+                (a_import, WORLD_A, "A", 60_000),
+                (b_import, WORLD_B, "B", 90_000),
+            ],
+        );
+        let report = import(&connection, Some(source.to_str().unwrap()));
+        std::fs::remove_file(source).unwrap();
+        assert_eq!(report.unwrap().inserted, 2);
+
+        let query = db::SearchQuery {
+            sort: "visited".into(),
+            ..Default::default()
+        };
+        let visited = || {
+            db::search(&connection, &query)
+                .unwrap()
+                .into_iter()
+                .map(|w| (w.id, w.visit_count, w.last_visited_at))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            visited(),
+            [
+                (WORLD_A.into(), 1, local_stamp(a_import)),
+                (WORLD_B.into(), 2, local_stamp(b_import)),
+                (WORLD_C.into(), 1, Some(c_log.into())),
+            ]
+        );
+
+        assert_eq!(clear_imported(&connection).unwrap(), 2);
+        assert_eq!(
+            visited(),
+            [
+                (WORLD_C.into(), 1, Some(c_log.into())),
+                (WORLD_B.into(), 1, Some(b_log.into())),
+                (WORLD_A.into(), 0, None),
+            ]
+        );
+        let remaining = db::visit_stats(&connection, WORLD_B).unwrap();
+        assert_eq!(remaining.last_at.as_deref(), Some(b_log));
+        assert_eq!(remaining.timed_count, 0);
     }
 
     #[test]
     fn import_backfills_a_duration_the_log_did_not_know() {
-        let folder = std::env::temp_dir().join(format!(
-            "vrccm-vrcx-backfill-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&folder).unwrap();
-        let source = folder.join("VRCX.sqlite3");
-        fake_vrcx(
-            &source,
-            &[("2026-11-02T10:00:00.000Z", "wrld_a", "A World", 7_200_000)],
+        let source = fake_vrcx(
+            "backfill",
+            &[("2026-11-02T10:00:00.000Z", WORLD_A, "A World", 7_200_000)],
         );
 
         let connection = crate::db::open_memory().unwrap();
         // The same visit, already recorded from the log but with no length.
         let stamp = local_stamp("2026-11-02T10:00:00.000Z").unwrap();
-        crate::db::note_visit(&connection, "wrld_a", "A World", "wrld_a:1", &stamp).unwrap();
+        crate::db::note_visit(
+            &connection,
+            WORLD_A,
+            "A World",
+            &format!("{WORLD_A}:1"),
+            &stamp,
+        )
+        .unwrap();
 
         let preview = preview(&connection, Some(source.to_str().unwrap())).unwrap();
         assert_eq!(preview.new_visits, 0);
@@ -646,11 +774,11 @@ mod tests {
         assert_eq!(report.backfilled, 1);
         assert_eq!(report.inserted, 0);
         assert_eq!(
-            crate::db::visit_stats(&connection, "wrld_a")
+            crate::db::visit_stats(&connection, WORLD_A)
                 .unwrap()
                 .total_ms,
             7_200_000
         );
-        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::remove_file(source).unwrap();
     }
 }

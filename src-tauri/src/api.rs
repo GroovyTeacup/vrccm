@@ -1,4 +1,6 @@
-use std::path::Path;
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use reqwest::header::{COOKIE, SET_COOKIE};
@@ -115,6 +117,21 @@ const RATE_LIMIT_ATTEMPTS: u32 = 5;
 const TRANSIENT_ATTEMPTS: u32 = 3;
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(120);
 
+/// Whether a failed request may be attempted again for a network or 5xx error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RetryMode {
+    /// Idempotent reads and downloads may retry transient failures.
+    Transient,
+    /// Calls that may create a session, print or consume a code only retry 429s.
+    RateLimitOnly,
+}
+
+impl RetryMode {
+    fn retries_transient(self, attempt: u32) -> bool {
+        matches!(self, Self::Transient) && attempt < TRANSIENT_ATTEMPTS
+    }
+}
+
 pub fn user_agent() -> String {
     format!("VRCCM/{} {CONTACT}", env!("CARGO_PKG_VERSION"))
 }
@@ -158,7 +175,7 @@ impl VrchatClient {
                     request = request.header(COOKIE, header);
                 }
                 request
-            })
+            }, RetryMode::Transient)
             .await?;
         let text = ready.response.text().await.map_err(|error| {
             FetchError::Other(format!("Could not read the VRChat response: {error}"))
@@ -195,7 +212,7 @@ impl VrchatClient {
                     request = request.header(COOKIE, header);
                 }
                 request
-            })
+            }, RetryMode::Transient)
             .await?;
         ready.response.text().await.map_err(|error| {
             FetchError::Other(format!("Could not read the VRChat response: {error}"))
@@ -214,7 +231,7 @@ impl VrchatClient {
                     request = request.header(COOKIE, header);
                 }
                 request
-            })
+            }, RetryMode::Transient)
             .await?;
         let text = ready
             .response
@@ -239,18 +256,32 @@ impl VrchatClient {
 
     /// GET /api/1/auth/user with HTTP Basic credentials.
     ///
-    /// VRChat takes `base64(urlencode(username):urlencode(password))` and, on
-    /// success, sets the `auth` cookie once. Without a remembered
-    /// `twoFactorAuth` cookie it answers `requiresTwoFactorAuth` instead of a
-    /// user, and no `auth` cookie is issued until that is satisfied.
-    pub async fn login(&self, username: &str, password: &str) -> Result<LoginOutcome, FetchError> {
+    /// VRChat takes `base64(urlencode(username):urlencode(password))` and sets
+    /// the `auth` cookie. Without a remembered `twoFactorAuth` cookie it answers
+    /// `requiresTwoFactorAuth` instead of a user; the challenge is verified with
+    /// that auth cookie present.
+    pub async fn login(
+        &self,
+        username: &str,
+        password: &str,
+        two_factor_cookie: &str,
+    ) -> Result<LoginOutcome, FetchError> {
         let basic = basic_authorization(username, password);
+        let remembered = cookie_header(&Cookies {
+            auth: String::new(),
+            two_factor: two_factor_cookie.to_string(),
+        });
         let ready = self
             .execute(|http| {
-                http.get("https://api.vrchat.cloud/api/1/auth/user")
+                let mut request = http
+                    .get("https://api.vrchat.cloud/api/1/auth/user")
                     .header("Accept", "application/json")
-                    .header(reqwest::header::AUTHORIZATION, format!("Basic {basic}"))
-            })
+                    .header(reqwest::header::AUTHORIZATION, format!("Basic {basic}"));
+                if !remembered.is_empty() {
+                    request = request.header(COOKIE, remembered.as_str());
+                }
+                request
+            }, RetryMode::RateLimitOnly)
             .await
             .map_err(as_credentials)?;
         let cookies = set_cookies(ready.response.headers());
@@ -290,7 +321,7 @@ impl VrchatClient {
                     request = request.header(COOKIE, header);
                 }
                 request
-            })
+            }, RetryMode::RateLimitOnly)
             .await
             .map_err(as_bad_code)?;
         let cookies = set_cookies(ready.response.headers());
@@ -328,49 +359,57 @@ impl VrchatClient {
                     request = request.header(COOKIE, header);
                 }
                 request
-            })
+            }, RetryMode::Transient)
             .await?;
         let _ = ready.response;
         Ok(())
     }
 
-    pub async fn download_thumbnail(
+    pub(crate) async fn download_thumbnail(
         &self,
         url: &str,
         dest_dir: &Path,
         world_id: &str,
         cookies: &Cookies,
-    ) -> Result<std::path::PathBuf, FetchError> {
+    ) -> Result<PendingThumbnail, FetchError> {
+        if !worlds::is_canonical_world_id(world_id) {
+            return Err(FetchError::Other("Invalid thumbnail world ID.".into()));
+        }
         if !host_allowed(url) {
             return Err(FetchError::Other("thumbnail host is not allowed".into()));
         }
+        let header = if host_accepts_cookie(url) {
+            cookie_header(cookies)
+        } else {
+            String::new()
+        };
         let ready = self
             .execute(|http| {
                 let mut request = http.get(url);
-                let header = cookie_header(cookies);
                 if !header.is_empty() {
-                    request = request.header(COOKIE, header);
+                    request = request.header(COOKIE, header.as_str());
                 }
                 request
-            })
+            }, RetryMode::Transient)
             .await?;
-        let bytes = ready.response.bytes().await.map_err(|error| {
-            FetchError::Other(format!("thumbnail download failed: {error}"))
-        })?;
-        if bytes.len() > THUMBNAIL_LIMIT {
-            return Err(FetchError::Other("thumbnail too large".into()));
-        }
-        let extension = sniff_ext(&bytes);
-        std::fs::create_dir_all(dest_dir)
-            .map_err(|error| FetchError::Other(error.to_string()))?;
-        let path = dest_dir.join(format!("{world_id}.{extension}"));
-        std::fs::write(&path, &bytes).map_err(|error| FetchError::Other(error.to_string()))?;
-        for other in ["jpg", "png", "webp", "bin"] {
-            if other != extension {
-                let _ = std::fs::remove_file(dest_dir.join(format!("{world_id}.{other}")));
+        let mut response = ready.response;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|error| FetchError::Other(format!("thumbnail download failed: {error}")))?
+        {
+            if chunk.len() > THUMBNAIL_LIMIT - bytes.len() {
+                return Err(FetchError::Other("thumbnail too large".into()));
             }
+            bytes.extend_from_slice(&chunk);
         }
-        Ok(path)
+        let dir = dest_dir.to_owned();
+        let id = world_id.to_owned();
+        tokio::task::spawn_blocking(move || stage_thumbnail(&dir, &id, &bytes))
+            .await
+            .map_err(|error| FetchError::Other(error.to_string()))?
+            .map_err(FetchError::Other)
     }
 
     /// POST /api/1/prints — upload a screenshot to the VRChat gallery.
@@ -424,7 +463,7 @@ impl VrchatClient {
                     request = request.header(COOKIE, header);
                 }
                 request
-            })
+            }, RetryMode::RateLimitOnly)
             .await?;
 
         let text = ready
@@ -441,7 +480,11 @@ impl VrchatClient {
             .to_string())
     }
 
-    async fn execute<'a, F>(&'a self, build: F) -> Result<ReadyResponse<'a>, FetchError>
+    async fn execute<'a, F>(
+        &'a self,
+        build: F,
+        retry: RetryMode,
+    ) -> Result<ReadyResponse<'a>, FetchError>
     where
         F: Fn(&reqwest::Client) -> reqwest::RequestBuilder,
     {
@@ -453,7 +496,7 @@ impl VrchatClient {
             let sent = build(&self.http).send().await;
             let response = match sent {
                 Ok(response) => response,
-                Err(_) if attempt < TRANSIENT_ATTEMPTS => {
+                Err(_) if retry.retries_transient(attempt) => {
                     tokio::time::sleep(transient_delay(attempt)).await;
                     continue;
                 }
@@ -476,7 +519,7 @@ impl VrchatClient {
                 continue;
             }
             if let Some(error) = error_from_status(status) {
-                if error.retryable() && attempt < TRANSIENT_ATTEMPTS {
+                if error.retryable() && retry.retries_transient(attempt) {
                     tokio::time::sleep(transient_delay(attempt)).await;
                     continue;
                 }
@@ -674,6 +717,12 @@ fn host_is_allowed(url: &Url) -> bool {
             .is_some_and(|host| ALLOWED_HOSTS.contains(&host))
 }
 
+fn host_accepts_cookie(url: &str) -> bool {
+    Url::parse(url)
+        .map(|parsed| parsed.scheme() == "https" && parsed.host_str() == Some("api.vrchat.cloud"))
+        .unwrap_or(false)
+}
+
 pub fn cookie_header(cookies: &Cookies) -> String {
     let mut parts = Vec::new();
     if !cookies.auth.is_empty() {
@@ -745,22 +794,178 @@ pub fn error_from_status(status: u16) -> Option<FetchError> {
     }
 }
 
+/// Only the caller holding the library lock can publish and retire extensions.
+pub(crate) struct PendingThumbnail {
+    temporary: PathBuf,
+    path: PathBuf,
+    published: bool,
+}
 
-fn sniff_ext(bytes: &[u8]) -> &'static str {
-    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
-        "png"
+fn validate_thumbnail(bytes: &[u8]) -> Result<&'static str, String> {
+    let extension = thumbnail_envelope(Cursor::new(bytes))
+        .ok_or_else(|| "thumbnail was not a complete image".to_string())?;
+    let mut reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|error| error.to_string())?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits);
+    reader.decode().map_err(|error| error.to_string())?;
+    Ok(extension)
+}
+
+pub(crate) fn stage_thumbnail(
+    dest_dir: &Path,
+    world_id: &str,
+    bytes: &[u8],
+) -> Result<PendingThumbnail, String> {
+    if !worlds::is_canonical_world_id(world_id) {
+        return Err("Invalid thumbnail world ID.".into());
+    }
+    let extension = validate_thumbnail(bytes)?;
+    std::fs::create_dir_all(dest_dir).map_err(|error| error.to_string())?;
+    let path = dest_dir.join(format!("{world_id}.{extension}"));
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let (temporary, mut file) = loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let temporary = dest_dir.join(format!(".thumb-{}-{n}.tmp", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+        {
+            Ok(file) => break (temporary, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.to_string()),
+        }
+    };
+    let pending = PendingThumbnail {
+        temporary,
+        path,
+        published: false,
+    };
+    let written = file.write_all(bytes);
+    drop(file);
+    written.map_err(|error| error.to_string())?;
+    Ok(pending)
+}
+
+impl PendingThumbnail {
+    pub(crate) fn publish(mut self, dir: &Path, world_id: &str) -> Result<PathBuf, String> {
+        if !worlds::is_canonical_world_id(world_id)
+            || self.path.parent() != Some(dir)
+            || self.path.file_stem().and_then(|stem| stem.to_str()) != Some(world_id)
+        {
+            return Err("Thumbnail does not belong to this world.".into());
+        }
+        // A sharing violation or missing source is not permission to unlink the old file.
+        std::fs::rename(&self.temporary, &self.path).map_err(|error| error.to_string())?;
+        self.published = true;
+        Ok(self.path.clone())
+    }
+}
+
+impl Drop for PendingThumbnail {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = std::fs::remove_file(&self.temporary);
+        }
+    }
+}
+
+fn sniff_ext(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 8 && bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        Some("png")
     } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        "jpg"
+        Some("jpg")
     } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        "webp"
+        Some("webp")
     } else {
-        "bin"
+        None
+    }
+}
+
+// Some decoders tolerate early EOF. Check the container boundaries too; this
+// is also the cheap hit path for files left by earlier versions of the cache.
+fn thumbnail_envelope(mut file: impl Read + Seek) -> Option<&'static str> {
+    let mut head = [0; 12];
+    file.read_exact(&mut head).ok()?;
+    let extension = sniff_ext(&head)?;
+    let len = file.seek(SeekFrom::End(0)).ok()?;
+    if !(24..=THUMBNAIL_LIMIT as u64).contains(&len) {
+        return None;
+    }
+    if extension == "webp" {
+        let size = u32::from_le_bytes(head[4..8].try_into().ok()?);
+        return (u64::from(size) + 8 == len).then_some(extension);
+    }
+    let mut tail = [0; 12];
+    file.seek(SeekFrom::End(-12)).ok()?;
+    file.read_exact(&mut tail).ok()?;
+    match extension {
+        "jpg" if tail.ends_with(&[0xff, 0xd9]) => Some(extension),
+        "png" if &tail == b"\0\0\0\0IEND\xaeB`\x82" => Some(extension),
+        _ => None,
+    }
+}
+
+pub(crate) fn thumbnail_extension(path: &Path) -> Option<&'static str> {
+    thumbnail_envelope(std::fs::File::open(path).ok()?)
+}
+
+// An alternate file from an interrupted switch may predate download validation.
+// Only decode when adopting it as the library copy, not on ordinary cache hits.
+pub(crate) fn validated_thumbnail_extension(path: &Path) -> Option<&'static str> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(THUMBNAIL_LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    validate_thumbnail(&bytes).ok()
+}
+
+#[cfg(test)]
+pub(crate) mod thumbnail_fixture {
+    use std::path::PathBuf;
+
+    pub struct Scratch(pub PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    pub fn scratch(label: &str) -> Scratch {
+        let dir = std::env::temp_dir().join(format!(
+            "vrccm-thumb-cache-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        Scratch(dir)
+    }
+
+    pub fn image_bytes(format: image::ImageFormat, width: u32) -> Vec<u8> {
+        let image = image::RgbImage::from_pixel(width, 2, image::Rgb([20, 90, 160]));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut bytes, format).unwrap();
+        bytes.into_inner()
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::thumbnail_fixture::{image_bytes, scratch};
     use super::*;
+    use image::ImageFormat::{Jpeg, Png, WebP};
+    use worlds::SAMPLE_WORLD_ID as ID;
 
     #[test]
     fn basic_authorization_encodes_each_half_before_joining() {
@@ -868,6 +1073,11 @@ mod tests {
             two_factor: String::new(),
         });
         assert_eq!(empty, "");
+        let only_device = cookie_header(&Cookies {
+            auth: String::new(),
+            two_factor: "def".into(),
+        });
+        assert_eq!(only_device, "twoFactorAuth=def");
     }
 
     #[test]
@@ -883,6 +1093,29 @@ mod tests {
         assert!(!host_allowed("https://evil.example/thumb.png"));
         assert!(!host_allowed("http://api.vrchat.cloud/thumb.png"));
         assert!(!host_allowed("not a url"));
+    }
+
+    #[test]
+    fn thumbnail_cookies_stay_on_the_api_host() {
+        assert!(host_accepts_cookie(
+            "https://api.vrchat.cloud/api/1/image/file_abc/1/256"
+        ));
+        assert!(!host_accepts_cookie("https://files.vrchat.cloud/file"));
+        assert!(!host_accepts_cookie("https://assets.vrchat.com/thumb.png"));
+        assert!(!host_accepts_cookie(
+            "https://d348imysud55la.cloudfront.net/thumb.jpg"
+        ));
+        assert!(!host_accepts_cookie("http://api.vrchat.cloud/thumb.png"));
+        assert!(!host_accepts_cookie("not a url"));
+    }
+
+    #[test]
+    fn transient_retries_are_only_for_idempotent_calls() {
+        assert!(RetryMode::Transient.retries_transient(1));
+        assert!(RetryMode::Transient.retries_transient(2));
+        assert!(!RetryMode::Transient.retries_transient(3));
+        assert!(!RetryMode::RateLimitOnly.retries_transient(1));
+        assert!(!RetryMode::RateLimitOnly.retries_transient(2));
     }
 
     #[test]
@@ -924,5 +1157,97 @@ mod tests {
         let header = later.to_rfc2822();
         let delay = retry_delay(1, Some(&header));
         assert!(delay >= Duration::from_secs(20) && delay <= Duration::from_secs(40));
+    }
+
+    fn save_thumbnail_bytes(
+        dir: &Path,
+        id: &str,
+        bytes: &[u8],
+    ) -> Result<std::path::PathBuf, String> {
+        stage_thumbnail(dir, id, bytes)?.publish(dir, id)
+    }
+
+    #[test]
+    fn thumbnail_preparation_rejects_noncanonical_keys_before_creating_files() {
+        let dir = scratch("bad-key");
+        let cache = dir.0.join("cache");
+        let bytes = image_bytes(Png, 2);
+        for bad in [
+            "unrelated",
+            "wrld_x",
+            &format!("{ID}/child"),
+            &format!("{ID}:42"),
+            &ID.to_uppercase(),
+        ] {
+            assert!(stage_thumbnail(&cache, bad, &bytes).is_err());
+            assert!(!cache.exists());
+        }
+    }
+
+    #[test]
+    fn a_saved_thumbnail_must_be_a_real_image() {
+        let dir = scratch("bad-image");
+        for (format, ext) in [(Jpeg, "jpg"), (Png, "png"), (WebP, "webp")] {
+            let original = image_bytes(format, 3);
+            let path = save_thumbnail_bytes(&dir.0, ID, &original).unwrap();
+            assert_eq!(path, dir.0.join(format!("{ID}.{ext}")));
+            assert_eq!(thumbnail_extension(&path), Some(ext));
+            for bad in [
+                &b""[..],
+                b"<html>not an image</html>",
+                &original[..12],
+                &original[..original.len() / 2],
+                &original[..original.len() - 1],
+            ] {
+                assert!(
+                    save_thumbnail_bytes(&dir.0, ID, bad).is_err(),
+                    "{ext} {}",
+                    bad.len()
+                );
+                assert_eq!(std::fs::read(&path).unwrap(), original);
+            }
+        }
+    }
+
+    #[test]
+    fn thumbnail_rejects_broken_pixels_and_excessive_dimensions() {
+        let dir = scratch("decode");
+        let original = image_bytes(Png, 3);
+        let path = save_thumbnail_bytes(&dir.0, ID, &original).unwrap();
+        let mut broken = original.clone();
+        let data = broken.windows(4).position(|s| s == b"IDAT").unwrap();
+        broken[data + 4] ^= 0xff;
+        for bad in [broken, image_bytes(Png, 8193)] {
+            assert!(save_thumbnail_bytes(&dir.0, ID, &bad).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+        }
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn thumbnail_writers_own_distinct_temporary_files() {
+        let dir = scratch("overlap");
+        let first = image_bytes(Png, 2);
+        let second = image_bytes(Png, 3);
+        let a = stage_thumbnail(&dir.0, ID, &first).unwrap();
+        let b = stage_thumbnail(&dir.0, ID, &second).unwrap();
+        assert_ne!(a.temporary, b.temporary);
+        let path = a.publish(&dir.0, ID).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), first);
+        assert_eq!(b.publish(&dir.0, ID).unwrap(), path);
+        assert_eq!(std::fs::read(&path).unwrap(), second);
+        drop(stage_thumbnail(&dir.0, ID, &first).unwrap());
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn thumbnail_failed_rename_never_unlinks_the_destination() {
+        let dir = scratch("rename");
+        let original = image_bytes(Png, 3);
+        let path = save_thumbnail_bytes(&dir.0, ID, &original).unwrap();
+        let pending = stage_thumbnail(&dir.0, ID, &image_bytes(Png, 4)).unwrap();
+        std::fs::remove_file(&pending.temporary).unwrap();
+        assert!(pending.publish(&dir.0, ID).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), original);
     }
 }

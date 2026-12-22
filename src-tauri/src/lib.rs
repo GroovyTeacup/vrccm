@@ -32,8 +32,7 @@ pub struct AppState {
     pub picture_thumbs_dir: PathBuf,
     /// The thumbnail work list, shared by the worker threads and the commands.
     pub thumb_queue: std::sync::Arc<thumbs::ThumbQueue>,
-    pub config_path: PathBuf,
-    pub config: Mutex<settings::Config>,
+    pub(crate) config: Mutex<commands::Session>,
     pub config_load_error: Mutex<Option<String>>,
     pub db_path: PathBuf,
     pub client: api::VrchatClient,
@@ -47,8 +46,6 @@ pub struct AppState {
     /// window is destroyed and an emitted event would go nowhere. The path is
     /// parked here instead and the freshly built window claims it on mount.
     pub pending_open: Mutex<Option<String>>,
-    /// Who is signed in, cached so the UI can ask without a round trip.
-    pub account: Mutex<Option<Account>>,
 }
 
 /// The signed-in account, as the UI needs it.
@@ -161,8 +158,7 @@ pub fn run() {
                 thumbs_dir,
                 picture_thumbs_dir,
                 thumb_queue: thumb_queue.clone(),
-                config_path,
-                config: Mutex::new(config),
+                config: Mutex::new(commands::Session::new(config_path, config)),
                 config_load_error: Mutex::new(config_load_error),
                 db_path,
                 client,
@@ -171,7 +167,6 @@ pub fn run() {
                 index_done: AtomicBool::new(false),
                 presence: Mutex::new(None),
                 pending_open: Mutex::new(None),
-                account: Mutex::new(None),
             });
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {

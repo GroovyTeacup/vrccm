@@ -95,7 +95,8 @@ fn handle(app: &AppHandle, token: &str, mut request: tiny_http::Request) -> std:
             "authorization, content-type",
         )
         .unwrap(),
-        tiny_http::Header::from_bytes("Access-Control-Allow-Methods", "GET, POST, OPTIONS").unwrap(),
+        tiny_http::Header::from_bytes("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            .unwrap(),
     ];
 
     if request.method() == &tiny_http::Method::Options {
@@ -126,7 +127,10 @@ fn handle(app: &AppHandle, token: &str, mut request: tiny_http::Request) -> std:
                     return respond_json(request, 400, json!({ "error": message }), &allow);
                 }
             };
-            let cmd = payload.get("cmd").and_then(Value::as_str).unwrap_or_default();
+            let cmd = payload
+                .get("cmd")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
             let args = payload.get("args").cloned().unwrap_or_else(|| json!({}));
             match dispatch(app, cmd, &args) {
                 Ok(value) => respond_json(request, 200, value, &allow),
@@ -298,17 +302,23 @@ fn dispatch(app: &AppHandle, cmd: &str, args: &Value) -> Result<Value, String> {
     let state: State<'_, AppState> = app.state::<AppState>();
     match cmd {
         "worlds_search" => to_value(commands::worlds_search(state, arg!(args, "query"))?),
-        "worlds_vrchat_search" => to_value(tauri::async_runtime::block_on(commands::worlds_vrchat_search(
+        "worlds_vrchat_search" => to_value(tauri::async_runtime::block_on(
+            commands::worlds_vrchat_search(state, arg!(args, "query"), arg!(args, "offset")),
+        )?),
+        "world_preview" => to_value(tauri::async_runtime::block_on(commands::world_preview(
             state,
-            arg!(args, "query"),
-            arg!(args, "offset"),
+            arg!(args, "id"),
         ))?),
-        "world_preview" => to_value(tauri::async_runtime::block_on(commands::world_preview(state, arg!(args, "id")))?),
         "world_get" => to_value(commands::world_get(state, arg!(args, "id"))?),
-        "world_thumbnail" => {
-            to_value(tauri::async_runtime::block_on(commands::world_thumbnail(state, arg!(args, "id")))?)
-        }
-        "world_add" => to_value(tauri::async_runtime::block_on(commands::world_add(state, arg!(args, "input")))?),
+        "world_thumbnail" => to_value(tauri::async_runtime::block_on(commands::world_thumbnail(
+            state,
+            arg!(args, "id"),
+            opt!(args, "repair"),
+        ))?),
+        "world_add" => to_value(tauri::async_runtime::block_on(commands::world_add(
+            state,
+            arg!(args, "input"),
+        ))?),
         "worlds_import" => to_value(tauri::async_runtime::block_on(commands::worlds_import(
             app.clone(),
             state,
@@ -319,7 +329,10 @@ fn dispatch(app: &AppHandle, cmd: &str, args: &Value) -> Result<Value, String> {
             commands::worlds_import_cancel(state);
             Ok(Value::Null)
         }
-        "world_refresh" => to_value(tauri::async_runtime::block_on(commands::world_refresh(state, arg!(args, "id")))?),
+        "world_refresh" => to_value(tauri::async_runtime::block_on(commands::world_refresh(
+            state,
+            arg!(args, "id"),
+        ))?),
         "world_set_favorite" => to_value(commands::world_set_favorite(
             state,
             arg!(args, "id"),
@@ -346,9 +359,11 @@ fn dispatch(app: &AppHandle, cmd: &str, args: &Value) -> Result<Value, String> {
             arg!(args, "remove"),
         )?),
         "worlds_delete" => to_value(commands::worlds_delete(state, arg!(args, "ids"))?),
-        "worlds_refresh" => to_value(tauri::async_runtime::block_on(
-            commands::worlds_refresh(app.clone(), state, arg!(args, "ids")),
-        )?),
+        "worlds_refresh" => to_value(tauri::async_runtime::block_on(commands::worlds_refresh(
+            app.clone(),
+            state,
+            arg!(args, "ids"),
+        ))?),
         "tags_list" => to_value(commands::tags_list(state)?),
         "tags_summary" => to_value(commands::tags_summary(state, arg!(args, "query"))?),
         "tags_rename" => to_value(commands::tags_rename(
@@ -358,7 +373,9 @@ fn dispatch(app: &AppHandle, cmd: &str, args: &Value) -> Result<Value, String> {
         )?),
         "tags_delete" => to_value(commands::tags_delete(state, arg!(args, "name"))?),
         "saved_filters_list" => to_value(commands::saved_filters_list(state)?),
-        "saved_filters_save" => to_value(commands::saved_filters_save(state, arg!(args, "filter"))?),
+        "saved_filters_save" => {
+            to_value(commands::saved_filters_save(state, arg!(args, "filter"))?)
+        }
         "saved_filters_delete" => {
             commands::saved_filters_delete(state, arg!(args, "id"))?;
             Ok(Value::Null)
@@ -434,11 +451,12 @@ fn dispatch(app: &AppHandle, cmd: &str, args: &Value) -> Result<Value, String> {
         "auth_logout" => to_value(tauri::async_runtime::block_on(commands::auth_logout(
             state,
         ))?),
-        "pictures_reindex" => to_value(tauri::async_runtime::block_on(commands::pictures_reindex(app.clone(), state))?),
-        "pictures_reindex_if_empty" => to_value(tauri::async_runtime::block_on(commands::pictures_reindex_if_empty(
-            app.clone(),
-            state,
-        ))?),
+        "pictures_reindex" => to_value(tauri::async_runtime::block_on(
+            commands::pictures_reindex(app.clone(), state),
+        )?),
+        "pictures_reindex_if_empty" => to_value(tauri::async_runtime::block_on(
+            commands::pictures_reindex_if_empty(app.clone(), state),
+        )?),
         "presence_get" => to_value(commands::presence_get(state)),
         "vr_take_pending_open" => to_value(commands::vr_take_pending_open(state)),
         "world_visits" => to_value(commands::world_visits(state, arg!(args, "id"))?),
@@ -447,7 +465,11 @@ fn dispatch(app: &AppHandle, cmd: &str, args: &Value) -> Result<Value, String> {
             arg!(args, "id"),
             opt!(args, "limit"),
         )?),
-        "visits_recent" => to_value(commands::visits_recent(state, opt!(args, "limit"))?),
+        "visits_recent" => to_value(commands::visits_recent(
+            state,
+            opt!(args, "limit"),
+            opt!(args, "all"),
+        )?),
         "vrcx_status" => to_value(commands::vrcx_status(state)?),
         "vrcx_preview" => to_value(commands::vrcx_preview(state, opt!(args, "path"))?),
         "vrcx_import" => to_value(commands::vrcx_import(state, opt!(args, "path"))?),
@@ -488,12 +510,18 @@ mod tests {
             .expect("dispatch not found")
             .1;
 
-        assert!(!registered.is_empty(), "no commands parsed from the registry");
+        assert!(
+            !registered.is_empty(),
+            "no commands parsed from the registry"
+        );
         let missing: Vec<&&str> = registered
             .iter()
             .filter(|name| !dispatch_source.contains(&format!("\"{name}\" =>")))
             .collect();
-        assert!(missing.is_empty(), "commands missing from dispatch: {missing:?}");
+        assert!(
+            missing.is_empty(),
+            "commands missing from dispatch: {missing:?}"
+        );
     }
 
     #[test]
@@ -506,6 +534,9 @@ mod tests {
     fn only_serves_known_image_types() {
         assert_eq!(content_type("a/b.png").value.as_str(), "image/png");
         assert_eq!(content_type("a/b.JPG").value.as_str(), "image/jpeg");
-        assert_eq!(content_type("a/b.exe").value.as_str(), "application/octet-stream");
+        assert_eq!(
+            content_type("a/b.exe").value.as_str(),
+            "application/octet-stream"
+        );
     }
 }

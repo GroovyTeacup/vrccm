@@ -63,7 +63,7 @@ fn lock_db(state: &AppState) -> Result<std::sync::MutexGuard<'_, rusqlite::Conne
         .map_err(|_| "The database lock was poisoned.".to_string())
 }
 
-fn lock_config(state: &AppState) -> Result<std::sync::MutexGuard<'_, Config>, String> {
+fn lock_config(state: &AppState) -> Result<std::sync::MutexGuard<'_, Session>, String> {
     state
         .config
         .lock()
@@ -74,6 +74,184 @@ fn cookies_from(config: &Config) -> Cookies {
     Cookies {
         auth: config.auth_cookie.clone(),
         two_factor: config.two_factor_cookie.clone(),
+    }
+}
+
+fn cookies_differ(previous: &Config, next: &Config) -> bool {
+    previous.auth_cookie != next.auth_cookie || previous.two_factor_cookie != next.two_factor_cookie
+}
+
+fn cookies_unchanged(config: &Config, cookies: &Cookies) -> bool {
+    config.auth_cookie == cookies.auth && config.two_factor_cookie == cookies.two_factor
+}
+
+/// The cached account belongs to a particular saved configuration. Readers of
+/// ordinary settings can borrow it, but all writes go through this lock.
+pub(crate) struct Session {
+    path: std::path::PathBuf,
+    config: Config,
+    account: Option<Account>,
+    revision: u64,
+}
+
+impl std::ops::Deref for Session {
+    type Target = Config;
+
+    fn deref(&self) -> &Config {
+        &self.config
+    }
+}
+
+struct AuthRequest {
+    cookies: Cookies,
+    revision: u64,
+}
+
+impl Session {
+    pub(crate) fn new(path: std::path::PathBuf, config: Config) -> Self {
+        Self {
+            path,
+            config,
+            account: None,
+            revision: 0,
+        }
+    }
+
+    fn snapshot(&self) -> AuthRequest {
+        AuthRequest {
+            cookies: cookies_from(self),
+            revision: self.revision,
+        }
+    }
+
+    // A second explicit auth action supersedes the first even when both
+    // started with identical cookies. Passive reads never supersede a write.
+    fn begin_auth(&mut self) -> AuthRequest {
+        self.revision += 1;
+        self.snapshot()
+    }
+
+    fn check(&self, request: &AuthRequest) -> Result<(), String> {
+        if self.revision != request.revision || !cookies_unchanged(self, &request.cookies) {
+            return Err("The VRChat session changed. Try again.".into());
+        }
+        Ok(())
+    }
+
+    fn save_settings(&mut self, next: Config) -> Result<(), String> {
+        let changed = cookies_differ(self, &next);
+        settings::save(&self.path, &next)
+            .map_err(|error| format!("Could not save settings. Please retry: {error}"))?;
+        self.config = next;
+        if changed {
+            self.revision += 1;
+            self.account = None;
+        }
+        Ok(())
+    }
+
+    fn save_cookies(
+        &mut self,
+        request: &AuthRequest,
+        outcome: &api::LoginOutcome,
+    ) -> Result<AuthRequest, String> {
+        self.check(request)?;
+        let mut next = self.config.clone();
+        if settings::merge_cookies(
+            &mut next.auth_cookie,
+            &mut next.two_factor_cookie,
+            &outcome.auth_cookie,
+            &outcome.two_factor_cookie,
+        ) {
+            self.save_settings(next)?;
+        } else {
+            // Even a reused cookie may have entered a new challenge.
+            self.revision += 1;
+            self.account = None;
+        }
+        Ok(self.snapshot())
+    }
+
+    fn publish_login(
+        &mut self,
+        request: &AuthRequest,
+        account: Account,
+    ) -> Result<LoginResult, String> {
+        self.check(request)?;
+        self.revision += 1;
+        self.account = Some(account.clone());
+        Ok(LoginResult::signed_in(account, false))
+    }
+
+    fn logout(&mut self, request: &AuthRequest) -> Result<(), String> {
+        self.check(request)?;
+        let mut next = self.config.clone();
+        next.auth_cookie.clear();
+        self.save_settings(next)?;
+        self.account = None;
+        Ok(())
+    }
+
+    fn finish_logout(
+        &self,
+        signed_out: &AuthRequest,
+        remote: Result<(), api::FetchError>,
+    ) -> Result<(), String> {
+        self.check(signed_out)?;
+        match remote {
+            Ok(()) | Err(api::FetchError::Unauthorized) => Ok(()),
+            Err(error) => Err(format!(
+                "Signed out locally, but could not confirm logout with VRChat: {}",
+                error.message()
+            )),
+        }
+    }
+
+    fn finish_lookup(
+        &mut self,
+        request: &AuthRequest,
+        result: Result<(String, String), api::FetchError>,
+    ) -> Result<Option<Account>, String> {
+        self.check(request)?;
+        if self.account.is_some() {
+            return Ok(self.account.clone());
+        }
+        match result {
+            Ok((user_id, display_name)) => {
+                let account = Account {
+                    user_id,
+                    display_name,
+                };
+                self.account = Some(account.clone());
+                Ok(Some(account))
+            }
+            Err(api::FetchError::Unauthorized) => {
+                self.logout(request)?;
+                Ok(None)
+            }
+            Err(error) => Err(error.message()),
+        }
+    }
+
+    fn launch_id(
+        &mut self,
+        request: &AuthRequest,
+        fetched: Option<Result<(String, String), api::FetchError>>,
+        from_log: Option<String>,
+    ) -> Result<String, String> {
+        self.check(request)?;
+        if let Some(account) = &self.account {
+            return Ok(account.user_id.clone());
+        }
+        // The webview cannot distinguish a log id from a confirmed account.
+        // Its periodic recheck must only cost IPC after a successful lookup.
+        if let Some(Ok((user_id, display_name))) = &fetched {
+            self.account = Some(Account {
+                user_id: user_id.clone(),
+                display_name: display_name.clone(),
+            });
+        }
+        Ok(resolve_user_id(fetched, from_log))
     }
 }
 
@@ -240,10 +418,16 @@ pub fn world_get(state: State<AppState>, id: String) -> Result<WorldDto, String>
 pub async fn world_thumbnail(
     state: State<'_, AppState>,
     id: String,
+    repair: Option<bool>,
 ) -> Result<Option<String>, String> {
-    let id = worlds::parse_world_id(&id)?;
-    if let Some(cached) = cached_world_thumb(&state.thumbs_dir, &id) {
-        return Ok(Some(cached));
+    let repair = repair.unwrap_or(false);
+    {
+        let connection = lock_db(&state)?;
+        if let Some(cached) =
+            resolve_world_thumb(&connection, &state.thumbs_dir, &id, None, repair)?
+        {
+            return Ok(Some(cached));
+        }
     }
     let cookies = {
         let config = lock_config(&state)?;
@@ -260,24 +444,92 @@ pub async fn world_thumbnail(
     } else {
         return Ok(None);
     };
-    match state
+    let pending = state
         .client
         .download_thumbnail(url, &state.thumbs_dir, &id, &cookies)
         .await
-    {
-        Ok(path) => Ok(Some(path.to_string_lossy().to_string())),
-        Err(_) => Ok(None),
-    }
+        .ok();
+    let connection = lock_db(&state)?;
+    resolve_world_thumb(&connection, &state.thumbs_dir, &id, pending, repair)
 }
 
-fn cached_world_thumb(dir: &std::path::Path, id: &str) -> Option<String> {
+fn cached_world_thumb(
+    dir: &std::path::Path,
+    id: &str,
+    saved: Option<&str>,
+    repair: bool,
+) -> Option<std::path::PathBuf> {
+    if !worlds::is_canonical_world_id(id) {
+        return None;
+    }
+    let mut paths = ["jpg", "png", "webp"].map(|ext| dir.join(format!("{id}.{ext}")));
+    // Prefer the committed path if a failed switch left two complete files.
+    if let Some(index) = paths.iter().position(|path| path.to_str() == saved) {
+        paths.swap(0, index);
+    }
+    paths.into_iter().find(|path| {
+        // After a browser error even the committed file can have an intact
+        // container but undecodable pixels. Ordinary hits only check the envelope.
+        let extension = if repair || saved.is_some_and(|old| path.to_str() != Some(old)) {
+            api::validated_thumbnail_extension(path)
+        } else {
+            api::thumbnail_extension(path)
+        };
+        extension.is_some_and(|ext| path.extension() == Some(ext.as_ref()))
+    })
+}
+
+// Recheck after awaiting a visit download: a refresh may have won the race.
+// Also finish an interrupted path switch offline, without refreshing metadata.
+fn resolve_world_thumb(
+    connection: &rusqlite::Connection,
+    dir: &std::path::Path,
+    id: &str,
+    pending: Option<api::PendingThumbnail>,
+    repair: bool,
+) -> Result<Option<String>, String> {
+    if !worlds::is_canonical_world_id(id) {
+        return Err("Invalid thumbnail world ID.".into());
+    }
+    let saved = db::world_thumbnail_path(connection, id)?;
+    let cached = cached_world_thumb(dir, id, saved.as_deref(), repair);
+    let hit = cached.is_some();
+    let Some(path) = cached.or_else(|| pending?.publish(dir, id).ok()) else {
+        return Ok(None);
+    };
+    let value = path.to_string_lossy().into_owned();
+    if saved.as_ref().is_some_and(|old| old != &value) {
+        db::set_world_thumbnail_path(connection, id, &value)?;
+    } else if hit {
+        return Ok(Some(value));
+    }
+    remove_other_thumbnails(connection, dir, id, Some(&path));
+    Ok(Some(value))
+}
+
+fn remove_other_thumbnails(
+    connection: &rusqlite::Connection,
+    dir: &std::path::Path,
+    id: &str,
+    keep: Option<&std::path::Path>,
+) {
+    // A successful statement can still be rolled back or leave the path unchanged.
+    // Cleanup is optional; never remove a file the committed row may still name.
+    if !worlds::is_canonical_world_id(id) || !connection.is_autocommit() {
+        return;
+    }
+    let Ok(saved) = db::world_thumbnail_path(connection, id) else {
+        return;
+    };
+    if saved.is_some() && saved.as_deref() != keep.and_then(std::path::Path::to_str) {
+        return;
+    }
     for extension in ["jpg", "png", "webp", "bin"] {
         let path = dir.join(format!("{id}.{extension}"));
-        if path.is_file() {
-            return Some(path.to_string_lossy().to_string());
+        if Some(path.as_path()) != keep {
+            let _ = std::fs::remove_file(path);
         }
     }
-    None
 }
 
 #[tauri::command]
@@ -300,7 +552,7 @@ pub async fn world_add(state: State<'_, AppState>, input: String) -> Result<AddO
     let (world, thumbnail) = fetch_world_and_thumb(&state, &id, &cookies)
         .await
         .map_err(|error| error.message())?;
-    store_fetched(&state, &id, &world, thumbnail.as_deref(), &tag_maps)
+    store_fetched(&state, &id, &world, thumbnail, &tag_maps)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -308,6 +560,8 @@ pub async fn world_add(state: State<'_, AppState>, input: String) -> Result<AddO
 pub struct ImportFailure {
     pub input: String,
     pub message: String,
+    /// A later step (e.g. tag attachment) failed after a library write.
+    pub saved: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -369,6 +623,7 @@ pub async fn worlds_import(
         .map(|line| ImportFailure {
             input: line,
             message: "Could not read a world id from that line.".into(),
+            saved: false,
         })
         .collect();
 
@@ -433,9 +688,7 @@ pub async fn worlds_import(
             refresh_existing(&state, id).await
         } else {
             match fetch_world_and_thumb(&state, id, &cookies).await {
-                Ok((world, thumbnail)) => {
-                    store_fetched(&state, id, &world, thumbnail.as_deref(), &tag_maps)
-                }
+                Ok((world, thumbnail)) => store_fetched(&state, id, &world, thumbnail, &tag_maps),
                 Err(error) => Err(error.message()),
             }
         };
@@ -447,6 +700,7 @@ pub async fn worlds_import(
                     failed.push(ImportFailure {
                         input: id.clone(),
                         message: message.clone(),
+                        saved: outcome.code != "cached",
                     });
                     (false, message, name, "failed")
                 } else if outcome.code == "cached" {
@@ -464,6 +718,8 @@ pub async fn worlds_import(
                 failed.push(ImportFailure {
                     input: id.clone(),
                     message: outcome.message.clone(),
+                    // refresh_existing persisted the new fetch error.
+                    saved: true,
                 });
                 (false, outcome.message, outcome.world.name, "failed")
             }
@@ -471,6 +727,7 @@ pub async fn worlds_import(
                 failed.push(ImportFailure {
                     input: id.clone(),
                     message: message.clone(),
+                    saved: false,
                 });
                 (false, message, String::new(), "failed")
             }
@@ -552,14 +809,8 @@ pub fn world_set_favorite(
 
 #[tauri::command]
 pub fn world_delete(state: State<AppState>, id: String) -> Result<(), String> {
-    let thumbs = state.thumbs_dir.clone();
-    {
-        let connection = lock_db(&state)?;
-        db::delete_world(&connection, &id)?;
-    }
-    for extension in ["jpg", "png", "webp", "bin"] {
-        let _ = std::fs::remove_file(thumbs.join(format!("{id}.{extension}")));
-    }
+    let connection = lock_db(&state)?;
+    delete_worlds_with_thumbnails(&connection, &state.thumbs_dir, &[id])?;
     Ok(())
 }
 
@@ -634,14 +885,22 @@ pub fn worlds_set_tags(
 /// Remove many worlds in one transaction, then their thumbnail files.
 #[tauri::command]
 pub fn worlds_delete(state: State<AppState>, ids: Vec<String>) -> Result<usize, String> {
-    let thumbs = state.thumbs_dir.clone();
-    let deleted = {
-        let connection = lock_db(&state)?;
-        db::delete_worlds(&connection, &ids)?
-    };
-    for id in &ids {
-        for extension in ["jpg", "png", "webp", "bin"] {
-            let _ = std::fs::remove_file(thumbs.join(format!("{id}.{extension}")));
+    let connection = lock_db(&state)?;
+    delete_worlds_with_thumbnails(&connection, &state.thumbs_dir, &ids)
+}
+
+fn delete_worlds_with_thumbnails(
+    connection: &rusqlite::Connection,
+    dir: &std::path::Path,
+    ids: &[String],
+) -> Result<usize, String> {
+    // A visit-only cache entry can exist without a library row. Remember which
+    // rows we own under the same lock as the delete and post-commit cleanup.
+    let present = db::worlds_present(connection, ids)?;
+    let deleted = db::delete_worlds(connection, ids)?;
+    for (id, existed) in ids.iter().zip(present) {
+        if existed {
+            remove_other_thumbnails(connection, dir, id, None);
         }
     }
     Ok(deleted)
@@ -676,7 +935,7 @@ pub async fn worlds_refresh(
 
         let outcome = match fetch_world_and_thumb(&state, id, &cookies).await {
             Ok((world, thumbnail)) => {
-                store_fetched(&state, id, &world, thumbnail.as_deref(), &tag_maps).map(|_| ())
+                store_fetched(&state, id, &world, thumbnail, &tag_maps).map(|_| ())
             }
             Err(error) => Err(error.message()),
         };
@@ -799,9 +1058,8 @@ pub fn settings_set(
         picture_folders,
         auto_add_worlds: update.auto_add_worlds,
     };
-    settings::save(&state.config_path, &config)?;
+    lock_config(&state)?.save_settings(config.clone())?;
     allow_picture_folders(&app, &config.picture_folders);
-    *lock_config(&state)? = config.clone();
     if let Ok(mut error) = state.config_load_error.lock() {
         *error = None;
     }
@@ -852,7 +1110,7 @@ async fn refresh_existing(state: &State<'_, AppState>, id: &str) -> Result<AddOu
     };
 
     match fetch_world_and_thumb(state, id, &cookies).await {
-        Ok((world, thumbnail)) => store_fetched(state, id, &world, thumbnail.as_deref(), &tag_maps),
+        Ok((world, thumbnail)) => store_fetched(state, id, &world, thumbnail, &tag_maps),
         Err(error) => finish_with_error(state, id, error.code(), &error.message()),
     }
 }
@@ -862,12 +1120,12 @@ async fn fetch_world_and_thumb(
     state: &State<'_, AppState>,
     id: &str,
     cookies: &Cookies,
-) -> Result<(MappedWorld, Option<String>), api::FetchError> {
+) -> Result<(MappedWorld, Option<api::PendingThumbnail>), api::FetchError> {
     let world = state.client.fetch_world(id, cookies).await?;
     if world.thumbnail_image_url.is_empty() {
         return Ok((world, None));
     }
-    let thumbnail = match state
+    let thumbnail = state
         .client
         .download_thumbnail(
             &world.thumbnail_image_url,
@@ -876,18 +1134,33 @@ async fn fetch_world_and_thumb(
             cookies,
         )
         .await
-    {
-        Ok(path) => Some(path.to_string_lossy().to_string()),
-        Err(_) => None,
-    };
+        .ok();
     Ok((world, thumbnail))
+}
+
+// Keep publish, the autocommitted path write and retirement under the same
+// library lock. A failed rename is a thumbnail miss, not a lost world refresh.
+fn save_world_with_thumb(
+    connection: &rusqlite::Connection,
+    dir: &std::path::Path,
+    world: &MappedWorld,
+    thumbnail: Option<api::PendingThumbnail>,
+    now: &str,
+) -> Result<(), String> {
+    let path = thumbnail.and_then(|pending| pending.publish(dir, &world.id).ok());
+    let value = path.as_ref().map(|path| path.to_string_lossy());
+    db::save_mapped(connection, world, value.as_deref(), now)?;
+    if let Some(path) = path {
+        remove_other_thumbnails(connection, dir, &world.id, Some(&path));
+    }
+    Ok(())
 }
 
 fn store_fetched(
     state: &State<'_, AppState>,
     id: &str,
     world: &MappedWorld,
-    thumbnail: Option<&str>,
+    thumbnail: Option<api::PendingThumbnail>,
     tag_maps: &[crate::settings::TagMap],
 ) -> Result<AddOutcome, String> {
     let now = worlds::now_iso();
@@ -896,7 +1169,7 @@ fn store_fetched(
         db::delete_world(&connection, id)?;
     }
     let stored_id = world.id.clone();
-    db::save_mapped(&connection, world, thumbnail, &now)?;
+    save_world_with_thumb(&connection, &state.thumbs_dir, world, thumbnail, &now)?;
     db::replace_api_tags(&connection, &stored_id, &world.api_tags)?;
     let mut loaded = db::load_world(&connection, &stored_id)?
         .ok_or_else(|| "Saved world is missing from the library.".to_string())?;
@@ -925,6 +1198,10 @@ fn store_fetched(
     })
 }
 
+fn can_auto_add_world(enabled: bool, id: &str) -> bool {
+    enabled && worlds::is_canonical_world_id(id)
+}
+
 /// Add a world the user photographed but never added by hand. Only runs when
 /// "auto-add worlds" is enabled in Settings.
 ///
@@ -938,7 +1215,7 @@ pub async fn auto_add_world(app: &AppHandle, id: &str, name: &str) -> bool {
         .lock()
         .map(|config| config.auto_add_worlds)
         .unwrap_or(false);
-    if !enabled || id.is_empty() {
+    if !can_auto_add_world(enabled, id) {
         return false;
     }
     let exists = match lock_db(&state) {
@@ -958,7 +1235,7 @@ pub async fn auto_add_world(app: &AppHandle, id: &str, name: &str) -> bool {
     // anonymously, so this works signed out and only falls back to a stub when
     // the world itself is private or the fetch fails.
     if let Ok((world, thumbnail)) = fetch_world_and_thumb(&state, id, &cookies).await {
-        if store_fetched(&state, id, &world, thumbnail.as_deref(), &tag_maps).is_ok() {
+        if store_fetched(&state, id, &world, thumbnail, &tag_maps).is_ok() {
             let _ = app.emit("world-added", id);
             return true;
         }
@@ -1264,40 +1541,30 @@ pub async fn pictures_reindex_if_empty(
 /// acts for. The VRChat log is the fallback: the client prints the id it signed
 /// in as, which costs nothing to read and works with no session at all, so a
 /// launch still builds a valid non-public id for someone who never signed in.
-/// Asking VRChat is the last resort, for the case where neither is available.
+/// Only query VRChat for a saved session that has not yet been confirmed.
 #[tauri::command]
 pub async fn own_user_id(state: State<'_, AppState>) -> Result<String, String> {
-    // A cached account is the VRCCM one and needs no round trip.
-    let cached = state
-        .account
-        .lock()
-        .ok()
-        .and_then(|slot| slot.clone())
-        .map(|account| account.user_id);
-    if let Some(id) = cached {
-        return Ok(id);
-    }
-    let cookies = {
-        let config = lock_config(&state)?;
-        cookies_from(&config)
+    let request = {
+        let session = lock_config(&state)?;
+        if let Some(account) = &session.account {
+            return Ok(account.user_id.clone());
+        }
+        session.snapshot()
     };
-    let vrccm_id = if cookies.auth.is_empty() {
+    let fetched = if request.cookies.auth.is_empty() {
         None
     } else {
-        match state.client.fetch_own_user(&cookies).await {
-            Ok((id, _)) => Some(id),
-            // A dead cookie must not block the log fallback below.
-            Err(api::FetchError::Unauthorized) => None,
-            Err(error) => return Err(error.message()),
-        }
+        Some(state.client.fetch_own_user(&request.cookies).await)
     };
-    let from_log = {
+    let from_log = if matches!(fetched, Some(Ok(_))) {
+        None
+    } else {
         let connection = lock_db(&state)?;
         db::meta_get(&connection, crate::watcher::LOCAL_USER_ID_KEY)
             .ok()
             .flatten()
     };
-    Ok(preferred_user_id(vrccm_id, from_log))
+    lock_config(&state)?.launch_id(&request, fetched, from_log)
 }
 
 /// Which id a non-public launch URL should embed.
@@ -1314,6 +1581,25 @@ fn preferred_user_id(vrccm: Option<String>, from_log: Option<String>) -> String 
         .unwrap_or_default()
 }
 
+fn resolve_user_id(
+    fetched: Option<Result<(String, String), api::FetchError>>,
+    from_log: Option<String>,
+) -> String {
+    let vrccm = match fetched {
+        Some(Ok((id, _))) => Some(id),
+        Some(Err(error)) => {
+            // A dead, offline or rate-limited cookie must not block the log fallback.
+            log::debug!(
+                "Could not read the VRCCM account; using the log user id: {}",
+                error.message()
+            );
+            None
+        }
+        None => None,
+    };
+    preferred_user_id(vrccm, from_log)
+}
+
 /// What the sign-in flow reports back to the UI.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1327,10 +1613,7 @@ pub struct LoginResult {
 }
 
 impl LoginResult {
-    fn signed_in(state: &AppState, account: Account, remembered: bool) -> Self {
-        if let Ok(mut slot) = state.account.lock() {
-            *slot = Some(account.clone());
-        }
+    fn signed_in(account: Account, remembered: bool) -> Self {
         Self {
             account: Some(account),
             requires_two_factor: Vec::new(),
@@ -1345,20 +1628,6 @@ impl LoginResult {
             remembered: false,
         }
     }
-}
-
-/// Store the cookies a successful login produced, keeping everything else.
-fn save_cookies(state: &State<'_, AppState>, auth: &str, two_factor: &str) -> Result<(), String> {
-    if auth.is_empty() {
-        return Ok(());
-    }
-    let mut config = lock_config(state)?;
-    config.auth_cookie = auth.to_string();
-    if !two_factor.is_empty() {
-        config.two_factor_cookie = two_factor.to_string();
-    }
-    settings::save(&state.config_path, &config)?;
-    Ok(())
 }
 
 /// Sign in with a username and password.
@@ -1377,12 +1646,13 @@ pub async fn auth_login(
     if username.is_empty() || password.is_empty() {
         return Err("Enter your VRChat username and password.".into());
     }
+    let request = lock_config(&state)?.begin_auth();
     let outcome = state
         .client
-        .login(&username, &password)
+        .login(&username, &password, &request.cookies.two_factor)
         .await
         .map_err(|error| error.message())?;
-    finish_login(&state, outcome).await
+    finish_login(&state, request, outcome).await
 }
 
 /// Answer a 2FA challenge with a code, finishing the sign-in.
@@ -1402,24 +1672,22 @@ pub async fn auth_two_factor(
     if code.is_empty() {
         return Err("Enter the code.".into());
     }
-    let cookies = {
-        let config = lock_config(&state)?;
-        cookies_from(&config)
-    };
+    let request = lock_config(&state)?.begin_auth();
     let outcome = state
         .client
-        .verify_two_factor(kind, &code, &cookies)
+        .verify_two_factor(kind, &code, &request.cookies)
         .await
         .map_err(|error| error.message())?;
-    finish_login(&state, outcome).await
+    finish_login(&state, request, outcome).await
 }
 
 /// Persist whatever a login produced and work out whether it is complete.
 async fn finish_login(
     state: &State<'_, AppState>,
+    request: AuthRequest,
     outcome: api::LoginOutcome,
 ) -> Result<LoginResult, String> {
-    save_cookies(state, &outcome.auth_cookie, &outcome.two_factor_cookie)?;
+    let request = lock_config(state)?.save_cookies(&request, &outcome)?;
     if !outcome.requires_two_factor.is_empty() {
         // Keep the challenge cookie so the verify call can present it.
         return Ok(LoginResult::challenge(outcome.requires_two_factor));
@@ -1429,13 +1697,9 @@ async fn finish_login(
         // account still has to be read once now that the cookie is live. The
         // name has to come from here too: dropping it leaves the UI with
         // nothing to show but the raw user id.
-        let cookies = {
-            let config = lock_config(state)?;
-            cookies_from(&config)
-        };
         let (user_id, display_name) = state
             .client
-            .fetch_own_user(&cookies)
+            .fetch_own_user(&request.cookies)
             .await
             .map_err(|error| error.message())?;
         Account {
@@ -1448,30 +1712,26 @@ async fn finish_login(
             display_name: outcome.display_name,
         }
     };
-    Ok(LoginResult::signed_in(state, account, false))
+    lock_config(state)?.publish_login(&request, account)
 }
 
 /// Sign out, freeing the session slot VRChat was holding.
 #[tauri::command]
 pub async fn auth_logout(state: State<'_, AppState>) -> Result<(), String> {
-    let cookies = {
-        let config = lock_config(&state)?;
-        cookies_from(&config)
+    // Do not revoke a session we failed to forget: the UI can retry the
+    // unchanged local session. Releasing the remote slot remains best-effort.
+    let (cookies, signed_out) = {
+        let mut session = lock_config(&state)?;
+        let request = session.begin_auth();
+        session.logout(&request)?;
+        (request.cookies, session.snapshot())
     };
-    if !cookies.auth.is_empty() {
-        // A failure here still clears the local cookie: the user asked to sign
-        // out, and leaving the token behind would be worse than a live session.
-        let _ = state.client.logout(&cookies).await;
-    }
-    {
-        let mut config = lock_config(&state)?;
-        config.auth_cookie.clear();
-    }
-    settings::save(&state.config_path, &*lock_config(&state)?)?;
-    if let Ok(mut slot) = state.account.lock() {
-        *slot = None;
-    }
-    Ok(())
+    let remote = if cookies.auth.is_empty() {
+        Ok(())
+    } else {
+        state.client.logout(&cookies).await
+    };
+    lock_config(&state)?.finish_logout(&signed_out, remote)
 }
 
 /// Who is signed in, checking VRChat once at startup and caching the answer.
@@ -1480,37 +1740,15 @@ pub async fn auth_logout(state: State<'_, AppState>) -> Result<(), String> {
 /// is the signal for the UI to offer a sign-in.
 #[tauri::command]
 pub async fn auth_account(state: State<'_, AppState>) -> Result<Option<Account>, String> {
-    if let Some(account) = state.account.lock().ok().and_then(|slot| slot.clone()) {
-        return Ok(Some(account));
-    }
-    let cookies = {
-        let config = lock_config(&state)?;
-        cookies_from(&config)
+    let request = {
+        let session = lock_config(&state)?;
+        if session.account.is_some() || session.auth_cookie.is_empty() {
+            return Ok(session.account.clone());
+        }
+        session.snapshot()
     };
-    if cookies.auth.is_empty() {
-        return Ok(None);
-    }
-    match state.client.fetch_own_user(&cookies).await {
-        Ok((user_id, display_name)) => {
-            let account = Account {
-                user_id,
-                display_name,
-            };
-            if let Ok(mut slot) = state.account.lock() {
-                *slot = Some(account.clone());
-            }
-            Ok(Some(account))
-        }
-        Err(api::FetchError::Unauthorized) => {
-            // The cookie is dead. Clear it so the UI stops offering stale state.
-            if let Ok(mut config) = lock_config(&state) {
-                config.auth_cookie.clear();
-                let _ = settings::save(&state.config_path, &config);
-            }
-            Ok(None)
-        }
-        Err(error) => Err(error.message()),
-    }
+    let result = state.client.fetch_own_user(&request.cookies).await;
+    lock_config(&state)?.finish_lookup(&request, result)
 }
 
 #[tauri::command]
@@ -1589,9 +1827,22 @@ pub fn vrcx_clear(state: State<AppState>) -> Result<i64, String> {
 pub fn visits_recent(
     state: State<AppState>,
     limit: Option<usize>,
+    all: Option<bool>,
 ) -> Result<Vec<db::RecentVisit>, String> {
     let connection = lock_db(&state)?;
-    db::recent_visits(&connection, limit.unwrap_or(20).clamp(1, 200))
+    db::recent_visits(&connection, recent_visit_limit(limit, all))
+}
+
+fn recent_visit_limit(limit: Option<usize>, all: Option<bool>) -> Option<usize> {
+    (!all.unwrap_or(false)).then_some(limit.unwrap_or(20))
+}
+
+#[test]
+fn recent_visit_limit_requires_explicit_all() {
+    assert_eq!(recent_visit_limit(None, None), Some(20));
+    assert_eq!(recent_visit_limit(Some(5), Some(false)), Some(5));
+    assert_eq!(recent_visit_limit(None, Some(true)), None);
+    assert_eq!(recent_visit_limit(Some(5), Some(true)), None);
 }
 
 /// Render the newest screenshot through the VR receipt renderer and return the
@@ -1938,8 +2189,571 @@ fn allow_picture_folders(app: &AppHandle, folders: &[String]) {
 }
 
 #[cfg(test)]
+mod thumbnail_tests {
+    use super::*;
+    use api::thumbnail_fixture::{image_bytes, scratch};
+    use image::ImageFormat::{Jpeg, Png, WebP};
+    use worlds::SAMPLE_WORLD_ID as ID;
+
+    fn world() -> MappedWorld {
+        worlds::parse_api_json(&format!(r#"{{"id":"{ID}","name":"Fixture"}}"#)).unwrap()
+    }
+
+    #[test]
+    fn auto_add_accepts_only_exact_canonical_keys() {
+        assert!(can_auto_add_world(true, ID));
+        assert!(!can_auto_add_world(false, ID));
+        for bad in [
+            "",
+            "wrld_x",
+            &format!("{ID}:42"),
+            &format!("prefix/{ID}"),
+            &ID.to_uppercase(),
+        ] {
+            assert!(!can_auto_add_world(true, bad));
+        }
+    }
+
+    #[test]
+    fn invalid_keys_cannot_read_or_remove_a_cache_file() {
+        let dir = scratch("invalid-cache");
+        let db = db::open_memory().unwrap();
+        let unrelated = dir.0.join("unrelated.png");
+        std::fs::write(&unrelated, image_bytes(Png, 2)).unwrap();
+        assert_eq!(cached_world_thumb(&dir.0, "unrelated", None, false), None);
+        assert!(resolve_world_thumb(&db, &dir.0, "unrelated", None, true).is_err());
+        remove_other_thumbnails(&db, &dir.0, "unrelated", None);
+        assert!(unrelated.is_file());
+    }
+
+    #[test]
+    fn deleting_absent_and_malformed_keys_preserves_unrelated_files() {
+        let dir = scratch("delete-keys");
+        let db = db::open_memory().unwrap();
+        let absent = "wrld_00000000-0000-4000-8000-000000000002";
+        let visit = dir.0.join(format!("{absent}.png"));
+        let unrelated = dir.0.join("unrelated.png");
+        let saved = dir.0.join(format!("{ID}.png"));
+        for file in [&visit, &unrelated, &saved] {
+            std::fs::write(file, image_bytes(Png, 2)).unwrap();
+        }
+        db::save_mapped(&db, &world(), saved.to_str(), "first").unwrap();
+        db::ensure_stub(&db, "unrelated", "Legacy", "first").unwrap();
+        assert_eq!(
+            delete_worlds_with_thumbnails(&db, &dir.0, &[absent.into()]).unwrap(),
+            0
+        );
+        assert!(visit.is_file());
+        let ids = [absent.into(), ID.into(), "unrelated".into()];
+        assert_eq!(delete_worlds_with_thumbnails(&db, &dir.0, &ids).unwrap(), 2);
+        assert!(!saved.exists());
+        assert!(visit.is_file() && unrelated.is_file());
+    }
+
+    #[test]
+    fn a_staged_thumbnail_cannot_be_published_for_a_different_key() {
+        let dir = scratch("wrong-key");
+        let db = db::open_memory().unwrap();
+        let other = "wrld_00000000-0000-4000-8000-000000000002";
+        for id in ["unrelated", other] {
+            let pending = api::stage_thumbnail(&dir.0, ID, &image_bytes(Png, 2)).unwrap();
+            let result = resolve_world_thumb(&db, &dir.0, id, Some(pending), false);
+            assert!(result.unwrap_or(None).is_none());
+            assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn cache_skips_empty_mismatched_and_signature_only_files() {
+        let dir = scratch("lookup");
+        let path = dir.0.join(format!("{ID}.jpg"));
+        for bad in [
+            vec![],
+            b"not an image".to_vec(),
+            image_bytes(Png, 2),
+            image_bytes(Jpeg, 2)[..12].to_vec(),
+        ] {
+            std::fs::write(&path, bad).unwrap();
+            assert_eq!(cached_world_thumb(&dir.0, ID, None, false), None);
+        }
+        let valid = dir.0.join(format!("{ID}.webp"));
+        std::fs::write(&valid, image_bytes(WebP, 2)).unwrap();
+        assert_eq!(cached_world_thumb(&dir.0, ID, None, false), Some(valid));
+    }
+
+    #[test]
+    fn failed_db_switch_preserves_the_committed_extension() {
+        let dir = scratch("db-failure");
+        let db = db::open_memory().unwrap();
+        let world = world();
+        let old = dir.0.join(format!("{ID}.jpg"));
+        let bytes = image_bytes(Jpeg, 2);
+        std::fs::write(&old, &bytes).unwrap();
+        db::save_mapped(&db, &world, old.to_str(), "first").unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_path BEFORE UPDATE OF thumbnail_path ON worlds
+            BEGIN SELECT RAISE(ABORT, 'fixture failure'); END;",
+        )
+        .unwrap();
+        let pending = api::stage_thumbnail(&dir.0, ID, &image_bytes(Png, 3)).unwrap();
+        assert!(save_world_with_thumb(&db, &dir.0, &world, Some(pending), "next").is_err());
+        assert_eq!(
+            db::load_world(&db, ID)
+                .unwrap()
+                .unwrap()
+                .thumbnail_path
+                .as_deref(),
+            old.to_str()
+        );
+        assert_eq!(std::fs::read(&old).unwrap(), bytes);
+    }
+
+    #[test]
+    fn an_uncommitted_path_cannot_retire_the_previous_file() {
+        let dir = scratch("rollback");
+        let db = db::open_memory().unwrap();
+        let old = dir.0.join(format!("{ID}.png"));
+        std::fs::write(&old, image_bytes(Png, 2)).unwrap();
+        db::save_mapped(&db, &world(), old.to_str(), "first").unwrap();
+        let pending = api::stage_thumbnail(&dir.0, ID, &image_bytes(Jpeg, 3)).unwrap();
+        let tx = db.unchecked_transaction().unwrap();
+        save_world_with_thumb(&tx, &dir.0, &world(), Some(pending), "next").unwrap();
+        tx.rollback().unwrap();
+        assert!(old.is_file());
+        let cached = resolve_world_thumb(&db, &dir.0, ID, None, false).unwrap();
+        assert_eq!(cached.as_deref(), old.to_str());
+    }
+
+    #[test]
+    fn cleanup_requires_the_new_path_to_have_actually_been_stored() {
+        let dir = scratch("ignored");
+        let db = db::open_memory().unwrap();
+        let old = dir.0.join(format!("{ID}.jpg"));
+        std::fs::write(&old, image_bytes(Jpeg, 2)).unwrap();
+        db::save_mapped(&db, &world(), old.to_str(), "first").unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER ignore_path BEFORE UPDATE OF thumbnail_path ON worlds
+             BEGIN SELECT RAISE(IGNORE); END;",
+        )
+        .unwrap();
+        let pending = api::stage_thumbnail(&dir.0, ID, &image_bytes(Png, 3)).unwrap();
+        save_world_with_thumb(&db, &dir.0, &world(), Some(pending), "next").unwrap();
+        assert_eq!(
+            db::world_thumbnail_path(&db, ID).unwrap().as_deref(),
+            old.to_str()
+        );
+        assert!(old.is_file());
+    }
+
+    fn broken_png() -> Vec<u8> {
+        let mut bytes = image_bytes(Png, 2);
+        let data = bytes.windows(4).position(|s| s == b"IDAT").unwrap();
+        bytes[data + 4] ^= 0xff;
+        bytes
+    }
+
+    #[test]
+    fn browser_repair_skips_corrupt_saved_pixels_and_commits_the_valid_alternate() {
+        let dir = scratch("saved-pixels");
+        let db = db::open_memory().unwrap();
+        let saved = dir.0.join(format!("{ID}.png"));
+        let alternate = dir.0.join(format!("{ID}.webp"));
+        std::fs::write(&saved, broken_png()).unwrap();
+        std::fs::write(&alternate, image_bytes(WebP, 2)).unwrap();
+        db::save_mapped(&db, &world(), saved.to_str(), "first").unwrap();
+
+        let ordinary = resolve_world_thumb(&db, &dir.0, ID, None, false).unwrap();
+        assert_eq!(ordinary.as_deref(), saved.to_str());
+        let repaired = resolve_world_thumb(&db, &dir.0, ID, None, true).unwrap();
+        assert_eq!(repaired.as_deref(), alternate.to_str());
+        assert_eq!(db::world_thumbnail_path(&db, ID).unwrap(), repaired);
+        assert!(alternate.is_file() && !saved.exists());
+    }
+
+    #[test]
+    fn browser_repair_rechecks_pixels_before_publishing_a_same_path_download() {
+        let dir = scratch("repair-recheck");
+        let db = db::open_memory().unwrap();
+        let saved = dir.0.join(format!("{ID}.png"));
+        std::fs::write(&saved, broken_png()).unwrap();
+        db::save_mapped(&db, &world(), saved.to_str(), "first").unwrap();
+        let bytes = image_bytes(Png, 3);
+        let pending = api::stage_thumbnail(&dir.0, ID, &bytes).unwrap();
+        let repaired = resolve_world_thumb(&db, &dir.0, ID, Some(pending), true).unwrap();
+        assert_eq!(repaired.as_deref(), saved.to_str());
+        assert_eq!(std::fs::read(saved).unwrap(), bytes);
+    }
+
+    #[test]
+    fn offline_repair_does_not_promote_broken_pixels_over_a_valid_alternative() {
+        let dir = scratch("repair");
+        let db = db::open_memory().unwrap();
+        let missing = dir.0.join(format!("{ID}.jpg"));
+        db::save_mapped(&db, &world(), missing.to_str(), "first").unwrap();
+        std::fs::write(dir.0.join(format!("{ID}.png")), broken_png()).unwrap();
+        let valid = dir.0.join(format!("{ID}.webp"));
+        std::fs::write(&valid, image_bytes(WebP, 2)).unwrap();
+        let path = resolve_world_thumb(&db, &dir.0, ID, None, false).unwrap();
+        assert_eq!(path.as_deref(), valid.to_str());
+        assert!(valid.is_file());
+    }
+
+    #[test]
+    fn a_visit_only_download_cleans_legacy_files_without_adding_a_world() {
+        let dir = scratch("unsaved");
+        let db = db::open_memory().unwrap();
+        let legacy = dir.0.join(format!("{ID}.bin"));
+        std::fs::write(&legacy, b"not an image").unwrap();
+        let pending = api::stage_thumbnail(&dir.0, ID, &image_bytes(Png, 2)).unwrap();
+        let path = resolve_world_thumb(&db, &dir.0, ID, Some(pending), false).unwrap();
+        assert_eq!(path.as_deref(), dir.0.join(format!("{ID}.png")).to_str());
+        assert!(!legacy.exists());
+        assert!(!db::world_exists(&db, ID).unwrap());
+    }
+
+    #[test]
+    fn offline_retry_repairs_a_missing_saved_path_from_the_cache() {
+        let dir = scratch("offline");
+        let db = db::open_memory().unwrap();
+        let old = dir.0.join(format!("{ID}.jpg"));
+        db::save_mapped(&db, &world(), old.to_str(), "first").unwrap();
+        std::fs::write(&old, b"incomplete").unwrap();
+        let valid = dir.0.join(format!("{ID}.png"));
+        let pending = api::stage_thumbnail(&dir.0, ID, &image_bytes(Png, 3)).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_path BEFORE UPDATE OF thumbnail_path ON worlds
+            BEGIN SELECT RAISE(ABORT, 'fixture failure'); END;",
+        )
+        .unwrap();
+        assert!(resolve_world_thumb(&db, &dir.0, ID, Some(pending), true).is_err());
+        assert!(old.is_file() && valid.is_file());
+        assert_eq!(
+            db::world_thumbnail_path(&db, ID).unwrap().as_deref(),
+            old.to_str()
+        );
+        db.execute_batch("DROP TRIGGER reject_path").unwrap();
+        let path = resolve_world_thumb(&db, &dir.0, ID, None, false).unwrap();
+        assert_eq!(path.as_deref(), valid.to_str());
+        let saved = db::load_world(&db, ID).unwrap().unwrap();
+        assert_eq!(saved.thumbnail_path.as_deref(), valid.to_str());
+        assert_eq!(saved.last_refreshed_at.as_deref(), Some("first"));
+        assert!(!old.exists());
+    }
+
+    #[test]
+    fn a_late_visit_download_defers_to_a_concurrent_library_refresh() {
+        let dir = scratch("visit");
+        let db = db::open_memory().unwrap();
+        let stale = api::stage_thumbnail(&dir.0, ID, &image_bytes(Jpeg, 2)).unwrap();
+        let current = dir.0.join(format!("{ID}.png"));
+        std::fs::write(&current, image_bytes(Png, 3)).unwrap();
+        db::save_mapped(&db, &world(), current.to_str(), "current").unwrap();
+        let resolved = resolve_world_thumb(&db, &dir.0, ID, Some(stale), true).unwrap();
+        assert_eq!(resolved.as_deref(), current.to_str());
+        assert!(current.is_file());
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn overlapping_downloads_cannot_commit_a_deleted_path() {
+        let dir = scratch("db-overlap");
+        let db = db::open_memory().unwrap();
+        let world = world();
+        let a = api::stage_thumbnail(&dir.0, ID, &image_bytes(Jpeg, 2)).unwrap();
+        let b = api::stage_thumbnail(&dir.0, ID, &image_bytes(Png, 3)).unwrap();
+        let first = dir.0.join(format!("{ID}.jpg"));
+        let second = dir.0.join(format!("{ID}.png"));
+        save_world_with_thumb(&db, &dir.0, &world, Some(a), "first").unwrap();
+        assert!(first.is_file());
+        assert_eq!(
+            db::world_thumbnail_path(&db, ID).unwrap().as_deref(),
+            first.to_str()
+        );
+        save_world_with_thumb(&db, &dir.0, &world, Some(b), "second").unwrap();
+        assert!(!first.exists());
+        assert!(second.is_file());
+        assert_eq!(
+            db::world_thumbnail_path(&db, ID).unwrap().as_deref(),
+            second.to_str()
+        );
+    }
+}
+
+#[cfg(test)]
+mod auth_tests {
+    use super::*;
+
+    struct Scratch(std::path::PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn fixture() -> (Scratch, Session) {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "vrccm-auth-{}-{stamp}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir(&path).unwrap();
+        let config = Config {
+            auth_cookie: "first".into(),
+            two_factor_cookie: "device".into(),
+            picture_folders: vec![],
+            tag_maps: vec![],
+            auto_add_worlds: false,
+        };
+        let file = path.join("config.json");
+        settings::save(&file, &config).unwrap();
+        (Scratch(path), Session::new(file, config))
+    }
+
+    fn account() -> Account {
+        Account {
+            user_id: "usr_first".into(),
+            display_name: "First".into(),
+        }
+    }
+
+    fn edit(session: &mut Session, auth: &str) {
+        let mut next = session.config.clone();
+        next.auth_cookie = auth.into();
+        session.save_settings(next).unwrap();
+    }
+
+    fn outcome(auth: &str, device: &str) -> api::LoginOutcome {
+        api::LoginOutcome {
+            user_id: String::new(),
+            display_name: String::new(),
+            requires_two_factor: vec![],
+            auth_cookie: auth.into(),
+            two_factor_cookie: device.into(),
+        }
+    }
+
+    #[test]
+    fn delayed_login_and_verification_cannot_overwrite_manual_edits() {
+        for reply in [outcome("late", ""), outcome("", "late")] {
+            let (_dir, mut session) = fixture();
+            let request = session.begin_auth();
+            edit(&mut session, "second");
+            assert!(session.save_cookies(&request, &reply).is_err());
+            assert_eq!(session.auth_cookie, "second");
+            assert_eq!(session.two_factor_cookie, "device");
+            assert_eq!(settings::load(&session.path).unwrap(), session.config);
+        }
+    }
+
+    #[test]
+    fn newer_auth_wins_even_before_cookies_change() {
+        let (_dir, mut session) = fixture();
+        let older = session.begin_auth();
+        let newer = session.begin_auth();
+        assert!(session.save_cookies(&older, &outcome("late", "")).is_err());
+        session
+            .save_cookies(&newer, &outcome("second", ""))
+            .unwrap();
+        assert_eq!(session.auth_cookie, "second");
+    }
+
+    #[test]
+    fn a_challenge_invalidates_the_cached_account_and_preserves_other_settings() {
+        let (_dir, mut session) = fixture();
+        session.account = Some(account());
+        let request = session.begin_auth();
+        let mut next = session.config.clone();
+        next.auto_add_worlds = true;
+        session.save_settings(next).unwrap();
+        let mut challenge = outcome("challenge", "");
+        challenge.requires_two_factor.push("totp".into());
+        session.save_cookies(&request, &challenge).unwrap();
+        assert!(session.account.is_none());
+        assert!(session.auto_add_worlds);
+        assert_eq!(session.two_factor_cookie, "device");
+    }
+
+    #[test]
+    fn post_verification_account_cannot_publish_after_an_edit() {
+        let (_dir, mut session) = fixture();
+        let request = session.begin_auth();
+        let request = session
+            .save_cookies(&request, &outcome("", "verified"))
+            .unwrap();
+        edit(&mut session, "second");
+        assert!(session.publish_login(&request, account()).is_err());
+        assert!(session.account.is_none());
+    }
+
+    #[test]
+    fn a_delayed_logout_does_not_clear_new_credentials() {
+        let (_dir, mut session) = fixture();
+        let request = session.begin_auth();
+        edit(&mut session, "second");
+        assert!(session.logout(&request).is_err());
+        assert_eq!(settings::load(&session.path).unwrap().auth_cookie, "second");
+    }
+
+    #[test]
+    fn failed_remote_logout_reports_local_success_without_replaying_the_cookie() {
+        let (_dir, mut session) = fixture();
+        let request = session.begin_auth();
+        session.logout(&request).unwrap();
+        let signed_out = session.snapshot();
+        let failure = Err(api::FetchError::RateLimited);
+        assert!(session.finish_logout(&signed_out, failure).is_err());
+        assert!(session.auth_cookie.is_empty());
+        assert!(settings::load(&session.path)
+            .unwrap()
+            .auth_cookie
+            .is_empty());
+        edit(&mut session, "second");
+        assert!(session.finish_logout(&signed_out, Ok(())).is_err());
+        assert_eq!(session.auth_cookie, "second");
+    }
+
+    #[test]
+    fn a_failed_login_write_does_not_publish_or_lose_the_previous_account() {
+        let (_dir, mut session) = fixture();
+        session.account = Some(account());
+        let blocker = session.path.with_extension("json.tmp");
+        std::fs::create_dir(&blocker).unwrap();
+        let request = session.begin_auth();
+        let reply = outcome("second", "other");
+        assert!(session.save_cookies(&request, &reply).is_err());
+        assert_eq!(session.config, settings::load(&session.path).unwrap());
+        assert_eq!(session.account.as_ref().unwrap().user_id, "usr_first");
+        std::fs::remove_dir(blocker).unwrap();
+        let current = session.save_cookies(&request, &reply).unwrap();
+        assert!(session.account.is_none());
+        assert_eq!(current.cookies.auth, "second");
+        assert_eq!(current.cookies.two_factor, "other");
+        let second = Account {
+            user_id: "usr_second".into(),
+            display_name: "Second".into(),
+        };
+        session.publish_login(&current, second).unwrap();
+        assert_eq!(session.account.as_ref().unwrap().user_id, "usr_second");
+    }
+
+    #[test]
+    fn a_failed_replace_does_not_leave_a_credential_file_behind() {
+        let (dir, session) = fixture();
+        let target = dir.0.join("blocked.json");
+        std::fs::create_dir(&target).unwrap();
+        assert!(settings::save(&target, &session.config).is_err());
+        assert!(!target.with_extension("json.tmp").exists());
+    }
+
+    #[test]
+    fn stale_launch_cannot_return_the_previous_account() {
+        let (_dir, mut session) = fixture();
+        let request = session.snapshot();
+        edit(&mut session, "second");
+        let old = Some(Ok(("usr_first".into(), String::new())));
+        assert_ne!(
+            session.launch_id(&request, old, None).unwrap_or_default(),
+            "usr_first"
+        );
+    }
+
+    #[test]
+    fn a_lookup_cannot_publish_or_revoke_across_an_aba_edit() {
+        let (_dir, mut session) = fixture();
+        let request = session.snapshot();
+        edit(&mut session, "second");
+        edit(&mut session, "first");
+        let old = Ok(("usr_first".into(), String::new()));
+        let _ = session.finish_lookup(&request, old);
+        assert!(session.account.is_none());
+        let _ = session.finish_lookup(&request, Err(api::FetchError::Unauthorized));
+        assert_eq!(session.auth_cookie, "first");
+    }
+
+    #[test]
+    fn launch_lookup_caches_only_success_not_offline_fallback() {
+        let (_dir, mut session) = fixture();
+        let request = session.snapshot();
+        let offline = Some(Err(api::FetchError::RateLimited));
+        assert_eq!(
+            session
+                .launch_id(&request, offline, Some("usr_log".into()))
+                .unwrap(),
+            "usr_log"
+        );
+        assert!(session.account.is_none());
+        let ok = Some(Ok(("usr_first".into(), "First".into())));
+        assert_eq!(session.launch_id(&request, ok, None).unwrap(), "usr_first");
+        assert_eq!(session.account.unwrap().display_name, "First");
+    }
+
+    #[test]
+    fn logout_write_failure_is_consistent_and_retryable() {
+        let (_dir, mut session) = fixture();
+        session.account = Some(account());
+        let blocker = session.path.with_extension("json.tmp");
+        std::fs::create_dir(&blocker).unwrap();
+        let request = session.begin_auth();
+        assert!(session.logout(&request).is_err());
+        assert_eq!(session.config, settings::load(&session.path).unwrap());
+        assert!(session.account.is_some());
+        std::fs::remove_dir(blocker).unwrap();
+        let retry = session.begin_auth();
+        session.logout(&retry).unwrap();
+        assert!(session.auth_cookie.is_empty());
+        assert!(session.account.is_none());
+        assert_eq!(session.two_factor_cookie, "device");
+        assert_eq!(session.config, settings::load(&session.path).unwrap());
+    }
+
+    #[test]
+    fn unauthorized_cleanup_reports_write_failure_and_can_retry() {
+        let (_dir, mut session) = fixture();
+        let blocker = session.path.with_extension("json.tmp");
+        std::fs::create_dir(&blocker).unwrap();
+        let request = session.snapshot();
+        assert!(session
+            .finish_lookup(&request, Err(api::FetchError::Unauthorized))
+            .is_err());
+        assert_eq!(session.auth_cookie, "first");
+        std::fs::remove_dir(blocker).unwrap();
+        assert!(session
+            .finish_lookup(&request, Err(api::FetchError::Unauthorized))
+            .unwrap()
+            .is_none());
+        assert!(settings::load(&session.path)
+            .unwrap()
+            .auth_cookie
+            .is_empty());
+    }
+}
+
+#[cfg(test)]
 mod bulk_tests {
     use super::*;
+
+    #[test]
+    fn import_reports_a_committed_world_separately_from_success_counts() {
+        let report = ImportReport {
+            added: 0,
+            updated: 0,
+            duplicates: 0,
+            cancelled: false,
+            failed: vec![ImportFailure {
+                input: worlds::SAMPLE_WORLD_ID.into(),
+                message: "Saved, but the tags were not applied.".into(),
+                saved: true,
+            }],
+        };
+        let value = serde_json::to_value(report).unwrap();
+        assert_eq!(value["failed"][0]["saved"], true);
+        assert_eq!(value["added"], 0);
+    }
 
     #[test]
     fn refresh_report_serializes_in_camel_case() {
@@ -1984,5 +2798,48 @@ mod bulk_tests {
             "usr_log"
         );
         assert_eq!(preferred_user_id(Some("nonsense".into()), None), "");
+    }
+
+    #[test]
+    fn a_manual_cookie_edit_is_detected() {
+        let old = Config::default();
+        let mut next = old.clone();
+        assert!(!cookies_differ(&old, &next));
+        next.auth_cookie = "auth".into();
+        assert!(cookies_differ(&old, &next));
+        next.auth_cookie.clear();
+        assert!(!cookies_differ(&old, &next));
+        next.two_factor_cookie = "device".into();
+        assert!(cookies_differ(&old, &next));
+    }
+
+    #[test]
+    fn a_stale_account_lookup_does_not_apply_to_a_new_cookie() {
+        let config = Config {
+            auth_cookie: "new_cookie".into(),
+            ..Config::default()
+        };
+        let stale = Cookies {
+            auth: "old_cookie".into(),
+            two_factor: String::new(),
+        };
+        assert!(!cookies_unchanged(&config, &stale));
+        let current = cookies_from(&config);
+        assert!(cookies_unchanged(&config, &current));
+    }
+
+    #[test]
+    fn a_failed_account_lookup_still_uses_the_log_id() {
+        let offline = Some(Err(api::FetchError::Other(
+            "Could not reach VRChat: timed out".into(),
+        )));
+        assert_eq!(resolve_user_id(offline, Some("usr_log".into())), "usr_log");
+        let signed_in = Some(Ok(("usr_vrccm".into(), "Tea".into())));
+        assert_eq!(
+            resolve_user_id(signed_in, Some("usr_log".into())),
+            "usr_vrccm"
+        );
+        assert_eq!(resolve_user_id(None, Some("usr_log".into())), "usr_log");
+        assert_eq!(resolve_user_id(None, None), "");
     }
 }

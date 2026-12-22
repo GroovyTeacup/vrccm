@@ -84,18 +84,18 @@ pub fn parse_world_id(input: &str) -> Result<String, String> {
     let Some(start) = input.find("wrld_") else {
         return Err("Paste a world id or a VRChat world link.".into());
     };
-    let rest = &input[start..];
-    if rest.len() < 41 {
+    let Some(raw) = input[start..].get(..41) else {
         return Err("Paste a world id or a VRChat world link.".into());
-    }
-    let candidate = rest[..41].to_ascii_lowercase();
-    if !is_world_id(&candidate) {
+    };
+    let candidate = raw.to_ascii_lowercase();
+    if !is_canonical_world_id(&candidate) {
         return Err("Paste a world id or a VRChat world link.".into());
     }
     Ok(candidate)
 }
 
-fn is_world_id(id: &str) -> bool {
+/// Stored keys must already match the lowercase ID, not merely contain one.
+pub(crate) fn is_canonical_world_id(id: &str) -> bool {
     let Some(rest) = id.strip_prefix("wrld_") else {
         return false;
     };
@@ -116,7 +116,7 @@ fn is_world_id(id: &str) -> bool {
             let Some(byte) = bytes.get(index).copied() else {
                 return false;
             };
-            if !byte.is_ascii_hexdigit() {
+            if !matches!(byte, b'0'..=b'9' | b'a'..=b'f') {
                 return false;
             }
             index += 1;
@@ -186,17 +186,14 @@ struct SearchPackage {
     platform: String,
 }
 
-/// Parse a search page. `page_size` is how many hits the caller will show; a longer
-/// array means another page exists. Rows without a usable world id are skipped.
+/// Offsets count raw API positions. The extra row signals another page and
+/// must not fill a gap left by a malformed row on this one.
 pub fn parse_world_search(text: &str, page_size: usize) -> Result<RemotePage, String> {
     let values: Vec<Value> = serde_json::from_str(text)
         .map_err(|_| "VRChat returned a response VRCCM could not read.".to_string())?;
     let has_more = values.len() > page_size;
     let mut hits = Vec::new();
-    for value in values {
-        if hits.len() == page_size {
-            break;
-        }
+    for value in values.into_iter().take(page_size) {
         let Ok(row) = serde_json::from_value::<SearchHitJson>(value) else {
             continue;
         };
@@ -258,12 +255,13 @@ fn author_tags_of(tags: &[String]) -> Vec<String> {
 pub fn parse_api_json(text: &str) -> Result<MappedWorld, String> {
     let world: ApiWorld = serde_json::from_str(text)
         .map_err(|_| "VRChat returned a response VRCCM could not read.".to_string())?;
-    if parse_world_id(&world.id).is_err() {
+    let id = world.id.to_ascii_lowercase();
+    if !is_canonical_world_id(&id) {
         return Err("VRChat returned a world id VRCCM could not use.".into());
     }
     let platforms = platforms_of(&world);
     Ok(MappedWorld {
-        id: world.id.to_ascii_lowercase(),
+        id,
         name: world.name,
         description: world.description,
         author_id: world.author_id,
@@ -345,6 +343,7 @@ mod tests {
         );
         assert!(parse_world_id("hello").is_err());
         assert!(parse_world_id("wrld_not-a-uuid").is_err());
+        assert!(parse_world_id(&format!("{}é", &SAMPLE_WORLD_ID[..40])).is_err());
     }
 
     #[test]
@@ -411,6 +410,29 @@ mod tests {
         );
         assert_eq!(page.hits[0].author_tags, vec!["chill".to_string()]);
         assert!(page.hits[1].thumbnail_url.contains("file_b"));
+    }
+
+    #[test]
+    fn search_page_never_consumes_the_next_offsets_lookahead() {
+        let text = r#"[
+            {"id":"invalid"},
+            {"id":"wrld_00000000-0000-4000-8000-000000000001","name":"First"},
+            {"id":"wrld_00000000-0000-4000-8000-000000000002","name":"Next"}
+        ]"#;
+        let first = parse_world_search(text, 2).unwrap();
+        assert!(first.has_more);
+        assert_eq!(first.hits.len(), 1);
+        assert_eq!(first.hits[0].name, "First");
+        let empty = parse_world_search(text, 1).unwrap();
+        assert!(empty.has_more && empty.hits.is_empty());
+    }
+
+    #[test]
+    fn api_world_ids_are_keys_not_free_form_links() {
+        let valid = format!(r#"{{"id":"{SAMPLE_WORLD_ID}","name":"Fixture"}}"#);
+        assert!(parse_api_json(&valid).is_ok());
+        let embedded = valid.replace(SAMPLE_WORLD_ID, &format!("link/{SAMPLE_WORLD_ID}"));
+        assert!(parse_api_json(&embedded).is_err());
     }
 
     #[test]

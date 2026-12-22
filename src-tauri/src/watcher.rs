@@ -1,10 +1,12 @@
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use chrono::NaiveDateTime;
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -95,14 +97,157 @@ enum LogEvent {
     },
     /// The client is actually in the room now. This is the point a visit
     /// starts, and it is the confirmation the join request never was.
-    EnteredRoom { world_name: String, at: String },
-    /// Leaving the room, with the log's stamp so the visit can be timed.
-    Left { at: String },
-    Screenshot { path: String },
+    EnteredRoom {
+        world_name: String,
+        at: String,
+    },
+    /// An unstamped exit clears presence but cannot time a visit.
+    Left {
+        at: Option<String>,
+    },
+    Screenshot {
+        path: String,
+    },
     /// The client logged in as this account. Printed once per session, and it
     /// carries both the name and the id, so the local user id is available
     /// without asking VRChat for it.
-    SignedIn { user_id: String, display_name: String },
+    SignedIn {
+        user_id: String,
+        display_name: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeaveEvidence {
+    /// An explicit leave, disconnect or application-quit line.
+    Logged,
+    /// The last stamped line of a session that stopped without leaving.
+    SessionEnd,
+}
+
+/// A visit end waiting to be written, with the evidence that established it.
+struct PendingLeave {
+    world_id: String,
+    entered_at: String,
+    left_at: String,
+    evidence: LeaveEvidence,
+}
+
+/// Write leave timestamps whose strength of evidence matters: `note_leave`
+/// keeps the first known duration, so only use a session-end estimate in
+/// the absence of a matching stamped exit. A clock change or
+/// a corrupted stamp can put the leave before the join. That still rules out
+/// attributing the rest of the session to this visit.
+fn record_leaves(connection: &Connection, leaves: &[PendingLeave]) -> Result<(), String> {
+    for leave in leaves {
+        if leave.evidence == LeaveEvidence::SessionEnd
+            && leaves.iter().any(|other| {
+                other.evidence == LeaveEvidence::Logged
+                    && other.world_id == leave.world_id
+                    && other.entered_at == leave.entered_at
+            })
+        {
+            continue;
+        }
+        if let Some(duration) = duration_between(&leave.entered_at, &leave.left_at) {
+            db::note_leave(connection, &leave.world_id, &leave.entered_at, duration)?;
+        }
+    }
+    Ok(())
+}
+
+enum RecoveredEnd {
+    Logged(String),
+    Superseded,
+    NoLeave,
+}
+
+/// Find the end of `open` in an older log, streaming the file once.
+///
+/// Start at byte zero rather than a saved offset: if the process stopped after
+/// saving an offset but before saving the open visit, the leave may sit just
+/// before that offset. Matching both world and entry time skips earlier visits.
+fn visit_end_in_log(path: &Path, open: &OpenVisit) -> RecoveredEnd {
+    let Ok(file) = File::open(path) else {
+        return RecoveredEnd::NoLeave;
+    };
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::new();
+    let mut pending_name = String::new();
+    let mut pending_world: Option<String> = None;
+    let mut tracking = false;
+    let mut left_unstamped = false;
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => return RecoveredEnd::NoLeave,
+            Ok(_) => {}
+        }
+        let text = String::from_utf8_lossy(&buf);
+        let line = text.trim_end_matches(|c| c == '\r' || c == '\n');
+        match parse_line(line, &mut pending_name) {
+            Some(LogEvent::Joining { world_id, .. }) => {
+                pending_world = Some(world_id);
+            }
+            Some(LogEvent::EnteredRoom { at, .. }) => {
+                let Some(world_id) = pending_world.take() else {
+                    continue;
+                };
+                if at == open.entered_at && world_id == open.world_id {
+                    tracking = true;
+                } else if tracking {
+                    return RecoveredEnd::Superseded;
+                }
+            }
+            Some(LogEvent::Left { at }) => {
+                pending_world = None;
+                if tracking && !left_unstamped {
+                    if let Some(at) = at {
+                        return RecoveredEnd::Logged(at);
+                    }
+                    // Keep looking for a superseding entry, not a second exit.
+                    left_unstamped = true;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Evidence for a visit still open when a newer log appeared. A logged leave in
+/// the old file is exact; the old file's tail (or the last stamp VRCCM saw) is
+/// queued as a fallback and becomes the duration only if no logged end applies.
+fn changed_log_leaves(open: &OpenVisit) -> Vec<PendingLeave> {
+    let mut leaves = Vec::new();
+    match visit_end_in_log(Path::new(&open.file), open) {
+        RecoveredEnd::Superseded => return leaves,
+        RecoveredEnd::Logged(left_at) => leaves.push(PendingLeave {
+            world_id: open.world_id.clone(),
+            entered_at: open.entered_at.clone(),
+            left_at,
+            evidence: LeaveEvidence::Logged,
+        }),
+        RecoveredEnd::NoLeave => {}
+    }
+    queue_session_end(&mut leaves, open);
+    leaves
+}
+
+fn queue_session_end(leaves: &mut Vec<PendingLeave>, open: &OpenVisit) {
+    // Prefer the file's real tail over the stamp remembered from the last tick:
+    // if VRCCM was closed while VRChat kept running, the remembered stamp is
+    // stale and would end the visit early.
+    let closed_at = tail_stamp(Path::new(&open.file))
+        .filter(|stamp| stamp.as_str() > open.last_stamp.as_str())
+        .unwrap_or_else(|| open.last_stamp.clone());
+    if !closed_at.is_empty() {
+        leaves.push(PendingLeave {
+            world_id: open.world_id.clone(),
+            entered_at: open.entered_at.clone(),
+            left_at: closed_at,
+            evidence: LeaveEvidence::SessionEnd,
+        });
+    }
 }
 
 pub fn spawn(app: AppHandle) {
@@ -114,7 +259,9 @@ pub fn spawn(app: AppHandle) {
             let app_for_tick = app.clone();
             let files_in = files.clone();
             let caught = caught_up;
-            let joined = tauri::async_runtime::spawn_blocking(move || poll(&app_for_tick, files_in, caught)).await;
+            let joined =
+                tauri::async_runtime::spawn_blocking(move || poll(&app_for_tick, files_in, caught))
+                    .await;
             if let Ok(Ok(tick)) = joined {
                 files = tick.files;
                 caught_up = true;
@@ -145,12 +292,25 @@ pub fn spawn(app: AppHandle) {
     });
 }
 
-fn poll(app: &AppHandle, mut files: HashMap<String, FileCursor>, caught_up: bool) -> Result<Tick, String> {
+fn poll(
+    app: &AppHandle,
+    files: HashMap<String, FileCursor>,
+    caught_up: bool,
+) -> Result<Tick, String> {
     let state = app.state::<AppState>();
-    let logs = list_logs();
+    poll_logs(&state.db, &state.presence, &list_logs(), files, caught_up)
+}
+
+fn poll_logs(
+    database: &Mutex<Connection>,
+    presence: &Mutex<Option<Presence>>,
+    logs: &[PathBuf],
+    mut files: HashMap<String, FileCursor>,
+    caught_up: bool,
+) -> Result<Tick, String> {
     let newest = logs.last().map(|path| path.to_string_lossy().to_string());
     if files.is_empty() {
-        if let Ok(connection) = state.db.lock() {
+        if let Ok(connection) = database.lock() {
             if let Ok(stored) = db::log_offsets(&connection) {
                 for (path, position) in stored {
                     files.entry(path).or_insert(FileCursor {
@@ -164,12 +324,11 @@ fn poll(app: &AppHandle, mut files: HashMap<String, FileCursor>, caught_up: bool
         }
     }
 
-    let previous = state.presence.lock().ok().and_then(|presence| presence.clone());
+    let previous = presence.lock().ok().and_then(|slot| slot.clone());
     let mut current = if caught_up { previous.clone() } else { None };
     let mut visits: Vec<(String, String, String, String)> = Vec::new();
-    // (world_id, entered_at, closed_at). A leave line and a session's last
-    // written line are both real evidence of when the visit ended.
-    let mut leaves: Vec<(String, String, String)> = Vec::new();
+    // Defer the single possible session estimate until all stamped exits are known.
+    let mut leaves: Vec<PendingLeave> = Vec::new();
     let mut screenshots = Vec::new();
     // Who the client is signed in as, when this tick saw the login line.
     let mut signed_in: Option<(String, String)> = None;
@@ -180,7 +339,7 @@ fn poll(app: &AppHandle, mut files: HashMap<String, FileCursor>, caught_up: bool
     if !caught_up {
         if let Some(path) = newest.as_deref() {
             let known = {
-                let connection = state.db.lock().map_err(|_| "database lock".to_string())?;
+                let connection = database.lock().map_err(|_| "database lock".to_string())?;
                 db::meta_get(&connection, LOCAL_USER_ID_KEY).ok().flatten()
             };
             if known.is_none() {
@@ -190,50 +349,29 @@ fn poll(app: &AppHandle, mut files: HashMap<String, FileCursor>, caught_up: bool
     }
     // The visit in progress, restored from the database so a restart can still
     // close a visit whose leave line was never written.
-    let mut open_visit = load_open_visit(&state);
+    let mut open_visit = load_open_visit(database);
 
-    // A new log file means a new VRChat session. The previous session is over,
-    // so its open visit is closed at the last line that session printed. This
-    // is the case a hard quit leaves behind: no leave line, just a new file.
+    // Startup replays the newest log from zero; a live cursor is already past
+    // the persisted entry. Only confirmed entries after it invalidate its tail.
+    let mut stale_visit = None;
+    let mut seen_stale_entry = caught_up;
     if let Some(open) = open_visit.as_ref() {
         if newest.as_deref() != Some(open.file.as_str()) {
-            // Prefer the file's real tail over the stamp remembered from the
-            // last tick: if VRCCM was closed while VRChat kept running, the
-            // remembered stamp is stale and would end the visit early.
-            let closed_at = tail_stamp(Path::new(&open.file))
-                .filter(|stamp| stamp.as_str() > open.last_stamp.as_str())
-                .unwrap_or_else(|| open.last_stamp.clone());
-            if !closed_at.is_empty() {
-                // The session stopped writing while the visit was still open,
-                // which means VRChat never left the world: the last line the
-                // session printed is when it ended.
-                leaves.push((
-                    open.world_id.clone(),
-                    open.entered_at.clone(),
-                    closed_at,
-                ));
-            }
+            leaves.extend(changed_log_leaves(open));
             open_visit = None;
             current = None;
         } else if log_is_stale(Path::new(&open.file), STALE_SESSION) {
-            // Same log, but nothing has written to it for a long while, so
-            // VRChat is not running: it was killed or crashed without leaving
-            // a line. Nothing else will ever close this visit, so it is closed
-            // at the last thing the session wrote, which is the last moment it
-            // was known to be active.
-            if let Some(closed_at) = tail_stamp(Path::new(&open.file)) {
-                leaves.push((
-                    open.world_id.clone(),
-                    open.entered_at.clone(),
-                    closed_at,
-                ));
+            // An incremental read can still find a leave just past the cursor.
+            // On restart, reconstruct the active visit from the start instead.
+            stale_visit = open_visit.clone();
+            if !caught_up {
+                open_visit = None;
             }
-            open_visit = None;
             current = None;
         }
     }
 
-    for path in &logs {
+    for path in logs {
         let key = path.to_string_lossy().to_string();
         let cursor = files.entry(key.clone()).or_insert(FileCursor {
             position: 0,
@@ -289,6 +427,13 @@ fn poll(app: &AppHandle, mut files: HashMap<String, FileCursor>, caught_up: bool
                     let Some((world_id, location, _joined_at)) = cursor.pending_join.take() else {
                         continue;
                     };
+                    if let Some(stale) = stale_visit.as_ref().filter(|v| v.file == key) {
+                        if world_id == stale.world_id && at == stale.entered_at {
+                            seen_stale_entry = true;
+                        } else if seen_stale_entry {
+                            stale_visit = None;
+                        }
+                    }
                     let world_name = if world_name.trim().is_empty() {
                         cursor.pending_name.clone()
                     } else {
@@ -304,7 +449,12 @@ fn poll(app: &AppHandle, mut files: HashMap<String, FileCursor>, caught_up: bool
                     // The visit starts when the room was entered, not when the
                     // join was requested: the request can sit in a loading
                     // screen for a while, and that is not time in the world.
-                    visits.push((world_id.clone(), world_name.clone(), location.clone(), at.clone()));
+                    visits.push((
+                        world_id.clone(),
+                        world_name.clone(),
+                        location.clone(),
+                        at.clone(),
+                    ));
                     open_visit = Some(OpenVisit {
                         world_id: world_id.clone(),
                         entered_at: at.clone(),
@@ -320,8 +470,13 @@ fn poll(app: &AppHandle, mut files: HashMap<String, FileCursor>, caught_up: bool
                 }
                 Some(LogEvent::Left { at }) => {
                     cursor.pending_join = None;
-                    if let Some(open) = open_visit.take() {
-                        leaves.push((open.world_id, open.entered_at, at));
+                    if let (Some(open), Some(at)) = (open_visit.take(), at) {
+                        leaves.push(PendingLeave {
+                            world_id: open.world_id,
+                            entered_at: open.entered_at,
+                            left_at: at,
+                            evidence: LeaveEvidence::Logged,
+                        });
                     }
                     current = None;
                 }
@@ -345,20 +500,22 @@ fn poll(app: &AppHandle, mut files: HashMap<String, FileCursor>, caught_up: bool
         }
     }
 
-    let connection = state.db.lock().map_err(|_| "The database lock was poisoned.".to_string())?;
+    if let Some(stale) = stale_visit {
+        queue_session_end(&mut leaves, &stale);
+        open_visit = None;
+        current = None;
+    }
+
+    let connection = database
+        .lock()
+        .map_err(|_| "The database lock was poisoned.".to_string())?;
     let mut visits_changed = false;
     for (id, name, location, at) in &visits {
         if db::note_visit(&connection, id, name, location, at)? {
             visits_changed = true;
         }
     }
-    for (id, entered_at, left_at) in &leaves {
-        // A clock change or a corrupted stamp can put the leave before the
-        // join; a negative duration is worse than none, so it is skipped.
-        if let Some(duration) = duration_between(entered_at, left_at) {
-            db::note_leave(&connection, id, entered_at, duration)?;
-        }
-    }
+    record_leaves(&connection, &leaves)?;
     for (path, cursor) in &files {
         db::save_log_offset(&connection, path, cursor.position as i64)?;
     }
@@ -382,7 +539,7 @@ fn poll(app: &AppHandle, mut files: HashMap<String, FileCursor>, caught_up: bool
     drop(connection);
     let presence_changed = current != previous;
     if presence_changed {
-        if let Ok(mut slot) = state.presence.lock() {
+        if let Ok(mut slot) = presence.lock() {
             *slot = current.clone();
         }
     }
@@ -400,7 +557,8 @@ async fn index_ready(app: &AppHandle, pending: &mut Vec<PendingShot>) {
         return;
     }
     let now = Instant::now();
-    pending.retain(|shot| now < shot.give_up && (shot.indexed.is_none() || now < shot.settle_until));
+    pending
+        .retain(|shot| now < shot.give_up && (shot.indexed.is_none() || now < shot.settle_until));
     let ready: Vec<(PathBuf, Option<PathBuf>)> = pending
         .iter()
         .filter(|shot| shot.not_before <= now)
@@ -430,7 +588,10 @@ async fn index_ready(app: &AppHandle, pending: &mut Vec<PendingShot>) {
             .unwrap_or_default();
         let Ok(connection) = state.db.lock() else {
             return (
-                ready_for_index.iter().map(|_| IndexOutcome::Later).collect(),
+                ready_for_index
+                    .iter()
+                    .map(|_| IndexOutcome::Later)
+                    .collect(),
                 Vec::new(),
                 None,
             );
@@ -491,7 +652,8 @@ async fn index_ready(app: &AppHandle, pending: &mut Vec<PendingShot>) {
     })
     .await;
     #[allow(unused_variables)]
-    let Ok((outcomes, shot_worlds, shot_path)) = indexed else {
+    let Ok((outcomes, shot_worlds, shot_path)) = indexed
+    else {
         drop(guard);
         return;
     };
@@ -499,7 +661,10 @@ async fn index_ready(app: &AppHandle, pending: &mut Vec<PendingShot>) {
     let now = Instant::now();
     for ((logged, _), outcome) in ready.iter().zip(outcomes) {
         match outcome {
-            IndexOutcome::Indexed { path, changed: updated } => {
+            IndexOutcome::Indexed {
+                path,
+                changed: updated,
+            } => {
                 if updated {
                     changed = true;
                 }
@@ -514,7 +679,8 @@ async fn index_ready(app: &AppHandle, pending: &mut Vec<PendingShot>) {
             IndexOutcome::Later => {}
         }
     }
-    pending.retain(|shot| now < shot.give_up && (shot.indexed.is_none() || now < shot.settle_until));
+    pending
+        .retain(|shot| now < shot.give_up && (shot.indexed.is_none() || now < shot.settle_until));
     if changed {
         if let Err(error) = app.emit("picture-added", ()) {
             log::warn!("could not emit picture-added: {error}");
@@ -572,8 +738,8 @@ enum IndexOutcome {
     Later,
 }
 
-fn load_open_visit(state: &AppState) -> Option<OpenVisit> {
-    let connection = state.db.lock().ok()?;
+fn load_open_visit(database: &Mutex<Connection>) -> Option<OpenVisit> {
+    let connection = database.lock().ok()?;
     let stored = db::meta_get(&connection, OPEN_VISIT_KEY).ok()??;
     serde_json::from_str(&stored).ok()
 }
@@ -592,12 +758,10 @@ fn tail_stamp(path: &Path) -> Option<String> {
     let mut buf = Vec::new();
     file.read_to_end(&mut buf).ok()?;
     let text = String::from_utf8_lossy(&buf);
-    text.lines()
-        .rev()
-        .find_map(|line| {
-            let stamp = log_stamp_opt(line);
-            stamp
-        })
+    text.lines().rev().find_map(|line| {
+        let stamp = log_stamp_opt(line);
+        stamp
+    })
 }
 
 /// Whether a log has gone unwritten for long enough that its session is gone.
@@ -631,7 +795,10 @@ fn list_logs() -> Vec<PathBuf> {
                 let path = entry.path();
                 let name = path.file_name()?.to_str()?;
                 if name.starts_with("output_log_") && name.ends_with(".txt") {
-                    let modified = entry.metadata().and_then(|metadata| metadata.modified()).ok()?;
+                    let modified = entry
+                        .metadata()
+                        .and_then(|metadata| metadata.modified())
+                        .ok()?;
                     Some((path, modified))
                 } else {
                     None
@@ -709,35 +876,22 @@ fn parse_line(line: &str, pending_name: &mut String) -> Option<LogEvent> {
             at: log_stamp(line),
         });
     }
-    if line.contains("] OnLeftRoom") {
+    // Disconnects and quitting in-world can replace OnLeftRoom altogether.
+    if line.contains("] OnLeftRoom")
+        || line.contains("] OnDisconnected:")
+        || line.contains("VRCApplication: HandleApplicationQuit")
+    {
         pending_name.clear();
         return Some(LogEvent::Left {
-            at: log_stamp(line),
-        });
-    }
-    // A disconnect is a leave in every way that matters for timing: the client
-    // is no longer in the instance, so counting past it would bill menu time
-    // to the world. The log prints this instead of `OnLeftRoom` on a network
-    // drop or a client-side disconnect.
-    if line.contains("] OnDisconnected:") {
-        pending_name.clear();
-        return Some(LogEvent::Left {
-            at: log_stamp(line),
-        });
-    }
-    // VRChat quitting from inside a world prints no leave line, so without this
-    // the visit stays open and the next session's join would close it hours
-    // later. This is the exact moment the client went away.
-    if line.contains("VRCApplication: HandleApplicationQuit") {
-        pending_name.clear();
-        return Some(LogEvent::Left {
-            at: log_stamp(line),
+            at: log_stamp_opt(line),
         });
     }
     if let Some(path) = after(line, "] Took screenshot to: ") {
         let path = path.trim();
         if !path.is_empty() {
-            return Some(LogEvent::Screenshot { path: path.to_string() });
+            return Some(LogEvent::Screenshot {
+                path: path.to_string(),
+            });
         }
     }
     if let Some(rest) = after(line, "Preforming post login checks for ") {
@@ -794,9 +948,7 @@ fn after<'a>(line: &'a str, marker: &str) -> Option<&'a str> {
 }
 
 fn log_stamp(line: &str) -> String {
-    line.get(..19)
-        .and_then(|prefix| NaiveDateTime::parse_from_str(prefix, "%Y.%m.%d %H:%M:%S").ok())
-        .map(|time| time.format("%Y-%m-%dT%H:%M:%S").to_string())
+    log_stamp_opt(line)
         .unwrap_or_else(|| chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string())
 }
 
@@ -833,7 +985,9 @@ fn is_recent(line: &str) -> bool {
     let Ok(time) = NaiveDateTime::parse_from_str(prefix, "%Y.%m.%d %H:%M:%S") else {
         return false;
     };
-    let age = chrono::Local::now().naive_local().signed_duration_since(time);
+    let age = chrono::Local::now()
+        .naive_local()
+        .signed_duration_since(time);
     (-60..RECENT_SHOT).contains(&age.num_seconds())
 }
 
@@ -875,7 +1029,10 @@ mod tests {
             "2022.08.13 18:57:00 Log        -  [Behaviour] OnLeftRoom",
             &mut name,
         )
-        .is_some_and(|event| event == LogEvent::Left { at: "2022-08-13T18:57:00".into() }));
+        .is_some_and(|event| event
+            == LogEvent::Left {
+                at: Some("2022-08-13T18:57:00".into())
+            }));
         assert!(name.is_empty());
     }
 
@@ -956,7 +1113,7 @@ mod tests {
                 &mut name,
             ),
             Some(LogEvent::Left {
-                at: "2026-11-28T22:00:51".into()
+                at: Some("2026-11-28T22:00:51".into())
             })
         );
     }
@@ -972,7 +1129,7 @@ mod tests {
                 &mut name,
             ),
             Some(LogEvent::Left {
-                at: "2026-11-28T18:52:54".into()
+                at: Some("2026-11-28T18:52:54".into())
             })
         );
     }
@@ -994,7 +1151,7 @@ mod tests {
     /// would be meaningless.
     #[test]
     fn the_tail_stamp_is_the_last_line_with_a_time() {
-        let path = std::env::temp_dir().join("vrccm-tail-stamp-test.txt");
+        let path = temporary_log("tail-stamp");
         std::fs::write(
             &path,
             "2026.11.28 22:00:00 Debug      -  [Behaviour] Entering Room: A\n\
@@ -1011,7 +1168,7 @@ mod tests {
     /// still being appended to is not.
     #[test]
     fn staleness_follows_the_files_own_mtime() {
-        let path = std::env::temp_dir().join("vrccm-stale-test.txt");
+        let path = temporary_log("stale");
         std::fs::write(&path, "2026.11.28 22:00:00 Debug      -  alive\n").unwrap();
         assert!(
             !log_is_stale(&path, Duration::from_secs(20 * 60)),
@@ -1040,8 +1197,435 @@ mod tests {
     }
 
     #[test]
+    fn a_logged_leave_supersedes_a_stale_session_end_estimate() {
+        let connection = db::open_memory().unwrap();
+        let world_id = "wrld_00000000-0000-4000-8000-000000000004";
+        let location = format!("{world_id}:1~region(us)");
+        let path = temporary_log("recovery");
+        std::fs::write(
+            &path,
+            format!(
+                "2026.11.28 10:00:00 Log        -  [Behaviour] Entering Room: Sample World\n\
+                 2026.11.28 10:00:00 Log        -  [RoomManager] Joining {location}\n\
+                 2026.11.28 10:00:00 Log        -  [Behaviour] Joining or Creating Room: Sample World\n\
+                 2026.11.28 10:10:00 Log        -  [Behaviour] OnLeftRoom\n\
+                 2026.11.28 11:00:00 Debug      -  still open after the visit\n"
+            ),
+        )
+        .unwrap();
+        let content = std::fs::read_to_string(&path).unwrap();
+        let mut pending_name = String::new();
+        let mut entered_at = None;
+        let mut logged_leave = None;
+        for line in content.lines() {
+            match parse_line(line, &mut pending_name) {
+                Some(LogEvent::EnteredRoom { at, .. }) => entered_at = Some(at),
+                Some(LogEvent::Left { at }) => logged_leave = at,
+                _ => {}
+            }
+        }
+        let session_end = tail_stamp(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let entered_at = entered_at.unwrap();
+        let logged_leave = logged_leave.unwrap();
+        assert_eq!(entered_at, "2026-11-28T10:00:00");
+        assert_eq!(logged_leave, "2026-11-28T10:10:00");
+        assert_eq!(session_end, "2026-11-28T11:00:00");
+
+        assert!(db::note_visit(
+            &connection,
+            world_id,
+            "Sample World",
+            &location,
+            &entered_at
+        )
+        .unwrap());
+        let leaves = [
+            PendingLeave {
+                world_id: world_id.into(),
+                entered_at: entered_at.clone(),
+                left_at: session_end,
+                evidence: LeaveEvidence::SessionEnd,
+            },
+            PendingLeave {
+                world_id: world_id.into(),
+                entered_at: entered_at.clone(),
+                left_at: logged_leave,
+                evidence: LeaveEvidence::Logged,
+            },
+        ];
+        record_leaves(&connection, &leaves).unwrap();
+        let stats = db::visit_stats(&connection, world_id).unwrap();
+        assert_eq!(stats.count, 1);
+        assert_eq!(stats.timed_count, 1);
+        assert_eq!(stats.total_ms, 10 * 60 * 1000);
+
+        assert!(!db::note_visit(
+            &connection,
+            world_id,
+            "Sample World",
+            &location,
+            &entered_at
+        )
+        .unwrap());
+        record_leaves(&connection, &leaves).unwrap();
+        let replayed = db::visit_stats(&connection, world_id).unwrap();
+        assert_eq!(replayed.count, 1);
+        assert_eq!(replayed.total_ms, 10 * 60 * 1000);
+    }
+
+    #[test]
+    fn a_session_end_estimate_still_closes_a_visit_without_a_leave() {
+        let connection = db::open_memory().unwrap();
+        let world_id = "wrld_00000000-0000-4000-8000-000000000005";
+        assert!(db::note_visit(&connection, world_id, "Other", "", "2026-11-28T10:00:00").unwrap());
+        record_leaves(
+            &connection,
+            &[PendingLeave {
+                world_id: world_id.into(),
+                entered_at: "2026-11-28T10:00:00".into(),
+                left_at: "2026-11-28T11:00:00".into(),
+                evidence: LeaveEvidence::SessionEnd,
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            db::visit_stats(&connection, world_id).unwrap().total_ms,
+            60 * 60 * 1000
+        );
+    }
+
+    fn temporary_log(name: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        std::env::temp_dir().join(format!(
+            "vrccm-{name}-{}-{}.txt",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+
+    fn first_visit() -> String {
+        let id = worlds::SAMPLE_WORLD_ID;
+        format!(
+            "2020.01.01 10:00:00 Log - [RoomManager] Joining {id}:1\n\
+             2020.01.01 10:00:00 Log - [Behaviour] Joining or Creating Room: First\n\
+             2020.01.01 10:05:00 Debug - still here\n"
+        )
+    }
+
+    fn recover_visit(after: &str, rotated: bool, caught_up: bool) -> (Connection, OpenVisit) {
+        let database = Mutex::new(db::open_memory().unwrap());
+        let presence = Mutex::new(None);
+        let mut logs = vec![temporary_log("replay")];
+        let first = first_visit();
+        std::fs::write(&logs[0], &first).unwrap();
+        let tick = poll_logs(&database, &presence, &logs, HashMap::new(), false).unwrap();
+        let open = load_open_visit(&database).unwrap();
+        assert_eq!(open.last_stamp, "2020-01-01T10:05:00");
+
+        let tail = "2020.01.01 11:00:00 Debug - still writing\n";
+        std::fs::write(&logs[0], format!("{first}{after}{tail}")).unwrap();
+        if rotated {
+            logs.push(temporary_log("new-session"));
+            std::fs::write(&logs[1], "").unwrap();
+        } else {
+            File::options()
+                .write(true)
+                .open(&logs[0])
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH)
+                .unwrap();
+        }
+        let files = if caught_up {
+            tick.files
+        } else {
+            HashMap::new()
+        };
+        let next = poll_logs(&database, &presence, &logs, files, caught_up).unwrap();
+        for log in logs {
+            std::fs::remove_file(log).unwrap();
+        }
+        assert!(next.presence.is_none());
+        assert!(load_open_visit(&database).is_none());
+        (database.into_inner().unwrap(), open)
+    }
+
+    fn check_superseded_visit(next_id: &str, rotated: bool, before_next: &str) {
+        let after = format!(
+            "{before_next}\
+             2020.01.01 10:10:00 Log - [RoomManager] Joining {next_id}:2\n\
+             2020.01.01 10:11:00 Log - [Behaviour] Joining or Creating Room: Second\n\
+             2020.01.01 10:20:00 Log - [Behaviour] OnLeftRoom\n"
+        );
+        let (connection, open) = recover_visit(&after, rotated, false);
+        let first_duration: Option<i64> = connection
+            .query_row(
+                "SELECT duration_ms FROM world_visits WHERE world_id = ?1 AND entered_at = ?2",
+                [&open.world_id, &open.entered_at],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(first_duration, None, "the first visit has no known end");
+        let stats = db::visit_stats(&connection, worlds::SAMPLE_WORLD_ID).unwrap();
+        let same_world_replayed = !rotated && next_id == open.world_id;
+        assert_eq!(stats.count, if same_world_replayed { 2 } else { 1 });
+        assert_eq!(stats.timed_count, if same_world_replayed { 1 } else { 0 });
+        if !rotated {
+            assert_eq!(
+                db::visit_stats(&connection, next_id).unwrap().total_ms,
+                540_000
+            );
+        }
+    }
+
+    const SECOND_WORLD: &str = "wrld_00000000-0000-4000-8000-000000000002";
+
+    #[test]
+    fn a_refused_join_does_not_cancel_the_session_estimate() {
+        let request = format!("2020.01.01 10:10:00 Log - [RoomManager] Joining {SECOND_WORLD}:2\n");
+        for rotated in [false, true] {
+            let (connection, open) = recover_visit(&request, rotated, false);
+            let stats = db::visit_stats(&connection, &open.world_id).unwrap();
+            assert_eq!(stats.total_ms, 3_600_000);
+        }
+    }
+
+    #[test]
+    fn a_stale_cursor_still_reads_an_unseen_explicit_leave() {
+        let leave = "2020.01.01 10:07:00 Log - [Behaviour] OnLeftRoom\n";
+        let (connection, open) = recover_visit(leave, false, true);
+        let stats = db::visit_stats(&connection, &open.world_id).unwrap();
+        assert_eq!(stats.total_ms, 420_000);
+    }
+
+    #[test]
+    fn a_nonpositive_logged_interval_is_not_replaced_by_menu_time() {
+        for time in ["10:00:00", "09:59:59"] {
+            let leave = format!("2020.01.01 {time} Log - [Behaviour] OnLeftRoom\n");
+            for rotated in [false, true] {
+                let (connection, open) = recover_visit(&leave, rotated, false);
+                let stats = db::visit_stats(&connection, &open.world_id).unwrap();
+                assert_eq!(stats.timed_count, 0, "{time}, rotated={rotated}");
+            }
+        }
+    }
+
+    #[test]
+    fn rotated_log_does_not_charge_another_rooms_tail() {
+        check_superseded_visit(SECOND_WORLD, true, "");
+    }
+
+    #[test]
+    fn rotated_log_does_not_charge_a_later_visit_to_the_same_world() {
+        check_superseded_visit(worlds::SAMPLE_WORLD_ID, true, "");
+    }
+
+    #[test]
+    fn rotated_log_checks_for_supersession_after_an_unstamped_leave() {
+        check_superseded_visit(SECOND_WORLD, true, "Log - [Behaviour] OnLeftRoom\n");
+    }
+
+    #[test]
+    fn stale_replay_does_not_charge_another_rooms_tail() {
+        check_superseded_visit(SECOND_WORLD, false, "");
+    }
+
+    #[test]
+    fn stale_replay_does_not_charge_a_later_visit_to_the_same_world() {
+        check_superseded_visit(worlds::SAMPLE_WORLD_ID, false, "");
+    }
+
+    #[test]
+    fn stale_replay_checks_for_supersession_after_an_unstamped_leave() {
+        check_superseded_visit(SECOND_WORLD, false, "Log - [Behaviour] OnLeftRoom\n");
+    }
+
+    #[test]
+    fn polling_an_unstamped_leave_clears_presence_without_timing_the_visit() {
+        for marker in [
+            "[Behaviour] OnLeftRoom",
+            "[Behaviour] OnDisconnected: DisconnectByClientLogic",
+            "VRCApplication: HandleApplicationQuit",
+        ] {
+            let database = Mutex::new(db::open_memory().unwrap());
+            let presence = Mutex::new(None);
+            let logs = [temporary_log("unstamped-poll")];
+            let first = first_visit();
+            std::fs::write(&logs[0], &first).unwrap();
+            let tick = poll_logs(&database, &presence, &logs, HashMap::new(), false).unwrap();
+            assert!(tick.presence.is_some());
+            std::fs::write(&logs[0], format!("{first}Log - {marker}\n")).unwrap();
+            let next = poll_logs(&database, &presence, &logs, tick.files, true).unwrap();
+            std::fs::remove_file(&logs[0]).unwrap();
+            assert!(next.presence.is_none());
+            assert!(load_open_visit(&database).is_none());
+            let stats =
+                db::visit_stats(&database.lock().unwrap(), worlds::SAMPLE_WORLD_ID).unwrap();
+            assert_eq!(stats.count, 1);
+            assert_eq!(stats.timed_count, 0, "{marker}");
+        }
+    }
+
+    #[test]
+    fn a_rotated_log_prefers_its_logged_leave_to_the_old_tail() {
+        let connection = db::open_memory().unwrap();
+        let world_id = "wrld_00000000-0000-4000-8000-000000000004";
+        let other_id = "wrld_00000000-0000-4000-8000-000000000005";
+        let location = format!("{world_id}:1~region(us)");
+        let other_location = format!("{other_id}:1~region(us)");
+        let old_log = temporary_log("rotated-old");
+        let new_log = temporary_log("rotated-new");
+        std::fs::write(
+            &old_log,
+            format!(
+                "2026.11.28 09:50:00 Log        -  [Behaviour] Entering Room: Earlier World\n\
+                 2026.11.28 09:50:00 Log        -  [RoomManager] Joining {other_location}\n\
+                 2026.11.28 09:50:00 Log        -  [Behaviour] Joining or Creating Room: Earlier World\n\
+                 2026.11.28 09:55:00 Log        -  [Behaviour] OnLeftRoom\n\
+                 2026.11.28 10:00:00 Log        -  [Behaviour] Entering Room: Sample World\n\
+                 2026.11.28 10:00:00 Log        -  [RoomManager] Joining {location}\n\
+                 2026.11.28 10:00:00 Log        -  [Behaviour] Joining or Creating Room: Sample World\n\
+                 2026.11.28 10:10:00 Log        -  [Behaviour] OnLeftRoom\n\
+                 2026.11.28 11:00:00 Debug      -  still writing after the visit\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(&new_log, "").unwrap();
+        let open = OpenVisit {
+            world_id: world_id.into(),
+            entered_at: "2026-11-28T10:00:00".into(),
+            file: old_log.to_string_lossy().into_owned(),
+            last_stamp: "2026-11-28T10:05:00".into(),
+        };
+        let leaves = changed_log_leaves(&open);
+        let _ = std::fs::remove_file(&old_log);
+        let _ = std::fs::remove_file(&new_log);
+        assert!(db::note_visit(
+            &connection,
+            world_id,
+            "Sample World",
+            &location,
+            &open.entered_at
+        )
+        .unwrap());
+        record_leaves(&connection, &leaves).unwrap();
+        let stats = db::visit_stats(&connection, world_id).unwrap();
+        assert_eq!(stats.count, 1);
+        assert_eq!(stats.timed_count, 1);
+        assert_eq!(stats.total_ms, 10 * 60 * 1000);
+    }
+
+    #[test]
+    fn a_rotated_log_falls_back_without_a_matching_leave() {
+        let connection = db::open_memory().unwrap();
+        let world_id = "wrld_00000000-0000-4000-8000-000000000006";
+        let location = format!("{world_id}:1~region(us)");
+        let old_log = temporary_log("rotated-fallback-old");
+        std::fs::write(
+            &old_log,
+            format!(
+                "2026.11.28 10:00:00 Log        -  [Behaviour] Entering Room: Sample World\n\
+                 2026.11.28 10:00:00 Log        -  [RoomManager] Joining {location}\n\
+                 2026.11.28 10:00:00 Log        -  [Behaviour] Joining or Creating Room: Sample World\n\
+                 2026.11.28 11:00:00 Debug      -  still writing without a leave\n"
+            ),
+        )
+        .unwrap();
+        let open = OpenVisit {
+            world_id: world_id.into(),
+            entered_at: "2026-11-28T10:00:00".into(),
+            file: old_log.to_string_lossy().into_owned(),
+            last_stamp: "2026-11-28T10:05:00".into(),
+        };
+        let leaves = changed_log_leaves(&open);
+        let _ = std::fs::remove_file(&old_log);
+        assert!(db::note_visit(
+            &connection,
+            world_id,
+            "Sample World",
+            &location,
+            &open.entered_at
+        )
+        .unwrap());
+        record_leaves(&connection, &leaves).unwrap();
+        assert_eq!(
+            db::visit_stats(&connection, world_id).unwrap().total_ms,
+            60 * 60 * 1000
+        );
+
+        let missing = OpenVisit {
+            world_id: world_id.into(),
+            entered_at: "2026-11-28T10:00:00".into(),
+            file: temporary_log("rotated-missing-old")
+                .to_string_lossy()
+                .into_owned(),
+            last_stamp: "2026-11-28T10:05:00".into(),
+        };
+        let missing_leaves = changed_log_leaves(&missing);
+        let fallback_connection = db::open_memory().unwrap();
+        assert!(db::note_visit(
+            &fallback_connection,
+            world_id,
+            "Sample World",
+            &location,
+            &missing.entered_at
+        )
+        .unwrap());
+        record_leaves(&fallback_connection, &missing_leaves).unwrap();
+        assert_eq!(
+            db::visit_stats(&fallback_connection, world_id)
+                .unwrap()
+                .total_ms,
+            5 * 60 * 1000
+        );
+    }
+
+    #[test]
+    fn a_rotated_log_ignores_an_unstamped_leave_and_uses_the_tail() {
+        let connection = db::open_memory().unwrap();
+        let world_id = "wrld_00000000-0000-4000-8000-000000000007";
+        let location = format!("{world_id}:1~region(us)");
+        let old_log = temporary_log("rotated-unstamped-old");
+        std::fs::write(
+            &old_log,
+            format!(
+                "2026.01.01 10:00:00 Log        -  [Behaviour] Entering Room: Sample World\n\
+                 2026.01.01 10:00:00 Log        -  [RoomManager] Joining {location}\n\
+                 2026.01.01 10:00:00 Log        -  [Behaviour] Joining or Creating Room: Sample World\n\
+                 Log        -  [Behaviour] OnLeftRoom\n\
+                 2026.01.01 11:00:00 Debug      -  still stamped at the end\n"
+            ),
+        )
+        .unwrap();
+        let open = OpenVisit {
+            world_id: world_id.into(),
+            entered_at: "2026-01-01T10:00:00".into(),
+            file: old_log.to_string_lossy().into_owned(),
+            last_stamp: "2026-01-01T10:05:00".into(),
+        };
+        let leaves = changed_log_leaves(&open);
+        let _ = std::fs::remove_file(&old_log);
+        assert!(db::note_visit(
+            &connection,
+            world_id,
+            "Sample World",
+            &location,
+            &open.entered_at
+        )
+        .unwrap());
+        record_leaves(&connection, &leaves).unwrap();
+        assert_eq!(
+            db::visit_stats(&connection, world_id).unwrap().total_ms,
+            60 * 60 * 1000
+        );
+    }
+
+    #[test]
     fn partial_trailing_line_is_kept_for_the_next_read() {
-        let (size, lines) = complete_lines(b"2024.01.01 00:00:00 Log        -  [Behaviour] OnLeftRoom\n2024.01.01 00:00:01 Log");
+        let (size, lines) = complete_lines(
+            b"2024.01.01 00:00:00 Log        -  [Behaviour] OnLeftRoom\n2024.01.01 00:00:01 Log",
+        );
         assert_eq!(lines.len(), 1);
         assert!(size < b"2024.01.01 00:00:00 Log        -  [Behaviour] OnLeftRoom\n2024.01.01 00:00:01 Log".len());
     }
