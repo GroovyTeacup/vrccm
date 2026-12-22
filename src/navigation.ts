@@ -1,4 +1,4 @@
-import type { PictureSort, SearchArgs, SortKey } from "./types";
+import type { PictureSort, SearchArgs, SortKey, VisitSort } from "./types";
 
 /**
  * Universal browsing history.
@@ -42,6 +42,7 @@ export type WorldsState = {
   query: string;
   remoteQuery: string;
   visitedQuery: string;
+  visitSort: VisitSort;
   tags: string[];
   platforms: string[];
   releaseStatuses: string[];
@@ -137,6 +138,7 @@ export function createWorldsState(patch: Partial<WorldsState> = {}): WorldsState
     query: "",
     remoteQuery: "",
     visitedQuery: "",
+    visitSort: { key: "visited", inverted: false },
     tags: [],
     platforms: [],
     releaseStatuses: [],
@@ -282,7 +284,15 @@ function appliedWorldQuery(state: WorldsState): string {
 function worldsSummary(state: WorldsState): string {
   if (state.searchMode !== "library") {
     const term = appliedWorldQuery(state).trim();
-    return term ? `“${term}”` : "";
+    const summary = term ? `“${term}”` : "";
+    if (state.searchMode === "visited") {
+      const { key, inverted } = state.visitSort;
+      if (key !== "visited" || inverted) {
+        const arrow = (key === "name") !== inverted ? "↑" : "↓";
+        return [summary, `${SORT_LABELS[key]} ${arrow}`].filter(Boolean).join(" · ");
+      }
+    }
+    return summary;
   }
   const parts: string[] = [];
   if (state.query.trim()) {
@@ -697,6 +707,9 @@ export function sameDestination(a: EntryPayload, b: EntryPayload): boolean {
     if (left.searchMode !== right.searchMode || left.selectedId !== right.selectedId ||
         appliedWorldQuery(left) !== appliedWorldQuery(right)) {
       return false;
+    }
+    if (left.searchMode === "visited") {
+      return left.visitSort.key === right.visitSort.key && left.visitSort.inverted === right.visitSort.inverted;
     }
     if (left.searchMode !== "library") return true;
     return (

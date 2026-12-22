@@ -11,7 +11,7 @@ function renderVisit(worldId: string, gallery: boolean) {
   return renderToStaticMarkup(createElement(VisitedWorld, {
     visit: {
       worldId, worldName: "Fixture", lastAt: "", count: 1, inLibrary: false,
-      thumbnailPath: null, thumbnailImageUrl: null, totalMs: 0,
+      thumbnailPath: null, thumbnailImageUrl: null, totalMs: 0, photoCount: 0,
     },
     gallery, style: {}, selected: false, adding: false,
     onSelect() {}, onOpenInGame() {}, onAdd() {},

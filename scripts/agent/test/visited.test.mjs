@@ -16,8 +16,10 @@ function scenario(run) {
         assert.deepEqual(args, { all: true });
         await state.delayVisits;
         return [first, data.worlds[1]].map((world, index) => ({
-          worldId: world.id, worldName: world.name, count: 3, lastAt: '2026-11-01T08:00:00',
-          totalMs: 0, inLibrary: index === 1 || state.saved, thumbnailImageUrl: null,
+          worldId: world.id, worldName: world.name, count: index ? 5 : 3,
+          lastAt: index ? '2026-11-01T08:00:00' : '2026-11-02T08:00:00',
+          totalMs: index ? 3000 : 0, photoCount: index ? 1 : 4,
+          inLibrary: index === 1 || state.saved, thumbnailImageUrl: null,
           thumbnailPath: index === 1 || state.saved ? world.thumbnailPath : null,
         }));
       case 'worlds_search':
@@ -58,14 +60,52 @@ function scenario(run) {
   }, { admitted, respond }));
 }
 
+test('Visited sorts independently of Library and restores direction with Back', () => scenario(async ({ page, cards, button }) => {
+  await page.setViewportSize({ width: 960, height: 640 });
+  const sort = page.getByRole('combobox', { name: 'Sort', exact: true });
+  const direction = button('Sort direction');
+  const first = name => cards.first().getByText(name, { exact: true }).waitFor();
+  assert.deepEqual(await sort.locator('option').allTextContents(), [
+    'Recently visited', 'Most visited by me', 'Time spent by me', 'Photos taken', 'Name',
+  ]);
+  await first('W001');
+  await direction.click();
+  await first('W002');
+  await sort.selectOption('myvisits');
+  await first('W002');
+  assert.ok(await direction.evaluate(node => node.getBoundingClientRect().right <= window.innerWidth));
+  await direction.click();
+  await first('W001');
+  await sort.selectOption('timespent');
+  await first('W002');
+  await direction.click();
+  await first('W002'); // Untimed stays last in both directions.
+  await sort.selectOption('photos');
+  await first('W001');
+  await direction.click();
+  await first('W002');
+  await button('List').click();
+  await sort.selectOption('name');
+  await first('W001');
+  await button('Back').click();
+  await first('W002');
+  assert.equal(await sort.inputValue(), 'photos');
+  assert.equal(await direction.getAttribute('title'), 'Ascending');
+  await button('Library').click();
+  assert.equal(await sort.inputValue(), 'added');
+  await button('Visited').click();
+  assert.equal(await sort.inputValue(), 'photos');
+  await first('W002');
+}));
+
 test('Visited retries a missing thumbnail and restores a filtered list with Back', () => scenario(async ({ page, button, cards, state }) => {
   await page.locator('.visited-world img').waitFor();
   await page.getByLabel('Search visited worlds').fill('w002');
-  await page.getByText('1 world · Most recent first').waitFor();
+  await page.getByText('1 world', { exact: true }).waitFor();
   await button('Library').click();
   await page.getByLabel('Search worlds', { exact: true }).waitFor();
   await button('Back').click();
-  await page.getByText('1 world · Most recent first').waitFor();
+  await page.getByText('1 world', { exact: true }).waitFor();
   assert.equal(await page.getByLabel('Search visited worlds').inputValue(), 'w002');
   assert.match(await cards.first().innerText(), /W002/);
   await page.getByLabel('Search visited worlds').fill('');
@@ -83,7 +123,7 @@ test('sidebar Add and drawer Refresh update Visited membership and searchable na
   await first.getByText('Renamed').waitFor();
   await page.keyboard.press('Escape');
   await page.getByLabel('Search visited worlds').fill('renamed');
-  await page.getByText('1 world · Most recent first').waitFor();
+  await page.getByText('1 world', { exact: true }).waitFor();
   assert.match(await first.innerText(), /Renamed/);
 }));
 

@@ -26,7 +26,7 @@ import {
   worldPreview,
 } from "../api";
 import { instanceLaunchUrl, isCanonicalWorldId, PLATFORM_FILTERS, RELEASE_FILTERS, worldPageUrl } from "../format";
-import type { Presence, RefreshProgress, SavedFilter, SearchArgs, SortKey, TagCount, VrchatWorldHit, World } from "../types";
+import type { Presence, RefreshProgress, SavedFilter, SearchArgs, SortKey, TagCount, VisitSort, VrchatWorldHit, World } from "../types";
 import { createWorldsState, MERGE_SEARCH, TOP_ANCHOR, worldsKey, type SearchMode, type WorldsState } from "../navigation";
 import { restoreScroll } from "../scrollAnchor";
 import { useRemoteWorlds } from "../useRemoteWorlds";
@@ -120,6 +120,7 @@ export function WorldsView({
   const [query, setQuery] = useState(init.query);
   const [searchMode, setSearchMode] = useState<SearchMode>(init.searchMode);
   const [visitedQuery, setVisitedQuery] = useState(init.visitedQuery);
+  const [visitSort, setVisitSort] = useState(init.visitSort);
   const searchLabel = {
     library: "Search worlds",
     visited: "Search visited worlds",
@@ -191,7 +192,7 @@ export function WorldsView({
   const [presenceThumb, setPresenceThumb] = useState<string | null>(null);
   const [visitTick, setVisitTick] = useState(0);
   const { recentVisits, visitedWorlds, visitError, visitsReady, updateMembership } = useVisitedWorlds(
-    active && searchMode === "visited", visitedQuery, revision, visitTick,
+    active && searchMode === "visited", visitedQuery, visitSort, revision, visitTick,
   );
   const selectedVisit = searchMode === "visited" && selectedId
     ? recentVisits?.find((row) => row.worldId === selectedId)
@@ -247,6 +248,7 @@ export function WorldsView({
   const snapshot = useCallback(
     (patch: Partial<WorldsState> = {}): WorldsState => ({
       searchMode,
+      visitSort,
       queryDraft,
       query,
       remoteQuery,
@@ -274,6 +276,7 @@ export function WorldsView({
     }),
     [
       searchMode,
+      visitSort,
       queryDraft,
       query,
       remoteQuery,
@@ -375,6 +378,7 @@ export function WorldsView({
       setSearchMode(next.searchMode);
       setRemoteQuery(next.remoteQuery);
       setVisitedQuery(next.visitedQuery);
+      setVisitSort(next.visitSort);
       setTags(next.tags);
       setPlatforms(next.platforms);
       setReleaseStatuses(next.releaseStatuses);
@@ -497,13 +501,14 @@ export function WorldsView({
     const destination = applyRef.current;
     if (!anchor || !active || !resultsRef.current || destination.searchMode !== searchMode ||
         (searchMode === "visited"
-          ? !visitsReady || destination.visitedQuery !== visitedQuery
+          ? !visitsReady || destination.visitedQuery !== visitedQuery || destination.visitSort.key !== visitSort.key ||
+            destination.visitSort.inverted !== visitSort.inverted
           : !rowsReady || worldsKey(destination) !== filterKey)) {
       return;
     }
     pendingAnchor.current = null;
     resultsRef.current?.restoreAnchor(anchor);
-  }, [state, rowsReady, filterKey, active, worlds, searchMode, visitsReady, visitedQuery, visitedWorlds]);
+  }, [state, rowsReady, filterKey, active, worlds, searchMode, visitsReady, visitedQuery, visitSort, visitedWorlds]);
 
   /** Put a restored drawer back where it was, once its world is drawn. */
   useEffect(() => {
@@ -1718,6 +1723,19 @@ export function WorldsView({
     return () => window.removeEventListener("keydown", onKey);
   }, [active, layout, selectedId, worlds, selection, searchMode, rowsReady]);
 
+  const inVisited = searchMode === "visited";
+  const activeSort = inVisited ? visitSort.key : sort;
+  const inverted = inVisited ? visitSort.inverted : sortDesc;
+  const arrow = sortArrow(activeSort, inverted);
+
+  function changeSort(key: SortKey, reverse: boolean) {
+    if (inVisited) {
+      go({ visitSort: { key: key as VisitSort["key"], inverted: reverse }, anchor: TOP_ANCHOR });
+    } else {
+      go({ sort: key, sortDesc: reverse, anchor: TOP_ANCHOR });
+    }
+  }
+
   return (
     <div className={drawerPinned && selected ? "workspace pinned" : "workspace"}>
       <aside className="tag-rail" aria-label="Filters">
@@ -1965,7 +1983,7 @@ export function WorldsView({
                     ? null
                     : `${remoteHits.length} ${remoteHits.length === 1 ? "world" : "worlds"}`
               : searchMode === "visited"
-                ? recentVisits ? `${visitedWorlds.length} ${visitedWorlds.length === 1 ? "world" : "worlds"} · Most recent first` : visitError ? null : "Loading visits…"
+                ? recentVisits ? `${visitedWorlds.length} ${visitedWorlds.length === 1 ? "world" : "worlds"}` : visitError ? null : "Loading visits…"
               : selection.active
                 ? null
                 : rowsReady
@@ -1974,43 +1992,43 @@ export function WorldsView({
           </span>
           <div className="meta-side">
             {notice ? <span className="notice">{notice}</span> : null}
-            {searchMode === "library" ? (
+            {searchMode !== "vrchat" ? (
             <>
             <label className="sort">
               <select
-                value={sort}
+                value={activeSort}
                 aria-label="Sort"
                 onChange={(event) => {
                   // Each key starts at its natural direction.
-                  go({ sort: event.target.value as SortKey, sortDesc: false, anchor: TOP_ANCHOR });
+                  changeSort(event.target.value as SortKey, false);
                 }}
               >
-                <option value="added">Recently added</option>
+                {!inVisited && <option value="added">Recently added</option>}
                 <option value="visited">Recently visited</option>
                 <option value="myvisits">Most visited by me</option>
                 <option value="timespent">Time spent by me</option>
                 <option value="photos">Photos taken</option>
                 <option value="name">Name</option>
-                <option value="updated">Updated</option>
-                <option value="visits">Visits (worldwide)</option>
-                <option value="favorites">Favorites</option>
-                <option value="created">Created</option>
+                {!inVisited && (
+                  <>
+                    <option value="updated">Updated</option>
+                    <option value="visits">Visits (worldwide)</option>
+                    <option value="favorites">Favorites</option>
+                    <option value="created">Created</option>
+                  </>
+                )}
               </select>
             </label>
             <button
               type="button"
               className="sort-direction"
               aria-label="Sort direction"
-              aria-pressed={sortDesc}
-              title={sortArrow(sort, sortDesc) === "\u2193" ? "Descending" : "Ascending"}
-              onClick={() => go({ sortDesc: !sortDesc, anchor: TOP_ANCHOR })}
+              aria-pressed={inverted}
+              title={arrow === "\u2193" ? "Descending" : "Ascending"}
+              onClick={() => changeSort(activeSort, !inverted)}
             >
-              {sortArrow(sort, sortDesc)}
+              {arrow}
             </button>
-            </>
-            ) : null}
-            {searchMode !== "vrchat" ? (
-            <>
             <div className="switcher" role="group" aria-label={searchMode === "visited" ? "Visited layout" : "Library layout"}>
               <button
                 type="button"

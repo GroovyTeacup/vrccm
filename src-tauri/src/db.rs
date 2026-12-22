@@ -76,6 +76,7 @@ pub struct RecentVisit {
     pub thumbnail_image_url: Option<String>,
     /// Total time spent, from the visits whose length is known.
     pub total_ms: i64,
+    pub photo_count: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2096,7 +2097,8 @@ pub fn recent_visits(
                     COUNT(*),
                     w.id IS NOT NULL,
                     COALESCE(SUM(v.duration_ms), 0),
-                    w.thumbnail_path, w.thumbnail_image_url
+                    w.thumbnail_path, w.thumbnail_image_url,
+                    (SELECT COUNT(*) FROM pictures p WHERE p.world_id = v.world_id)
              FROM world_visits v
              LEFT JOIN worlds w ON w.id = v.world_id
              GROUP BY v.world_id
@@ -2115,6 +2117,7 @@ pub fn recent_visits(
                 total_ms: row.get(5)?,
                 thumbnail_path: row.get(6)?,
                 thumbnail_image_url: row.get(7)?,
+                photo_count: row.get(8)?,
             })
         })
         .map_err(|error| error.to_string())?;
@@ -3492,8 +3495,17 @@ mod tests {
         note_visit(&connection, b, "Newer", "", "2026-11-02T08:00:00").unwrap();
         note_visit(&connection, a, "Older", "", "2026-11-03T08:00:00").unwrap();
 
+        connection
+            .execute(
+                "INSERT INTO pictures (path, file_name, file_size, modified_at, indexed_at, world_id)
+                 VALUES ('one.png', 'one.png', 1, 1, '2026-11-03', ?1)",
+                [a],
+            )
+            .unwrap();
         let recent = recent_visits(&connection, Some(10)).unwrap();
         assert_eq!(recent.len(), 2);
+        assert_eq!(recent[0].photo_count, 1);
+        assert_eq!(recent[1].photo_count, 0);
         assert_eq!(recent[0].world_id, a);
         assert_eq!(recent[0].count, 2);
         assert_eq!(recent[1].world_id, b);

@@ -13,7 +13,7 @@ vi.mock("@tanstack/react-virtual", () => ({
 
 const worlds = Array.from({ length: 11 }, (_, i) => ({
   worldId: `item-${i}`, worldName: "Test", lastAt: "", count: 1, inLibrary: false,
-  thumbnailPath: null, thumbnailImageUrl: null, totalMs: 0,
+  thumbnailPath: null, thumbnailImageUrl: null, totalMs: 0, photoCount: 0,
 }));
 const anchor = { key: "item-7", index: 7, offset: -7, scrollTop: 49 };
 const ref = createRef<WorldResultsHandle>();

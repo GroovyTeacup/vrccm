@@ -12,7 +12,7 @@ const worldThumbnail = vi.mocked(invoke);
 
 const visit: RecentVisit = {
   worldId: "wrld_00000000-0000-4000-8000-000000000001", worldName: "Fixture", lastAt: "", count: 1,
-  inLibrary: true, thumbnailPath: "old.jpg", thumbnailImageUrl: "https://example.invalid/thumb", totalMs: 0,
+  inLibrary: true, thumbnailPath: "old.jpg", thumbnailImageUrl: "https://example.invalid/thumb", totalMs: 0, photoCount: 0,
 };
 let root: Root;
 let image: { src?: string; onError(): void };

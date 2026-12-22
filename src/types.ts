@@ -107,6 +107,12 @@ export type RecentVisit = {
   thumbnailPath: string | null;
   thumbnailImageUrl: string | null;
   totalMs: number;
+  photoCount: number;
+};
+
+export type VisitSort = {
+  key: "visited" | "myvisits" | "timespent" | "photos" | "name";
+  inverted: boolean;
 };
 
 export type AddOutcome = {
