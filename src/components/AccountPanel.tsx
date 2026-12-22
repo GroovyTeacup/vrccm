@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 
 import { authAccount, authLogin, authLogout, authTwoFactor } from "../api";
 import type { Account } from "../types";
+import { withLaunchIdSuspended } from "../useOwnUserId";
 
 /** How each challenge reads to a person. */
 const CHALLENGE_HINT: Record<string, string> = {
@@ -30,12 +31,15 @@ type Stage =
  * app-based 2FA is emailed a code on every new device, which is the normal path
  * rather than an error, so the code step is a first-class stage.
  */
-export function AccountPanel({ onSignedIn }: { onSignedIn: () => void }) {
+export function AccountPanel({ busy, runAuth, onSessionExpired }: {
+  busy: boolean;
+  runAuth: <T>(action: () => Promise<T>) => Promise<T>;
+  onSessionExpired: () => void;
+}) {
   const [stage, setStage] = useState<Stage>({ kind: "loading" });
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [code, setCode] = useState("");
-  const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const codeRef = useRef<HTMLInputElement>(null);
 
@@ -46,11 +50,12 @@ export function AccountPanel({ onSignedIn }: { onSignedIn: () => void }) {
         if (cancelled) {
           return;
         }
+        if (!account) onSessionExpired();
         setStage(account ? { kind: "signedIn", account } : { kind: "signedOut" });
       })
-      .catch(() => {
-        // A failure to check is indistinguishable from being signed out.
+      .catch((reason: unknown) => {
         if (!cancelled) {
+          setError(reason instanceof Error ? reason.message : String(reason));
           setStage({ kind: "signedOut" });
         }
       });
@@ -67,14 +72,15 @@ export function AccountPanel({ onSignedIn }: { onSignedIn: () => void }) {
   }, [stage]);
 
   async function signIn() {
-    setBusy(true);
+    if (busy) return;
     setError(null);
     try {
-      const result = await authLogin(username, password);
-      setPassword("");
+      // VRChat lists the preferred challenge method first.
+      const result = await runAuth(() =>
+        stage.kind === "challenge" ? authTwoFactor(stage.requires[0], code) : authLogin(username, password),
+      );
       if (result.account) {
         setStage({ kind: "signedIn", account: result.account });
-        onSignedIn();
       } else if (result.requiresTwoFactor.length > 0) {
         setStage({ kind: "challenge", requires: result.requiresTwoFactor });
       } else {
@@ -83,49 +89,22 @@ export function AccountPanel({ onSignedIn }: { onSignedIn: () => void }) {
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
     } finally {
-      setBusy(false);
-    }
-  }
-
-  async function submitCode() {
-    if (stage.kind !== "challenge") {
-      return;
-    }
-    setBusy(true);
-    setError(null);
-    try {
-      // VRChat lists every method it will accept; the first is the one it
-      // expects, so answering that keeps the UI to a single field.
-      const kind = stage.requires[0];
-      const result = await authTwoFactor(kind, code);
+      setPassword("");
       setCode("");
-      if (result.account) {
-        setStage({ kind: "signedIn", account: result.account });
-        onSignedIn();
-      } else if (result.requiresTwoFactor.length > 0) {
-        setStage({ kind: "challenge", requires: result.requiresTwoFactor });
-      } else {
-        setError("That did not complete the sign-in. Try again.");
-      }
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : String(reason));
-    } finally {
-      setBusy(false);
     }
   }
 
   async function signOut() {
-    setBusy(true);
+    if (busy) return;
     setError(null);
     try {
-      await authLogout();
+      // Local logout precedes the remote reply. Keep launches anonymous until
+      // runAuth has reconciled which session actually survived.
+      await withLaunchIdSuspended(() => runAuth(authLogout));
       setStage({ kind: "signedOut" });
       setPassword("");
-      onSignedIn();
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
-    } finally {
-      setBusy(false);
     }
   }
 
@@ -157,7 +136,7 @@ export function AccountPanel({ onSignedIn }: { onSignedIn: () => void }) {
         className="account"
         onSubmit={(event) => {
           event.preventDefault();
-          void submitCode();
+          void signIn();
         }}
       >
         <p className="hint">{CHALLENGE_HINT[kind] ?? "Enter the code VRChat asked for."}</p>

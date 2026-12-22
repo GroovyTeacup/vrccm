@@ -1,50 +1,100 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
+import { NavigationBar } from "./components/NavigationBar";
+import { createPicturesState, createWorldsState, latestIn, worldPicturesState } from "./navigation";
+import { useNavigation } from "./useNavigation";
 import { PicturesView } from "./views/PicturesView";
 import { SettingsView } from "./views/SettingsView";
 import { WorldsView } from "./views/WorldsView";
 
-type View = "worlds" | "pictures" | "settings";
-
 export function App() {
-  const [view, setView] = useState<View>("worlds");
-  const [worldFocus, setWorldFocus] = useState<string | null>(null);
-  const [pictureFocus, setPictureFocus] = useState<string | null>(null);
-  const [pictureWorldFocus, setPictureWorldFocus] = useState<string | null>(null);
+  const nav = useNavigation();
   const [worldsRevision, setWorldsRevision] = useState(0);
-  const openWorld = useCallback((id: string) => {
-    setWorldFocus(id);
-    setView("worlds");
-  }, []);
-  const openPicture = useCallback((path: string) => {
-    setPictureFocus(path);
-    setPictureWorldFocus(null);
-    setView("pictures");
-  }, []);
+  const { history, navigate, section, current, applyToken } = nav;
+
+  /**
+   * A world detail opens on top of the Worlds context you last had: its
+   * filters, plus this world selected. The view resolves the world by id, so a
+   * world outside those filters still opens.
+   */
+  const openWorld = useCallback(
+    (id: string, name: string | null = null) => {
+      const base = latestIn(history, "worlds");
+      const state = base && base.section === "worlds" ? base.state : createWorldsState();
+      navigate(
+        {
+          section: "worlds",
+          state: {
+            ...state,
+            selectedId: id,
+            selectedName: name,
+            previewId: null,
+            lastSelectedId: id,
+            // This world was not the one that step had open, so the panel starts
+            // at the top instead of inheriting a neighbour's scroll position.
+            drawerScroll: 0,
+          },
+        },
+        { apply: true, parent: nav.entryId },
+      );
+    },
+    [history, navigate, nav.entryId],
+  );
+
+  /**
+   * A photo from the headset opens over the
+   * Pictures context you last had. `externalOpen` tells the viewer to resolve
+   * the file on its own, because the gallery's filters may not contain it.
+   */
+  const openHeadsetPicture = useCallback(
+    (path: string) => {
+      const base = latestIn(history, "pictures");
+      const state = base && base.section === "pictures" ? base.state : createPicturesState();
+      const title = path.split(/[\\/]/).pop() || path;
+      navigate(
+        {
+          section: "pictures",
+          state: {
+            ...state,
+            openPath: path,
+            openTitle: title,
+            lastPath: path,
+            externalOpen: true,
+            // This photo is not the one that step had open, so its details
+            // panel starts at the top rather than at a neighbour's offset.
+            detailScroll: 0,
+          },
+        },
+        { apply: true, parent: nav.entryId },
+      );
+    },
+    [history, navigate, nav.entryId],
+  );
+
+  const openPictureRef = useRef(openHeadsetPicture);
+  openPictureRef.current = openHeadsetPicture;
 
   /**
    * Open a picture because the headset asked for it.
    *
    * The overlay's "Open in App" pill runs entirely on the Rust side, which
-   * cannot know which view the window is on, so it emits the path and this is
-   * the single place that decides what that means. The window may have been
-   * destroyed while headless, in which case this listener is not mounted yet —
-   * hence the focus path being applied on mount rather than only on the event.
+   * cannot know where the window is, so it emits the path and this is the one
+   * place that decides what that means. The window may have been destroyed
+   * while headless, in which case this listener is not mounted yet — hence the
+   * parked click being claimed on mount rather than only on the event.
    */
   useEffect(() => {
     const unlisten = listen<string>("vr-open-picture", (event) => {
       if (event.payload) {
-        openPicture(event.payload);
+        openPictureRef.current(event.payload);
       }
     });
-    // A click that arrived while the window did not exist is parked in Rust;
-    // claim it on mount so opening the window later still lands on the picture.
     void invoke<string | null>("vr_take_pending_open")
       .then((path) => {
         if (path) {
-          openPicture(path);
+          openPictureRef.current(path);
         }
       })
       .catch(() => {
@@ -53,16 +103,31 @@ export function App() {
     return () => {
       void unlisten.then((off) => off());
     };
-  }, [openPicture]);
-  const openPictureWorld = useCallback((worldId: string) => {
-    setPictureFocus(null);
-    setPictureWorldFocus(worldId);
-    setView("pictures");
   }, []);
-  const clearWorldFocus = useCallback(() => setWorldFocus(null), []);
-  const clearPictureFocus = useCallback(() => setPictureFocus(null), []);
-  const clearPictureWorldFocus = useCallback(() => setPictureWorldFocus(null), []);
-  const noteWorldAdded = useCallback(() => setWorldsRevision((value) => value + 1), []);
+
+  /**
+   * A world's gallery is a fresh Pictures context: only that world, the usual
+   * sort, nothing inherited. The gallery you were in stays in history, so Back
+   * returns to it with its filters and position intact.
+   */
+  const openWorldGallery = useCallback(
+    (worldId: string, worldName: string | null = null, path?: string) => {
+      navigate(
+        {
+          section: "pictures",
+          state: worldPicturesState(worldId, worldName, path),
+        },
+        { apply: true },
+      );
+    },
+    [navigate],
+  );
+
+  const bumpWorldsRevision = useCallback(() => setWorldsRevision((value) => value + 1), []);
+
+  const worldsState = current && current.section === "worlds" ? current.state : null;
+  const picturesState = current && current.section === "pictures" ? current.state : null;
+  const settingsState = current && current.section === "settings" ? current.state : null;
 
   return (
     <div className="app">
@@ -70,57 +135,64 @@ export function App() {
         <div className="brand">V</div>
         <button
           type="button"
-          className={view === "worlds" ? "rail-btn active" : "rail-btn"}
+          className={section === "worlds" ? "rail-btn active" : "rail-btn"}
           aria-label="Worlds"
-          aria-pressed={view === "worlds"}
-          onClick={() => setView("worlds")}
+          aria-pressed={section === "worlds"}
+          onClick={() => nav.resumeSection("worlds")}
         >
           <WorldsIcon />
         </button>
         <button
           type="button"
-          className={view === "pictures" ? "rail-btn active" : "rail-btn"}
+          className={section === "pictures" ? "rail-btn active" : "rail-btn"}
           aria-label="Pictures"
-          aria-pressed={view === "pictures"}
-          onClick={() => setView("pictures")}
+          aria-pressed={section === "pictures"}
+          onClick={() => nav.resumeSection("pictures")}
         >
           <PicturesIcon />
         </button>
         <button
           type="button"
-          className={view === "settings" ? "rail-btn active" : "rail-btn"}
+          className={section === "settings" ? "rail-btn active" : "rail-btn"}
           aria-label="Settings"
-          aria-pressed={view === "settings"}
-          onClick={() => setView("settings")}
+          aria-pressed={section === "settings"}
+          onClick={() => nav.resumeSection("settings")}
         >
           <SettingsIcon />
         </button>
       </nav>
       <main className="main">
-        <div className="view" hidden={view !== "worlds"}>
+        <NavigationBar nav={nav} />
+        <div className="view" hidden={section !== "worlds"}>
           <WorldsView
-            active={view === "worlds"}
-            focusId={worldFocus}
-            onFocusHandled={clearWorldFocus}
+            active={section === "worlds"}
+            nav={nav}
+            state={worldsState}
+            token={applyToken}
             revision={worldsRevision}
-            onOpenPicture={openPicture}
-            onOpenWorldGallery={openPictureWorld}
-            onOpenSettings={() => setView("settings")}
+            onOpenPicture={(path, id, name) => openWorldGallery(id, name, path)}
+            onOpenWorldGallery={openWorldGallery}
+            onOpenSettings={() => nav.resumeSection("settings")}
           />
         </div>
-        <div className="view" hidden={view !== "pictures"}>
+        <div className="view" hidden={section !== "pictures"}>
           <PicturesView
-            active={view === "pictures"}
-            focusPath={pictureFocus}
-            onFocusHandled={clearPictureFocus}
-            worldFocus={pictureWorldFocus}
-            onWorldFocusHandled={clearPictureWorldFocus}
+            active={section === "pictures"}
+            nav={nav}
+            state={picturesState}
+            token={applyToken}
             onOpenWorld={openWorld}
-            onWorldAdded={noteWorldAdded}
+            onWorldAdded={bumpWorldsRevision}
           />
         </div>
-        <div className="view" hidden={view !== "settings"}>
-          <SettingsView active={view === "settings"} />
+        <div className="view" hidden={section !== "settings"}>
+          <SettingsView
+            active={section === "settings"}
+            nav={nav}
+            state={settingsState}
+            token={applyToken}
+            onWorldsChanged={bumpWorldsRevision}
+          />
         </div>
       </main>
     </div>

@@ -14,6 +14,7 @@
     "dev:up": "node scripts/dev-up.mjs",
     "dev:down": "node scripts/dev-stop.mjs",
     "check:all": "node scripts/check.mjs",
+    "test": "vitest run",
     "inspect": "node scripts/inspect.mjs"
   },
   "dependencies": {
@@ -29,7 +30,9 @@
     "@types/react": "^19.1.0",
     "@types/react-dom": "^19.1.0",
     "@vitejs/plugin-react": "^4.5.0",
+    "playwright": "1.66.1",
     "typescript": "~5.8.3",
-    "vite": "^6.3.5"
+    "vite": "^6.3.5",
+    "vitest": "^5.1.2"
   }
 }

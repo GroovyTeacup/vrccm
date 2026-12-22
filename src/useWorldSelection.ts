@@ -13,6 +13,8 @@ export type WorldSelection = {
   selectRange: (id: string) => void;
   selectAll: () => void;
   clear: () => void;
+  /** Replace the selection wholesale, e.g. when history restores a step. */
+  restore: (ids: Iterable<string>, anchorId: string | null) => void;
 };
 
 /**
@@ -23,9 +25,11 @@ export type WorldSelection = {
  *
  * The selection is pruned whenever the filter result changes. A bulk action must
  * only touch rows the user can see, so the count in the action bar always
- * describes the visible list.
+ * describes the visible list. A history restore passes `prune: false` until the
+ * rows it describes have actually arrived, because pruning against the previous
+ * filter's rows would empty the selection that step was about to restore.
  */
-export function useWorldSelection(worlds: World[]): WorldSelection {
+export function useWorldSelection(worlds: World[], prune = true): WorldSelection {
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
   const [anchorId, setAnchorId] = useState<string | null>(null);
 
@@ -35,6 +39,9 @@ export function useWorldSelection(worlds: World[]): WorldSelection {
   orderRef.current = worlds.map((world) => world.id);
 
   useEffect(() => {
+    if (!prune) {
+      return;
+    }
     setSelected((current) => {
       if (current.size === 0) {
         return current;
@@ -43,7 +50,7 @@ export function useWorldSelection(worlds: World[]): WorldSelection {
       const next = new Set([...current].filter((id) => live.has(id)));
       return next.size === current.size ? current : next;
     });
-  }, [worlds]);
+  }, [worlds, prune]);
 
   const toggle = useCallback((id: string) => {
     setSelected((current) => {
@@ -93,6 +100,17 @@ export function useWorldSelection(worlds: World[]): WorldSelection {
     setAnchorId(null);
   }, []);
 
+  const restore = useCallback((ids: Iterable<string>, anchor: string | null) => {
+    const next = new Set(ids);
+    setSelected((current) => {
+      if (current.size === next.size && [...next].every((id) => current.has(id))) {
+        return current;
+      }
+      return next;
+    });
+    setAnchorId(next.size === 0 ? null : anchor);
+  }, []);
+
   return useMemo(
     () => ({
       selected,
@@ -102,7 +120,8 @@ export function useWorldSelection(worlds: World[]): WorldSelection {
       selectRange,
       selectAll,
       clear,
+      restore,
     }),
-    [selected, anchorId, toggle, selectRange, selectAll, clear],
+    [selected, anchorId, toggle, selectRange, selectAll, clear, restore],
   );
 }

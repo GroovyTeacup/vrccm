@@ -104,6 +104,8 @@ export type RecentVisit = {
   lastAt: string;
   count: number;
   inLibrary: boolean;
+  thumbnailPath: string | null;
+  thumbnailImageUrl: string | null;
   totalMs: number;
 };
 
@@ -210,6 +212,8 @@ export type LoginResult = {
 export type ImportFailure = {
   input: string;
   message: string;
+  /** A library write succeeded before the item failed. Absent on older bridges. */
+  saved?: boolean;
 };
 
 export type ImportReport = {
@@ -278,7 +282,7 @@ export type PicturePlayer = {
   displayName: string;
 };
 
-export type PictureDetail = Picture & {
+export type PictureDetail = Omit<Picture, "thumb"> & {
   fileSize: number;
   instanceId: string;
   note: string;

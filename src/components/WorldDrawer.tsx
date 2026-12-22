@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type RefObject } from "react";
 
 import { openExternal, picturesForWorld, worldVisits } from "../api";
 import { TileLetter } from "./TileLetter";
@@ -33,7 +33,7 @@ type Props = {
   onFilterTag: (tag: string, extend: boolean) => void;
   onFilterAuthor: () => void;
   onOpenPicture?: (path: string) => void;
-  onOpenWorldGallery?: (worldId: string) => void;
+  onOpenWorldGallery?: (worldId: string, worldName?: string | null) => void;
   closing?: boolean;
   onExited?: () => void;
   /** Docked as a layout column instead of an overlay; session-only. */
@@ -42,6 +42,8 @@ type Props = {
   /** Opened from VRChat search. The world is not in the library yet. */
   preview?: boolean;
   onAdd?: () => void;
+  /** The panel element, so history can capture and restore its scroll. */
+  drawerRef?: RefObject<HTMLElement | null>;
 };
 
 export function WorldDrawer({
@@ -62,6 +64,7 @@ export function WorldDrawer({
   onTogglePinned,
   preview = false,
   onAdd,
+  drawerRef,
 }: Props) {
   const [copied, setCopied] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState(false);
@@ -147,6 +150,7 @@ export function WorldDrawer({
 
   return (
     <aside
+      ref={drawerRef}
       className={`drawer${pinned ? " pinned" : ""}${closing ? " closing" : ""}`}
       onAnimationEnd={(event) => {
         if (event.target !== event.currentTarget || event.animationName !== "drawer-out") {
@@ -224,7 +228,7 @@ export function WorldDrawer({
           onOpenPicture={onOpenPicture}
           onOpenWorldGallery={
             onOpenWorldGallery
-              ? () => onOpenWorldGallery(world.id)
+              ? () => onOpenWorldGallery(world.id, world.name || null)
               : undefined
           }
         />

@@ -42,7 +42,7 @@ export function VrchatSearchList({
       </div>
     );
   }
-  if (error && hits.length === 0) {
+  if (error && hits.length === 0 && !hasMore) {
     return <p className="banner">{error}</p>;
   }
   if (query.trim().length < 2) {
@@ -51,7 +51,7 @@ export function VrchatSearchList({
   if (loading && hits.length === 0) {
     return <div className="empty">Searching VRChat…</div>;
   }
-  if (!loading && hits.length === 0) {
+  if (!loading && hits.length === 0 && !hasMore) {
     return <div className="empty">No public worlds matched.</div>;
   }
   return (

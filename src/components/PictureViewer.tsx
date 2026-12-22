@@ -1,5 +1,5 @@
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type DragEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type DragEvent, type RefObject } from "react";
 
 import { capabilities, dragFile, openFile, pictureStripMetadata, pictureUpload, revealFile, vrReceiptPreview, worldAdd, worldGet } from "../api";
 import { TileLetter } from "./TileLetter";
@@ -10,22 +10,26 @@ import { Thumb } from "./Thumb";
 const PLAYER_FILTER_AT = 12;
 
 type Props = {
+  active: boolean;
   summary: Picture;
   pictures: Picture[];
   detail: PictureDetail | null;
   error: string | null;
   onSelect: (path: string) => void;
   onClose: () => void;
-  onOpenWorld: (id: string) => void;
+  onOpenWorld: (id: string, name?: string | null) => void;
   onWorldAdded: () => void;
   /** Re-read this picture after its file changed on disk. */
   onMetadataStripped: () => void;
   onFavorite: (path: string, favorited: boolean) => void;
   detailsPinned: boolean;
   onToggleDetails: () => void;
+  /** The details panel, so history can capture and restore its scroll. */
+  detailsRef?: RefObject<HTMLDivElement | null>;
 };
 
 export function PictureViewer({
+  active,
   summary,
   pictures,
   detail,
@@ -38,6 +42,7 @@ export function PictureViewer({
   onFavorite,
   detailsPinned,
   onToggleDetails,
+  detailsRef,
 }: Props) {
   const stageRef = useRef<HTMLDivElement>(null);
   const columnRef = useRef<HTMLDivElement>(null);
@@ -55,9 +60,8 @@ export function PictureViewer({
   // appears in every build and fails with "Couldn't render" when the `vr` feature
   // is off.
   const [vrReady, setVrReady] = useState(false);
-  // While the viewer is open the original is the expensive thing on screen, so
-  // background tile rendering stands down until it closes.
-  useEffect(() => holdBackfill(), []);
+  // A hidden viewer stays mounted, but should not stall background tiles.
+  useEffect(() => active ? holdBackfill() : undefined, [active]);
   const heroThumb = useThumb(summary.path, summary.thumb);
   const extra = detail && detail.path === summary.path ? detail : null;
   const title = summary.worldName || summary.fileName || "Picture";
@@ -73,8 +77,8 @@ export function PictureViewer({
       )
     : players;
   useEffect(() => {
-    stageRef.current?.focus();
-  }, []);
+    if (active) stageRef.current?.focus({ preventScroll: true });
+  }, [active]);
 
   useEffect(() => {
     let cancelled = false;
@@ -117,8 +121,8 @@ export function PictureViewer({
     // `false`: the viewer is not the viewport owner. Replacing the grid's queue
     // here would cancel every card the gallery had asked for and leave them as
     // colour blocks until the next scroll.
-    requestThumbs([summary.path, ...nearbyKey.split("\n").filter(Boolean)], false);
-  }, [summary.path, nearbyKey]);
+    if (active) requestThumbs([summary.path, ...nearbyKey.split("\n").filter(Boolean)], false);
+  }, [active, summary.path, nearbyKey]);
 
   useLayoutEffect(() => {
     const node = columnRef.current;
@@ -340,7 +344,7 @@ export function PictureViewer({
           <span className="picture-edge-label">Details</span>
           <span className="picture-edge-mark" />
         </button>
-        <aside id="picture-detail-panel" className="drawer picture-drawer">
+        <aside id="picture-detail-panel" className="drawer picture-drawer" ref={detailsRef}>
         <div className="picture-heading">
           <div className="picture-heading-copy">
             <h2>{title}</h2>
@@ -365,7 +369,7 @@ export function PictureViewer({
             {summary.favorited ? "Favorited" : "Favorite"}
           </button>
         </div>
-        {error ? <p className="banner">{error}</p> : null}
+        {error ? <p className="banner" role="alert">{error}</p> : null}
         <dl className="facts">
           {summary.takenAt ? (
             <div>
@@ -487,7 +491,7 @@ function PictureWorld({
   id: string;
   name: string;
   author: string;
-  onOpen: (id: string) => void;
+  onOpen: (id: string, name?: string | null) => void;
   onAdded: () => void;
 }) {
   const [world, setWorld] = useState<World | null>(null);
@@ -574,7 +578,11 @@ function PictureWorld({
     );
   }
   return (
-    <button type="button" className="picture-world-card" onClick={() => onOpen(world.id)}>
+    <button
+      type="button"
+      className="picture-world-card"
+      onClick={() => onOpen(world.id, world.name || title || null)}
+    >
       {body}
     </button>
   );

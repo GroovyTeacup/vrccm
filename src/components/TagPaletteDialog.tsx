@@ -161,6 +161,27 @@ export function TagPaletteDialog({
     };
   }, [anchorRef, onClose]);
 
+  // The anchor can leave the document while this is open: the tag button goes
+    // with a card scrolled out of the virtualized window, and the context menu
+    // goes when its world leaves the results. There is then nothing to point at,
+    // and no pointer or key event can reach the picker either, because its
+    // outside-dismissal is defined relative to that same anchor — so it closes
+    // here instead of sitting on screen.
+  //
+  // `hadAnchor` keeps the mount commit safe: the ref may legitimately be empty
+  // on the very first render.
+  const hadAnchor = useRef(false);
+  useLayoutEffect(() => {
+    const anchor = anchorRef.current;
+    if (anchor) {
+      hadAnchor.current = true;
+      return;
+    }
+    if (hadAnchor.current) {
+      onCloseRef.current();
+    }
+  });
+
   // The menu is portalled to the body and positioned in viewport coordinates, so
   // a card's `overflow: hidden` or the virtualized scroller's own clipping can
   // never cut it off. It still flips above the anchor and clamps to the viewport.

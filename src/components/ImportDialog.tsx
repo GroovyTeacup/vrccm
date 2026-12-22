@@ -8,6 +8,7 @@ import type { ImportProgress, ImportReport } from "../types";
 type Props = {
   onClose: () => void;
   onPrepare: () => Promise<void>;
+  onWorldsChanged?: () => void;
 };
 
 type LogLine = {
@@ -18,7 +19,7 @@ type LogLine = {
   message: string;
 };
 
-export function ImportDialog({ onClose, onPrepare }: Props) {
+export function ImportDialog({ onClose, onPrepare, onWorldsChanged }: Props) {
   const [text, setText] = useState("");
   const [tags, setTags] = useState<string[]>([]);
   const [running, setRunning] = useState(false);
@@ -59,18 +60,24 @@ export function ImportDialog({ onClose, onPrepare }: Props) {
     setProgress(null);
     setLines([]);
     stickRef.current = true;
-    const unlisten = await listen<ImportProgress>("worlds-import", (event) => {
-      setProgress(event.payload);
-      setLines((current) => applyProgress(current, event.payload));
-    });
+    let unlisten: (() => void) | undefined;
     try {
+      unlisten = await listen<ImportProgress>("worlds-import", (event) => {
+        setProgress(event.payload);
+        setLines((current) => applyProgress(current, event.payload));
+      });
       await onPrepare();
-      setReport(await worldsImport(text, tags));
+      const result = await worldsImport(text, tags);
+      setReport(result);
+      // Neither cancellation nor a later tag failure rolls back saved worlds.
+      if (result.added > 0 || result.updated > 0 || result.failed.some((item) => item.saved)) {
+        onWorldsChanged?.();
+      }
     } catch (reason) {
       setError(messageOf(reason));
     } finally {
-      unlisten();
       setRunning(false);
+      unlisten?.();
     }
   }
 

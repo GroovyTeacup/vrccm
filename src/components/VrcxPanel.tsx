@@ -16,10 +16,10 @@ import type { VrcxPreview, VrcxReport, VrcxStatus } from "../types";
  * A dropped file is offered rather than used: silently importing whatever
  * happens to land on the window would be surprising, and the preview is cheap.
  */
-export function VrcxPanel({ onImported }: { onImported: () => void }) {
+export function VrcxPanel({ onVisitsChanged }: { onVisitsChanged?: () => void }) {
   const [status, setStatus] = useState<VrcxStatus | null>(null);
   const [preview, setPreview] = useState<VrcxPreview | null>(null);
-  const [report, setReport] = useState<VrcxReport | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [path, setPath] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -55,6 +55,7 @@ export function VrcxPanel({ onImported }: { onImported: () => void }) {
     try {
       setStatus(await vrcxStatus());
     } catch (reason) {
+      setStatus(null);
       setError(messageOf(reason));
     }
   }
@@ -62,7 +63,7 @@ export function VrcxPanel({ onImported }: { onImported: () => void }) {
   async function inspect(candidate?: string) {
     setBusy(true);
     setError(null);
-    setReport(null);
+    setNotice(null);
     setPreview(null);
     try {
       const next = await vrcxPreview(candidate);
@@ -75,30 +76,21 @@ export function VrcxPanel({ onImported }: { onImported: () => void }) {
     }
   }
 
-  async function run() {
+  async function updateVisits(action: "import" | "clear") {
     setBusy(true);
     setError(null);
+    setNotice(null);
     try {
-      const result = await vrcxImport(path ?? undefined);
-      setReport(result);
+      if (action === "import") {
+        const report = await vrcxImport(path ?? undefined);
+        setNotice(importSummary(report));
+      } else {
+        const removed = await vrcxClear();
+        setNotice(`Removed ${formatCount(removed)} imported ${removed === 1 ? "visit" : "visits"}.`);
+      }
       setPreview(null);
+      onVisitsChanged?.();
       await refresh();
-      onImported();
-    } catch (reason) {
-      setError(messageOf(reason));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function undo() {
-    setBusy(true);
-    setError(null);
-    try {
-      await vrcxClear();
-      setReport(null);
-      await refresh();
-      onImported();
     } catch (reason) {
       setError(messageOf(reason));
     } finally {
@@ -135,7 +127,7 @@ export function VrcxPanel({ onImported }: { onImported: () => void }) {
           {busy ? "Reading…" : "Check what would import"}
         </button>
         {status && status.importedVisits > 0 ? (
-          <button type="button" className="secondary" disabled={busy} onClick={() => void undo()}>
+          <button type="button" className="secondary" disabled={busy} onClick={() => void updateVisits("clear")}>
             Remove imported visits
           </button>
         ) : null}
@@ -170,7 +162,7 @@ export function VrcxPanel({ onImported }: { onImported: () => void }) {
               type="button"
               className="primary"
               disabled={busy || (preview.newVisits === 0 && preview.backfilled === 0)}
-              onClick={() => void run()}
+              onClick={() => void updateVisits("import")}
             >
               Import
             </button>
@@ -181,16 +173,19 @@ export function VrcxPanel({ onImported }: { onImported: () => void }) {
         </div>
       ) : null}
 
-      {report ? (
-        <p className="notice">
-          Imported {formatCount(report.inserted)} visits
-          {report.backfilled > 0 ? `, added a length to ${formatCount(report.backfilled)}` : ""}
-          {report.skipped > 0 ? `, skipped ${formatCount(report.skipped)} duplicates` : ""}.{" "}
-          {formatDuration(report.totalMs)} in total.
-        </p>
-      ) : null}
+      {notice ? <p className="notice" role="status">{notice}</p> : null}
     </>
   );
+}
+
+function importSummary({ inserted, backfilled, skipped, totalMs }: VrcxReport): string {
+  const parts = [];
+  if (inserted) parts.push(`Imported ${formatCount(inserted)} ${inserted === 1 ? "visit" : "visits"}.`);
+  if (backfilled) parts.push(`Added ${formatCount(backfilled)} missing ${backfilled === 1 ? "duration" : "durations"}.`);
+  if (!inserted && !backfilled) parts.push("No new visits or durations to import.");
+  if (skipped) parts.push(`Skipped ${formatCount(skipped)} ${skipped === 1 ? "duplicate" : "duplicates"}.`);
+  if (totalMs > 0) parts.push(`${formatDuration(totalMs)} recorded in VRCX.`);
+  return parts.join(" ");
 }
 
 function messageOf(reason: unknown): string {
@@ -200,5 +195,5 @@ function messageOf(reason: unknown): string {
   if (reason instanceof Error && reason.message) {
     return reason.message;
   }
-  return "The import failed.";
+  return "The VRCX operation failed.";
 }

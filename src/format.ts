@@ -90,6 +90,11 @@ export function youtubeUrl(id: string | null): string | null {
   return `https://www.youtube.com/watch?v=${id}`;
 }
 
+/** Older visit imports could contain more than the world ID. Never extract a launch target from them. */
+export function isCanonicalWorldId(id: string): boolean {
+  return /^wrld_[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(id);
+}
+
 /** The web page for a world, which is what "Copy link" hands out. */
 export function worldPageUrl(worldId: string): string {
   return `https://vrchat.com/home/world/${worldId}`;

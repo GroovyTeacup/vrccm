@@ -6,8 +6,21 @@ import { settingsGet, settingsSet, settingsTest } from "../api";
 import { ImportDialog } from "../components/ImportDialog";
 import { AccountPanel } from "../components/AccountPanel";
 import { VrcxPanel } from "../components/VrcxPanel";
+import type { SettingsState } from "../navigation";
+import { restoreScroll } from "../scrollAnchor";
+import type { Navigation } from "../useNavigation";
 import { resetOwnUserId } from "../useOwnUserId";
-import type { TagMap } from "../types";
+import type { Settings, TagMap } from "../types";
+
+type Cookies = Pick<Settings, "authCookie" | "twoFactorCookie">;
+
+function cookiesOf({ authCookie, twoFactorCookie }: Cookies): Cookies {
+  return { authCookie, twoFactorCookie };
+}
+
+function changed(previous: Cookies, next: Cookies) {
+  return previous.authCookie !== next.authCookie || previous.twoFactorCookie !== next.twoFactorCookie;
+}
 
 type MapRow = TagMap & { key: number };
 
@@ -19,10 +32,27 @@ function rowFrom(map: TagMap): MapRow {
   return { ...map, key };
 }
 
-export function SettingsView({ active }: { active: boolean }) {
+export function SettingsView({
+  active,
+  nav,
+  state,
+  token,
+  onWorldsChanged,
+}: {
+  active: boolean;
+  nav: Navigation;
+  /** The step to apply. Null while another section is showing. */
+  state: SettingsState | null;
+  /** Changes whenever `state` must be applied. */
+  token: number;
+  onWorldsChanged?: () => void;
+}) {
   const panelRef = useRef<HTMLElement>(null);
-  const [authCookie, setAuthCookie] = useState("");
-  const [twoFactorCookie, setTwoFactorCookie] = useState("");
+  const [saved, setSaved] = useState<Cookies | null>(null);
+  const [draft, setDraft] = useState<Partial<Cookies>>({});
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
+  const [refreshFailed, setRefreshFailed] = useState(false);
   const [tagMaps, setTagMaps] = useState<MapRow[]>([]);
   const [pictureFolders, setPictureFolders] = useState<string[]>([]);
   const [autoAddWorlds, setAutoAddWorlds] = useState(false);
@@ -33,6 +63,39 @@ export function SettingsView({ active }: { active: boolean }) {
   const [importOpen, setImportOpen] = useState(false);
   /** The cookie boxes are an escape hatch, not the normal path. */
   const [manualCookies, setManualCookies] = useState(false);
+  const [accountRevision, setAccountRevision] = useState(0);
+  const saveDisabled = busy || authBusy || !saved || refreshFailed;
+
+  /**
+   * Settings takes part in history by its scroll position only.
+   *
+   * Its form drafts stay out of snapshots on purpose: they are what the user is
+   * half-way through typing, not a browsing context, and they hold credentials.
+   * Signing in, saving and importing mutate the library immediately instead of
+   * being replayed by a Back.
+   */
+  useEffect(
+    () =>
+      nav.registerCapture("settings", () => ({
+        section: "settings",
+        state: { scrollTop: panelRef.current?.scrollTop ?? 0 },
+      })),
+    [nav],
+  );
+
+  // A restore waits for the panel to be on screen: while another section is
+  // up it is display:none and every scroll write clamps to 0.
+  useEffect(() => {
+    if (!state || !active) {
+      return;
+    }
+    const handle = window.requestAnimationFrame(() => {
+      restoreScroll(panelRef.current, { key: "", offset: 0, index: 0, scrollTop: state.scrollTop });
+    });
+    return () => window.cancelAnimationFrame(handle);
+    // Keyed on the token: a step this view recorded itself is already applied.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [token, active]);
 
   useEffect(() => {
     if (!active) {
@@ -52,8 +115,7 @@ export function SettingsView({ active }: { active: boolean }) {
         if (cancelled) {
           return;
         }
-        setAuthCookie(settings.authCookie);
-        setTwoFactorCookie(settings.twoFactorCookie);
+        setSaved(cookiesOf(settings));
         setTagMaps((settings.tagMaps ?? []).map(rowFrom));
         setPictureFolders(settings.pictureFolders ?? []);
         setAutoAddWorlds(settings.autoAddWorlds ?? false);
@@ -74,13 +136,27 @@ export function SettingsView({ active }: { active: boolean }) {
   }
 
   async function persistSettings() {
-    const settings = await settingsSet(authCookie, twoFactorCookie, mapsToSave(), pictureFolders, autoAddWorlds);
-    setAuthCookie(settings.authCookie);
-    setTwoFactorCookie(settings.twoFactorCookie);
+    if (!saved || authBusy || refreshFailed) {
+      throw new Error("Wait for the account settings to refresh before saving.");
+    }
+    // Another account check can retire a rejected cookie while this view is
+    // hidden. Only send fields the user actually edited over the latest pair.
+    const previous = await settingsGet();
+    const settings = await settingsSet(
+      draft.authCookie ?? previous.authCookie,
+      draft.twoFactorCookie ?? previous.twoFactorCookie,
+      mapsToSave(), pictureFolders, autoAddWorlds,
+    );
+    setSaved(cookiesOf(settings));
+    setDraft({});
     setTagMaps((settings.tagMaps ?? []).map(rowFrom));
     setPictureFolders(settings.pictureFolders ?? []);
     setAutoAddWorlds(settings.autoAddWorlds ?? false);
     setLoadError(settings.loadError);
+    if (changed(previous, settings) || changed(saved, settings)) {
+      resetOwnUserId();
+      setAccountRevision((value) => value + 1);
+    }
   }
 
   async function save() {
@@ -89,25 +165,57 @@ export function SettingsView({ active }: { active: boolean }) {
       await persistSettings();
       setStatus("Saved.");
     } catch (reason) {
-      setStatus(reason instanceof Error ? reason.message : "Couldn't save settings.");
+      setStatus(reason instanceof Error ? reason.message : String(reason));
     } finally {
       setBusy(false);
     }
   }
 
-  /**
-   * Rust writes the cookie when a sign-in succeeds, so the local copy has to be
-   * re-read. The cached user id is dropped too: it is what non-public launch
-   * URLs are built from, and it would otherwise still be the old account's.
-   */
-  async function refreshAfterSignIn() {
-    resetOwnUserId();
+  async function refreshCookies(reconcile: boolean) {
     try {
-      const settings = await settingsGet();
-      setAuthCookie(settings.authCookie);
-      setTwoFactorCookie(settings.twoFactorCookie);
+      const next = cookiesOf(await settingsGet());
+      setSaved(next);
+      setRefreshFailed(false);
+      // Verification can persist a device cookie before the profile fetch
+      // fails. Logout can succeed locally but fail to release the remote slot.
+      if (reconcile && saved && changed(saved, next)) {
+        setDraft({});
+        resetOwnUserId();
+        setAccountRevision((value) => value + 1);
+        return true;
+      }
     } catch {
-      // The panel reports its own errors; a stale copy here is harmless.
+      // Never let an unrelated settings save replay credentials after logout.
+      setRefreshFailed(true);
+    }
+    return false;
+  }
+
+  async function runAuth<T>(action: () => Promise<T>): Promise<T> {
+    setAuthBusy(true);
+    setAuthNotice(null);
+    try {
+      const result = await action();
+      // A challenge also writes a cookie. Invalidate before the read-back.
+      resetOwnUserId();
+      setDraft({});
+      await refreshCookies(false);
+      return result;
+    } catch (reason) {
+      if (await refreshCookies(true)) {
+        // The panel that initiated this request is being replaced.
+        setAuthNotice(reason instanceof Error ? reason.message : String(reason));
+      }
+      throw reason;
+    } finally {
+      setAuthBusy(false);
+    }
+  }
+
+  function onSessionExpired() {
+    if (saved?.authCookie) {
+      setSaved({ ...saved, authCookie: "" });
+      resetOwnUserId();
     }
   }
 
@@ -118,11 +226,11 @@ export function SettingsView({ active }: { active: boolean }) {
     }
     setBusy(true);
     try {
-      await settingsSet(authCookie, twoFactorCookie, mapsToSave(), pictureFolders, autoAddWorlds);
+      await persistSettings();
       const result = await settingsTest(worldId.trim());
       setStatus(result.ok && result.name ? `${result.message} ${result.name}` : result.message);
     } catch (reason) {
-      setStatus(reason instanceof Error ? reason.message : "The test failed.");
+      setStatus(reason instanceof Error ? reason.message : String(reason));
     } finally {
       setBusy(false);
     }
@@ -135,7 +243,20 @@ export function SettingsView({ active }: { active: boolean }) {
   return (
     <section className="settings" ref={panelRef}>
       <h1>Settings</h1>
-      <AccountPanel onSignedIn={() => void refreshAfterSignIn()} />
+      {saved && (
+        <AccountPanel
+          key={accountRevision}
+          busy={busy || authBusy || refreshFailed}
+          runAuth={runAuth}
+          onSessionExpired={onSessionExpired}
+        />
+      )}
+      {authNotice && <p className="banner">{authNotice}</p>}
+      {refreshFailed && (
+        <p className="banner">
+          Could not refresh account settings. <button type="button" onClick={() => void refreshCookies(true)}>Retry</button>
+        </p>
+      )}
 
       <details
         className="manual-cookies"
@@ -149,24 +270,26 @@ export function SettingsView({ active }: { active: boolean }) {
         <label>
           Auth cookie
           <textarea
-            value={authCookie}
+            value={draft.authCookie ?? saved?.authCookie ?? ""}
+            disabled={saveDisabled}
             spellCheck={false}
             autoComplete="off"
             rows={4}
-            onChange={(event) => setAuthCookie(event.target.value)}
+            onChange={(event) => setDraft({ ...draft, authCookie: event.target.value })}
           />
         </label>
         <label>
           twoFactorAuth cookie
           <textarea
-            value={twoFactorCookie}
+            value={draft.twoFactorCookie ?? saved?.twoFactorCookie ?? ""}
+            disabled={saveDisabled}
             spellCheck={false}
             autoComplete="off"
             rows={3}
-            onChange={(event) => setTwoFactorCookie(event.target.value)}
+            onChange={(event) => setDraft({ ...draft, twoFactorCookie: event.target.value })}
           />
         </label>
-        <button type="button" className="secondary" disabled={busy} onClick={() => void save()}>
+        <button type="button" className="secondary" disabled={saveDisabled} onClick={() => void save()}>
           Save cookies
         </button>
       </details>
@@ -259,7 +382,7 @@ export function SettingsView({ active }: { active: boolean }) {
         <button type="button" className="secondary" onClick={() => setPictureFolders((current) => [...current, ""])}>
           Add folder
         </button>
-        <button type="button" className="primary" disabled={busy} onClick={() => void save()}>
+        <button type="button" className="primary" disabled={saveDisabled} onClick={() => void save()}>
           Save
         </button>
       </div>
@@ -270,7 +393,7 @@ export function SettingsView({ active }: { active: boolean }) {
         World id or link
         <input value={worldId} onChange={(event) => setWorldId(event.target.value)} />
       </label>
-      <button type="button" className="secondary" disabled={busy} onClick={() => void testFetch()}>
+      <button type="button" className="secondary" disabled={saveDisabled} onClick={() => void testFetch()}>
         Test
       </button>
       {status ? <p className="notice">{status}</p> : null}
@@ -283,9 +406,15 @@ export function SettingsView({ active }: { active: boolean }) {
       <button type="button" className="secondary" onClick={() => setImportOpen(true)}>
         Import worlds
       </button>
-      {importOpen ? <ImportDialog onClose={() => setImportOpen(false)} onPrepare={persistSettings} /> : null}
+      {importOpen ? (
+        <ImportDialog
+          onClose={() => setImportOpen(false)}
+          onPrepare={persistSettings}
+          onWorldsChanged={onWorldsChanged}
+        />
+      ) : null}
 
-      <VrcxPanel onImported={() => setStatus("Visit history imported.")} />
+      <VrcxPanel onVisitsChanged={onWorldsChanged} />
     </section>
   );
 }

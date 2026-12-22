@@ -38,6 +38,7 @@ export const TAG_CATEGORIES: TagCategory[] = [
       "Mood/Tense",
       "Mood/Oppressive",
       "Mood/Whimsical",
+      "Mood/Introspective"
     ],
   },
   {
@@ -49,6 +50,7 @@ export const TAG_CATEGORIES: TagCategory[] = [
       "Setting/Forest",
       "Setting/Mountain",
       "Setting/Desert",
+      "Setting/Coastal",
       "Setting/Aquatic",
       "Setting/Urban",
       "Setting/Rural",
@@ -139,6 +141,7 @@ export const TAG_CATEGORIES: TagCategory[] = [
     tags: [
       "Weather/Clear",
       "Weather/Cloudy",
+      "Weather/Overcast",
       "Weather/Foggy",
       "Weather/Rainy",
       "Weather/Snowy",

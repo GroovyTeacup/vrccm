@@ -4,20 +4,54 @@ import {
   useEffect,
   useImperativeHandle,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
+  type CSSProperties,
   type MouseEvent,
   type RefObject,
 } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 
 import { platformLabel } from "../format";
-import type { World } from "../types";
+import type { HistoryAnchor } from "../navigation";
+import { findScrollTarget, isBlockedScroll } from "../keyboardScroll";
+import { anchorOffset, clampAnchorOffset, drawnRow, itemAnchorScrollTop, reflowAnchor } from "../scrollAnchor";
+import type { RecentVisit, World } from "../types";
+import { VisitedWorld } from "./VisitedWorld";
+import { WorldLaunchButton } from "./WorldLaunchButton";
 import { TagName } from "./TagName";
 import { Thumb } from "./Thumb";
 
+type ResultRow = World | RecentVisit;
+
+function isVisit(row: ResultRow): row is RecentVisit {
+  return "worldId" in row;
+}
+
+function resultId(row: ResultRow): string {
+  return isVisit(row) ? row.worldId : row.id;
+}
+
 const GAP = 10;
 const PAD = 10;
+const ANCHOR_BUDGET_MS = 1500;
+
+type PendingAnchor = {
+  anchor: HistoryAnchor;
+  top?: number;
+  deadline?: number;
+  frame?: number;
+};
+
+// Scroll events can arrive on either side of a retry. Compare with the live
+// position at the last attempt, allowing for a clamp when content shrinks.
+function movedSinceAttempt(pending: PendingAnchor, node: HTMLDivElement): boolean {
+  const previous = pending.top;
+  pending.top = node.scrollTop;
+  const max = Math.max(0, node.scrollHeight - node.clientHeight);
+  return previous !== undefined && Math.abs(node.scrollTop - Math.min(previous, max)) >= 1;
+}
 /** Thumb plus padding. A row with no tags is this tall. */
 const LIST_ROW_BASE = 84;
 /** One line of tag pills beside the thumb. A second line is clipped. */
@@ -28,10 +62,16 @@ export type WorldResultsHandle = {
   scrollToWorld: (index: number) => void;
   /** Gallery columns, or 1 in the list. Keyboard movement uses this. */
   columns: () => number;
+  /** The first world actually on screen, and its offset from the top. */
+  captureAnchor: () => HistoryAnchor;
+  /** Put a saved world back at its saved offset once the layout is ready. */
+  restoreAnchor: (anchor: HistoryAnchor) => void;
 };
 
 type Props = {
-  worlds: World[];
+  worlds: ResultRow[];
+  onAdd: (id: string) => void;
+  addingId: string | null;
   layout: "list" | "gallery";
   cardSize: number;
   /** False while the worlds view is mounted but hidden. Width 0 must not reset the grid. */
@@ -57,7 +97,8 @@ type Props = {
   paletteControls: string;
 };
 
-function listRowHeight(world: World): number {
+function listRowHeight(world: ResultRow): number {
+  if (isVisit(world)) return LIST_ROW_BASE;
   let height = world.userTags.length > 0 ? LIST_ROW_TAGS : LIST_ROW_BASE;
   if (world.fetchError) {
     height += LIST_ROW_ERROR;
@@ -76,6 +117,8 @@ export const WorldResults = memo(
   forwardRef<WorldResultsHandle, Props>(function WorldResults(
     {
       worlds,
+      onAdd,
+      addingId,
       layout,
       cardSize,
       active,
@@ -97,10 +140,7 @@ export const WorldResults = memo(
     ref,
   ) {
     const [width, setWidth] = useState(0);
-    const widthRef = useRef(0);
-    widthRef.current = width;
-    const worldsCountRef = useRef(0);
-    worldsCountRef.current = worlds.length;
+
     // Last scroll offset taken while the list was actually visible. Hiding the
     // view (display:none) clamps scrollTop to 0; this puts it back.
     const savedScroll = useRef(0);
@@ -108,6 +148,21 @@ export const WorldResults = memo(
     const activeRef = useRef(active);
     activeRef.current = active;
     const pendingScroll = useRef<number | null>(null);
+    const pendingAnchor = useRef<PendingAnchor | null>(null);
+
+    function cancelAnchor() {
+      const frame = pendingAnchor.current?.frame;
+      if (frame !== undefined) window.cancelAnimationFrame(frame);
+      pendingAnchor.current = null;
+    }
+
+    function pauseAnchor() {
+      const pending = pendingAnchor.current;
+      if (pending) {
+        cancelAnchor();
+        pendingAnchor.current = { anchor: pending.anchor };
+      }
+    }
 
     const rememberWidth = (next: number) => {
       // A hidden view reports 0. Adopting that unmounts the gallery, the
@@ -118,31 +173,8 @@ export const WorldResults = memo(
       setWidth((current) => (Math.abs(current - next) < 1 ? current : next));
     };
 
-    useEffect(() => {
-      const node = scrollRef.current;
-      if (!node) {
-        return;
-      }
-      rememberWidth(node.clientWidth);
-      const onScroll = () => {
-        // Ignore the clamp to 0 that display:none applies while this view is inactive.
-        if (activeRef.current && node.clientWidth > 0) {
-          savedScroll.current = node.scrollTop;
-        }
-      };
-      node.addEventListener("scroll", onScroll, { passive: true });
-      const observer = new ResizeObserver(() => {
-        rememberWidth(node.clientWidth);
-      });
-      observer.observe(node);
-      return () => {
-        node.removeEventListener("scroll", onScroll);
-        observer.disconnect();
-      };
-    }, [scrollRef]);
-
     const available = Math.max(0, width - PAD * 2);
-    const columns = Math.max(1, Math.floor((available + GAP) / (cardSize + GAP)));
+    const columns = layout === "gallery" ? Math.max(1, Math.floor((available + GAP) / (cardSize + GAP))) : 1;
     const cardWidth = columns === 1 ? available : (available - GAP * (columns - 1)) / columns;
     const cardHeight = Math.max(0, cardWidth * (10 / 16));
     const rowCount = layout === "gallery" ? Math.ceil(worlds.length / columns) : worlds.length;
@@ -159,19 +191,165 @@ export const WorldResults = memo(
       },
       overscan: layout === "gallery" ? 2 : 6,
     });
-    const virtualizerRef = useRef(virtualizer);
-    virtualizerRef.current = virtualizer;
-    const columnsRef = useRef(1);
-    columnsRef.current = layout === "gallery" ? columns : 1;
-    const layoutRef = useRef(layout);
-    layoutRef.current = layout;
+    const columnsRef = useRef(columns);
+    columnsRef.current = columns;
+
+    /**
+     * Where every row is drawn, in the scroller's own pixels.
+     *
+     * Only the gallery insets its rows by `PAD`; a list row is translated to
+     * the virtualizer's own offset. The pad used to be added for both, which
+     * was harmless while capture and restore agreed but shifted the list 10px
+     * against the gallery on a layout switch. Row heights are known up front,
+     * so a restore lands exactly where it was captured.
+     */
+    const tops = useMemo(() => {
+
+      const extent =
+        layout === "gallery"
+          ? () => cardHeight + GAP
+          : (index: number) => {
+              const world = worlds[index];
+              return world ? listRowHeight(world) : LIST_ROW_BASE;
+            };
+      const next = new Array<number>(rowCount);
+      let top = layout === "gallery" ? PAD : 0;
+      for (let row = 0; row < rowCount; row += 1) {
+        next[row] = top;
+        top += extent(row);
+      }
+      return next;
+    }, [layout, rowCount, worlds, cardHeight]);
+
+    function readAnchor(): HistoryAnchor {
+      const scrollTop = scrollRef.current?.scrollTop ?? 0;
+      // Derived from the row extents rather than from the virtualizer: inside a
+      // scroll listener its drawn range still describes the previous tick, so
+      // asking it here found no world at all on a fling or a jump.
+      const row = drawnRow(tops, scrollTop);
+      const index = row < 0 ? 0 : row * columns;
+      const world = row < 0 ? undefined : worlds[index];
+      return {
+        key: world ? resultId(world) : "",
+        offset: row < 0 ? 0 : anchorOffset(tops[row]!, 0, scrollTop),
+        index,
+        scrollTop,
+      };
+    }
+
+    const readAnchorRef = useRef(readAnchor);
+    readAnchorRef.current = readAnchor;
+
+    /**
+     * The world at the top edge, the layout it was read against, and how tall a
+     * row was there.
+     *
+     * Kept rather than measured at reflow time because a reflow that shortens
+     * the list is clamped by the browser while the rows are replaced: by then
+     * `scrollTop` points into the new, smaller list and would name a world that
+     * was never on screen. It is therefore always kept valid: a scroll tick
+     * re-seeds it after every write, and each commit below leaves it describing
+     * what is actually on screen. The row height rides along so that an offset
+     * measured against a tall card can be rescaled for a short one.
+     */
+    const seen = useRef<{ geometry: string; extent: number; anchor: HistoryAnchor } | null>(null);
+    /**
+     * The pixel this component last wrote, so its own scroll echo is not
+     * mistaken for the user scrolling.
+     *
+     * `readAnchor` names the first card of the row at the top edge. After a
+     * reflow that is a different world whenever the column count changed, so
+     * letting the echo of a restore overwrite `seen` made the next size change
+     * anchor a neighbour instead of the card being watched, drifting a row
+     * further off with every step.
+     */
+    const wrote = useRef<number | null>(null);
+
+    function readyToScroll(node: HTMLDivElement | null) {
+      if (!active || !node || node.clientWidth <= 0 || node.clientHeight <= 0) {
+        return false;
+      }
+      // Gallery columns must describe the live viewport before targeting a row.
+      return layout !== "gallery" || (width > 0 && Math.abs(node.clientWidth - width) < 1);
+    }
+
+    useEffect(() => {
+      const node = scrollRef.current;
+      if (!node) {
+        return;
+      }
+      rememberWidth(node.clientWidth);
+      const visible = () => activeRef.current && node.clientWidth > 0 && node.clientHeight > 0;
+      // Input can precede its scroll event by a frame, or hit a temporary
+      // boundary and produce no event at all. Stop both kinds of retry now.
+      const onIntent = () => {
+        if (pendingAnchor.current && visible()) {
+          cancelAnchor();
+        }
+      };
+      const onWheel = (event: WheelEvent) => {
+        if (!event.ctrlKey && event.deltaY !== 0) onIntent();
+      };
+      const onPointer = (event: PointerEvent) => {
+        if (event.target === node && event.button === 0 && event.offsetX >= node.clientWidth) onIntent();
+      };
+      const onKey = (event: KeyboardEvent) => {
+        if (!pendingAnchor.current || !visible() || isBlockedScroll(event)) return;
+        if (!["PageUp", "PageDown", "Home", "End", "ArrowUp", "ArrowDown", " "].includes(event.key)) return;
+        const target = findScrollTarget(event.target, node);
+        if (!target || target === node) cancelAnchor();
+      };
+      const onScroll = () => {
+        if (!visible()) {
+          return;
+        }
+        savedScroll.current = node.scrollTop;
+        // Our own writes echo back here. Letting one re-anchor would replace the
+        // world being watched with whatever card now starts the top row — after
+        // a column change that is a different world — so the next size change
+        // would anchor a neighbour and drift a row per step.
+        if (wrote.current !== null && Math.abs(wrote.current - node.scrollTop) < 1) {
+          wrote.current = null;
+          return;
+        }
+        wrote.current = null;
+        // Native scrollbar drags may not deliver pointer events.
+        if (pendingAnchor.current) {
+          if (!movedSinceAttempt(pendingAnchor.current, node)) return;
+          cancelAnchor();
+        }
+        if (seen.current) {
+          seen.current.anchor = readAnchorRef.current();
+        }
+      };
+      node.addEventListener("scroll", onScroll, { passive: true });
+      node.addEventListener("wheel", onWheel, { passive: true });
+      node.addEventListener("touchmove", onIntent, { passive: true });
+      node.addEventListener("pointerdown", onPointer);
+      window.addEventListener("keydown", onKey);
+      const observer = new ResizeObserver(() => {
+        rememberWidth(node.clientWidth);
+        // A height-only reveal need not cause a render.
+        flushAnchorRef.current();
+        flushScrollRef.current();
+      });
+      observer.observe(node);
+      return () => {
+        node.removeEventListener("scroll", onScroll);
+        node.removeEventListener("wheel", onWheel);
+        node.removeEventListener("touchmove", onIntent);
+        node.removeEventListener("pointerdown", onPointer);
+        window.removeEventListener("keydown", onKey);
+        observer.disconnect();
+      };
+    }, [scrollRef]);
 
     const flushScroll = () => {
       const index = pendingScroll.current;
       if (index == null) {
         return;
       }
-      const total = worldsCountRef.current;
+      const total = worlds.length;
       if (total === 0) {
         return;
       }
@@ -179,31 +357,93 @@ export const WorldResults = memo(
         pendingScroll.current = null;
         return;
       }
-      if (layoutRef.current === "gallery") {
-        const live = scrollRef.current?.clientWidth ?? 0;
-        // Columns come from the measured width. Scrolling before that
-        // measurement lands targets the wrong row.
-        if (live <= 0 || widthRef.current <= 0 || Math.abs(live - widthRef.current) >= 1) {
-          return;
-        }
+      if (!readyToScroll(scrollRef.current)) {
+        return;
       }
-      const across = Math.max(1, columnsRef.current);
-      const row = layoutRef.current === "gallery" ? Math.floor(index / across) : index;
-      virtualizerRef.current.scrollToIndex(row, { align: "auto" });
+      virtualizer.scrollToIndex(Math.floor(index / columns), { align: "auto" });
       pendingScroll.current = null;
     };
     const flushScrollRef = useRef(flushScroll);
     flushScrollRef.current = flushScroll;
 
+
+    /**
+     * Waiting for the scroller to grow to fit the anchor.
+     *
+     * The inner element's height comes from the virtualizer's own count, which
+     * still describes the previous list on the frame a filter's rows land. A
+     * target past the end would clamp to the top and the anchor would be lost,
+     * so it is kept and retried until the list catches up (or the budget runs
+     * out, in which case the closest reachable position is better than the top).
+     */
+    const flushAnchor = () => {
+      const pending = pendingAnchor.current;
+      const node = scrollRef.current;
+      if (!pending) {
+        return;
+      }
+      if (!node || !readyToScroll(node)) {
+        // Hidden time must not consume the retry budget. Layout or resize
+        // will resume the pending anchor once there is a real viewport.
+        pauseAnchor();
+        return;
+      }
+      if (movedSinceAttempt(pending, node)) {
+        cancelAnchor();
+        return;
+      }
+      const { anchor } = pending;
+      const target = itemAnchorScrollTop(anchor, worlds, resultId, columns, tops);
+      const max = Math.max(0, node.scrollHeight - node.clientHeight);
+      if (target > max + 1) {
+        const now = performance.now();
+        pending.deadline ??= now + ANCHOR_BUDGET_MS;
+        if (now < pending.deadline) {
+          // Left pending on purpose: the layout effect below retries as soon as
+          // the rows change, and this frame loop covers a height that settles
+          // without a row change.
+          if (pending.frame === undefined) {
+            pending.frame = window.requestAnimationFrame(() => {
+              pending.frame = undefined;
+              if (pendingAnchor.current === pending) flushAnchorRef.current();
+            });
+          }
+          return;
+        }
+      }
+      cancelAnchor();
+      node.scrollTop = Math.min(max, Math.max(0, target));
+      savedScroll.current = node.scrollTop;
+      wrote.current = node.scrollTop;
+      if (seen.current) {
+        seen.current.anchor = target > max + 1 ? readAnchor() : { ...anchor, scrollTop: node.scrollTop };
+      }
+    };
+    const flushAnchorRef = useRef(flushAnchor);
+    flushAnchorRef.current = flushAnchor;
+
+    useEffect(() => pauseAnchor, []);
+
     useImperativeHandle(
       ref,
       () => ({
         scrollToWorld(index: number) {
+          cancelAnchor();
           pendingScroll.current = index;
           flushScrollRef.current();
         },
         columns() {
-          return layoutRef.current === "gallery" ? Math.max(1, columnsRef.current) : 1;
+          return columnsRef.current;
+        },
+        captureAnchor() {
+          return readAnchorRef.current();
+        },
+        restoreAnchor(anchor: HistoryAnchor) {
+          cancelAnchor();
+          pendingAnchor.current = { anchor };
+          // A pending selection scroll is older intent than the restore.
+          pendingScroll.current = null;
+          flushAnchorRef.current();
         },
       }),
       [],
@@ -213,26 +453,65 @@ export const WorldResults = memo(
       const node = scrollRef.current;
       const becameActive = active && !wasActive.current;
       wasActive.current = active;
-      if (!node || !active) {
+      if (!active || !node || node.clientWidth <= 0 || node.clientHeight <= 0) {
+        pauseAnchor();
         return;
       }
       if (becameActive && node.scrollTop < 1 && savedScroll.current > 1) {
         node.scrollTop = savedScroll.current;
+        wrote.current = node.scrollTop;
       }
       const live = node.clientWidth;
-      if (live <= 0) {
-        return;
-      }
       if (Math.abs(live - width) >= 1) {
         setWidth(live);
         return;
       }
-      virtualizerRef.current.measure();
-      flushScrollRef.current();
+      // A reflow moves every row under a scrollTop the browser keeps, so the
+      // world that was at the top edge must be put back there instead of
+      // trusting the pixel. That world is taken from `seen`, recorded by the
+      // scroll tick or by the commit before this one: a reflow that shortens
+      // the list is clamped by the browser during layout, so `scrollTop` here
+      // already points into the new list and would name the wrong world. A
+      // view that was just shown already put its own offset back above.
+      const geometry = `${layout}|${layout === "gallery" ? cardSize : 0}|${Math.round(width)}`;
+      const extent = layout === "gallery" ? cardHeight + GAP : 0;
+      const captured = seen.current;
+      if (!becameActive && captured && !pendingAnchor.current && pendingScroll.current === null) {
+        const restored = reflowAnchor(captured.geometry, geometry, captured.anchor.scrollTop, captured.anchor);
+        if (restored) {
+          const offset = clampAnchorOffset(restored.offset, captured.extent, extent);
+          pendingAnchor.current = { anchor: { ...restored, offset } };
+        }
+      }
+      virtualizer.measure();
+      // Seed the current layout before flushing. Only a completed restore
+      // should replace its row leader with the watched card.
+      seen.current = { geometry, extent, anchor: readAnchor() };
+      if (pendingAnchor.current) {
+        flushAnchor();
+      } else {
+        flushScroll();
+      }
     }, [active, width, worlds, layout, cardSize, scrollRef]);
 
     if (layout === "gallery" && width <= 0) {
       return null;
+    }
+
+    function renderVisit(visit: RecentVisit, style: CSSProperties) {
+      return (
+        <VisitedWorld
+          key={`${visit.worldId}:${visit.inLibrary}`}
+          visit={visit}
+          gallery={layout === "gallery"}
+          style={style}
+          selected={visit.worldId === selectedId}
+          onSelect={onSelect}
+          onOpenInGame={onOpenInGame}
+          onAdd={onAdd}
+          adding={addingId === visit.worldId}
+        />
+      );
     }
 
     const items = virtualizer.getVirtualItems();
@@ -251,7 +530,7 @@ export const WorldResults = memo(
                   transform: `translateY(${item.start + PAD}px)`,
                 }}
               >
-                {row.map((world) => (
+                {row.map((world) => isVisit(world) ? renderVisit(world, { width: cardWidth }) : (
                   <GalleryCard
                     key={world.id}
                     world={world}
@@ -281,6 +560,9 @@ export const WorldResults = memo(
           const world = worlds[item.index];
           if (!world) {
             return null;
+          }
+          if (isVisit(world)) {
+            return renderVisit(world, { height: item.size, transform: `translateY(${item.start}px)` });
           }
           return (
             <ListRow
@@ -384,14 +666,7 @@ const GalleryCard = memo(function GalleryCard({
       >
         <TagIcon />
       </button>
-      <button
-        type="button"
-        className="card-launch"
-        aria-label={`Open ${title} in-game`}
-        onClick={() => onOpenInGame(world.id)}
-      >
-        <LaunchIcon />
-      </button>
+      <WorldLaunchButton gallery title={title} onLaunch={() => onOpenInGame(world.id)} />
     </div>
   );
 });
@@ -501,15 +776,7 @@ const ListRow = memo(function ListRow({
         >
           <TagIcon />
         </button>
-        <button
-          type="button"
-          onClick={(event) => {
-            event.stopPropagation();
-            onOpenInGame(world.id);
-          }}
-        >
-          Open In-Game
-        </button>
+        <WorldLaunchButton title={title} onLaunch={() => onOpenInGame(world.id)} />
         <button
           type="button"
           className={world.favorited ? "fav on" : "fav"}
@@ -527,16 +794,6 @@ const ListRow = memo(function ListRow({
   );
 });
 
-function LaunchIcon() {
-  return (
-    <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
-      <path
-        fill="currentColor"
-        d="M14 4h6v6h-2V7.4l-7.3 7.3-1.4-1.4L16.6 6H14V4zM6 6h5v2H8v8h8v-3h2v5H6V6z"
-      />
-    </svg>
-  );
-}
 
 function TagIcon() {
   return (

@@ -1,6 +1,6 @@
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { useEffect, useId, useMemo, useRef, useState, type MouseEvent } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type MouseEvent } from "react";
 
 import {
   openExternal,
@@ -23,12 +23,14 @@ import {
   worldsSearch,
   worldsSetTags,
   presenceGet,
-  authAccount,
-  worldsVrchatSearch,
   worldPreview,
 } from "../api";
-import { instanceLaunchUrl, PLATFORM_FILTERS, RELEASE_FILTERS, worldPageUrl } from "../format";
+import { instanceLaunchUrl, isCanonicalWorldId, PLATFORM_FILTERS, RELEASE_FILTERS, worldPageUrl } from "../format";
 import type { Presence, RefreshProgress, SavedFilter, SearchArgs, SortKey, TagCount, VrchatWorldHit, World } from "../types";
+import { createWorldsState, MERGE_SEARCH, TOP_ANCHOR, worldsKey, type SearchMode, type WorldsState } from "../navigation";
+import { restoreScroll } from "../scrollAnchor";
+import { useRemoteWorlds } from "../useRemoteWorlds";
+import type { Navigation } from "../useNavigation";
 import { isSortKey, SavedMenu } from "../components/FilterMenus";
 import { pageScrollKey } from "../keyboardScroll";
 import { SelectionBar } from "../components/SelectionBar";
@@ -40,10 +42,11 @@ import { WorldResults, type WorldResultsHandle } from "../components/WorldResult
 import { TagPaletteDialog } from "../components/TagPaletteDialog";
 import { WorldContextMenu, type CopyKind } from "../components/WorldContextMenu";
 import { useWorldSelection } from "../useWorldSelection";
+import { useVisitedWorlds } from "../useVisitedWorlds";
 import { useInstanceType, useOwnUserId } from "../useOwnUserId";
 
 type Layout = "list" | "gallery";
-type SearchMode = "library" | "vrchat";
+
 
 const CARD_SIZE_MIN = 160;
 const CARD_SIZE_MAX = 520;
@@ -93,63 +96,63 @@ function readCardSize(): number {
 
 export function WorldsView({
   active,
-  focusId,
-  onFocusHandled,
+  nav,
+  state,
+  token,
   revision,
   onOpenPicture,
   onOpenWorldGallery,
   onOpenSettings,
 }: {
   active: boolean;
-  focusId: string | null;
-  onFocusHandled: () => void;
+  nav: Navigation;
+  /** The step to apply. Null while another section is showing. */
+  state: WorldsState | null;
+  /** Changes whenever `state` must be applied. */
+  token: number;
   revision: number;
-  onOpenPicture?: (path: string) => void;
-  onOpenWorldGallery?: (worldId: string) => void;
+  onOpenPicture?: (path: string, worldId: string, worldName: string) => void;
+  onOpenWorldGallery?: (worldId: string, worldName?: string | null) => void;
   onOpenSettings: () => void;
 }) {
-  const [queryDraft, setQueryDraft] = useState("");
-  const [query, setQuery] = useState("");
-  const [searchMode, setSearchMode] = useState<SearchMode>("library");
-  const [remoteQuery, setRemoteQuery] = useState("");
-  const [remoteHits, setRemoteHits] = useState<VrchatWorldHit[]>([]);
-  const [remoteHasMore, setRemoteHasMore] = useState(false);
-  const [remoteLoading, setRemoteLoading] = useState(false);
-  const [remoteError, setRemoteError] = useState<string | null>(null);
-  const [remoteAddingId, setRemoteAddingId] = useState<string | null>(null);
+  const init = state ?? createWorldsState();
+  const [queryDraft, setQueryDraft] = useState(init.queryDraft);
+  const [query, setQuery] = useState(init.query);
+  const [searchMode, setSearchMode] = useState<SearchMode>(init.searchMode);
+  const [visitedQuery, setVisitedQuery] = useState(init.visitedQuery);
+  const searchLabel = {
+    library: "Search worlds",
+    visited: "Search visited worlds",
+    vrchat: "Search VRChat by world name",
+  }[searchMode];
+  const [remoteQuery, setRemoteQuery] = useState(init.remoteQuery);
+  const remote = useRemoteWorlds(active && searchMode === "vrchat", remoteQuery, revision);
+  const { signedIn: remoteSignedIn, hits: remoteHits, loading: remoteLoading, previews: previewCache } = remote;
+  const [addingWorldId, setAddingWorldId] = useState<string | null>(null);
   const [remoteOpeningId, setRemoteOpeningId] = useState<string | null>(null);
-  const [remoteSignedIn, setRemoteSignedIn] = useState<boolean | null>(null);
-  const remoteToken = useRef(0);
-  const remoteOffset = useRef(0);
-  const [tags, setTags] = useState<string[]>([]);
-  const [platforms, setPlatforms] = useState<string[]>([]);
-  const [releaseStatuses, setReleaseStatuses] = useState<string[]>([]);
-  const [favoritedOnly, setFavoritedOnly] = useState(false);
-  const [neverVisited, setNeverVisited] = useState(false);
-  const [untagged, setUntagged] = useState(false);
-  const [exclude, setExclude] = useState<string[]>([]);
-  const [authorId, setAuthorId] = useState("");
-  const [authorName, setAuthorName] = useState("");
-  const [sort, setSort] = useState<SortKey>("added");
-  const [sortDesc, setSortDesc] = useState(false);
+  const openIntent = useRef(0);
+  const [tags, setTags] = useState<string[]>(init.tags);
+  const [platforms, setPlatforms] = useState<string[]>(init.platforms);
+  const [releaseStatuses, setReleaseStatuses] = useState<string[]>(init.releaseStatuses);
+  const [favoritedOnly, setFavoritedOnly] = useState(init.favoritedOnly);
+  const [neverVisited, setNeverVisited] = useState(init.neverVisited);
+  const [untagged, setUntagged] = useState(init.untagged);
+  const [exclude, setExclude] = useState<string[]>(init.exclude);
+  const [authorId, setAuthorId] = useState(init.authorId);
+  const [authorName, setAuthorName] = useState(init.authorName);
+  const [sort, setSort] = useState<SortKey>(init.sort);
+  const [sortDesc, setSortDesc] = useState(init.sortDesc);
   const [worlds, setWorlds] = useState<World[]>([]);
   const [tagCounts, setTagCounts] = useState<TagCount[]>([]);
+  /**
+   * The library filter the loaded rows answer. A restore may only prune the
+   * picked selection, or trust a "not found" answer about the open drawer,
+   * against results for its own filter.
+   */
+  const [rowsFor, setRowsFor] = useState("");
   /** The sort key with a leading `-` when inverted; what every query sends. */
   const sortValue = sortDesc ? `-${sort}` : sort;
-  const libraryFilterRef = useRef<SearchArgs>({
-    query: "",
-    tags: [],
-    platforms: [],
-    releaseStatuses: [],
-    favoritedOnly: false,
-    neverVisited: false,
-    untagged: false,
-    exclude: [],
-    authorId: "",
-    authorName: "",
-    sort: "added",
-  });
-  libraryFilterRef.current = {
+  const filter: SearchArgs = {
     query,
     tags,
     platforms,
@@ -168,8 +171,10 @@ export function WorldsView({
   const [selected, setSelected] = useState<World | null>(null);
   const [previewing, setPreviewing] = useState(false);
   const [closing, setClosing] = useState(false);
-  const [drawerKey, setDrawerKey] = useState(0);
   const [drawerPinned, setDrawerPinned] = useState(false);
+  /** Read by the debounced search commit, which outlives the render it started in. */
+  const pinnedRef = useRef(drawerPinned);
+  pinnedRef.current = drawerPinned;
   const selectedRef = useRef<World | null>(null);
   const closingRef = useRef(false);
   selectedRef.current = selected;
@@ -178,14 +183,27 @@ export function WorldsView({
   const [busyWorlds, setBusyWorlds] = useState<Set<string>>(() => new Set());
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [loadedOnce, setLoadedOnce] = useState(false);
+  const [libraryError, setLibraryError] = useState<string | null>(null);
   const [layout, setLayout] = useState<Layout>(readLayout);
   const [cardSize, setCardSize] = useState(readCardSize);
   const [presence, setPresence] = useState<Presence | null>(null);
   const [presenceWorld, setPresenceWorld] = useState<World | null>(null);
   const [presenceThumb, setPresenceThumb] = useState<string | null>(null);
   const [visitTick, setVisitTick] = useState(0);
-  const selection = useWorldSelection(worlds);
+  const { recentVisits, visitedWorlds, visitError, visitsReady, updateMembership } = useVisitedWorlds(
+    active && searchMode === "visited", visitedQuery, revision, visitTick,
+  );
+  const selectedVisit = searchMode === "visited" && selectedId
+    ? recentVisits?.find((row) => row.worldId === selectedId)
+    : undefined;
+  /** The request the library rows answer, so stale results can be recognised. */
+  const filterKey = worldsKey({ ...filter, sort, sortDesc });
+  const rowsReady = rowsFor === filterKey;
+  const [libraryTick, setLibraryTick] = useState(0);
+  const savedFiltersRequest = useRef(0);
+  // A restored selection is only pruned once rows for its own filter arrive;
+  // pruning it against the previous filter's rows would empty it first.
+  const selection = useWorldSelection(worlds, rowsReady);
   const ownUserId = useOwnUserId();
   const [instanceType] = useInstanceType();
   const [bulkBusy, setBulkBusy] = useState(false);
@@ -207,6 +225,301 @@ export function WorldsView({
   const searchRef = useRef<HTMLInputElement>(null);
   const addingRef = useRef(false);
   const busyWorldsRef = useRef<Set<string>>(new Set());
+  /** The drawer element, for the history anchor that belongs to a world step. */
+  const drawerRef = useRef<HTMLElement | null>(null);
+  /** The world the drawer was opened for, so closing can skip the animation. */
+  const drawerWorldId = useRef<string | null>(init.selectedId);
+  const drawerGeneration = useRef(0);
+  const [remoteName, setRemoteName] = useState<string | null>(init.selectedName);
+  const applyRef = useRef<WorldsState>(init);
+  /** A list position waiting for its rows, and a drawer position waiting for its world. */
+  const pendingAnchor = useRef(init.anchor);
+  const pendingDrawerScroll = useRef<number | null>(init.selectedId ? init.drawerScroll : null);
+
+  /**
+   * Build the step for what is on screen right now.
+   *
+   * Read live rather than kept in state: the anchors come from the list and the
+   * drawer at this instant, so a step remembers where it actually was when it
+   * was left. `patch` overlays the change a handler is about to make, which is
+   * how one action records its destination as a single step.
+   */
+  const snapshot = useCallback(
+    (patch: Partial<WorldsState> = {}): WorldsState => ({
+      searchMode,
+      queryDraft,
+      query,
+      remoteQuery,
+      visitedQuery,
+      tags,
+      platforms,
+      releaseStatuses,
+      favoritedOnly,
+      neverVisited,
+      untagged,
+      exclude,
+      authorId,
+      authorName,
+      sort,
+      sortDesc,
+      selectedId,
+      selectedName: selected?.id === selectedId ? selected.name : remoteName,
+      previewId: selectedId === applyRef.current.previewId ? selectedId : null,
+      lastSelectedId,
+      picked: [...selection.selected],
+      pickAnchor: selection.anchorId,
+      anchor: resultsRef.current?.captureAnchor() ?? pendingAnchor.current ?? applyRef.current.anchor,
+      drawerScroll: drawerRef.current?.scrollTop ?? applyRef.current.drawerScroll,
+      ...patch,
+    }),
+    [
+      searchMode,
+      queryDraft,
+      query,
+      remoteQuery,
+      visitedQuery,
+      tags,
+      platforms,
+      releaseStatuses,
+      favoritedOnly,
+      neverVisited,
+      untagged,
+      exclude,
+      authorId,
+      authorName,
+      sort,
+      sortDesc,
+      selectedId,
+      selected?.id,
+      selected?.name,
+      remoteName,
+      lastSelectedId,
+      selection.selected,
+      selection.anchorId,
+    ],
+  );
+  const snapshotRef = useRef(snapshot);
+  snapshotRef.current = snapshot;
+
+  const navRef = useRef(nav);
+  navRef.current = nav;
+
+  // A step can be replaced in place, without changing its entry id.
+  useEffect(() => {
+    openIntent.current++;
+    setRemoteOpeningId(null);
+  }, [active, nav.entryId, token, selectedId, searchMode, queryDraft, remote.generation]);
+
+  function beginOpen() {
+    const owner = ++openIntent.current;
+    const entry = nav.entryId;
+    return () => owner === openIntent.current && navRef.current.section === "worlds" && navRef.current.entryId === entry;
+  }
+
+  /**
+   * Record a deliberate change.
+   *
+   * The destination is the live state with the change applied, so a step is
+   * always exactly what the user is about to see, and a change of several
+   * fields is still one step. A detail remembers the step it was opened from,
+   * so closing it returns to that list rather than to the previous world.
+   *
+   * Deliberately stable: the debounced search commit depends on it, and a new
+   * identity on every render would restart that timer forever.
+   */
+  const go = useCallback((patch: Partial<WorldsState>, options?: { detail?: boolean; merge?: string | null }) => {
+    const live = navRef.current;
+    // Opening a different world starts its panel at the top; otherwise the new
+    // drawer would inherit the scroll position of the one before it.
+    const opensAnother =
+      patch.selectedId !== undefined && patch.selectedId !== null && patch.selectedId !== drawerWorldId.current;
+    const next = snapshotRef.current(opensAnother ? { drawerScroll: 0, ...patch } : patch);
+    // The view records its own step, so the step is already on screen — but the
+    // patch still has to reach local state, since the apply effect only runs for
+    // steps recorded elsewhere.
+    openIntent.current++;
+    if (patch.selectedId === null && drawerWorldId.current && !pinnedRef.current) {
+      closingRef.current = true;
+      setClosing(true);
+    }
+    applyViewStateRef.current(next);
+    live.navigate(
+      { section: "worlds", state: next },
+      { parent: options?.detail ? live.detailParent() : null, merge: options?.merge ?? null },
+    );
+  }, []);
+
+
+  // Back, Forward and a breadcrumb jump capture where this view actually is
+  // before the cursor moves, so the step being left is not left stale.
+  // Registered once: the reader goes through a ref, and `nav` is a fresh object
+  // every render.
+  const registerCapture = nav.registerCapture;
+  useEffect(
+    () => registerCapture("worlds", () => ({ section: "worlds", state: snapshotRef.current() })),
+    [registerCapture],
+  );
+
+  /**
+   * Apply a step.
+   *
+   * The single write path for history state: Back, Forward, a breadcrumb jump
+   * and a link from another section all arrive here. A step this view recorded
+   * itself does not bump the token, so it is applied through `go` instead.
+   */
+  const applyViewState = useCallback(
+    (next: WorldsState) => {
+      applyRef.current = next;
+      setQueryDraft(next.queryDraft);
+      setQuery(next.query);
+      setSearchMode(next.searchMode);
+      setRemoteQuery(next.remoteQuery);
+      setVisitedQuery(next.visitedQuery);
+      setTags(next.tags);
+      setPlatforms(next.platforms);
+      setReleaseStatuses(next.releaseStatuses);
+      setFavoritedOnly(next.favoritedOnly);
+      setNeverVisited(next.neverVisited);
+      setUntagged(next.untagged);
+      setExclude(next.exclude);
+      setAuthorId(next.authorId);
+      setAuthorName(next.authorName);
+      setSort(next.sort);
+      setSortDesc(next.sortDesc);
+      setLastSelectedId(next.lastSelectedId);
+      setRemoteName(next.selectedName);
+      // A restored selection belongs to this step's results; the list prunes it
+      // again once rows for this filter have actually arrived.
+      selection.restore(next.picked, next.pickAnchor);
+      // The list applies its anchor once rows for this step are on screen; a
+      // null anchor leaves the scroll position alone.
+      pendingAnchor.current = next.anchor;
+      pendingDrawerScroll.current = next.selectedId ? next.drawerScroll : null;
+      // The drawer resolves the world by id below, in an effect, because a
+      // restored world may sit outside this step's filters.
+      drawerWorldId.current = next.selectedId;
+      setSelectedId(next.selectedId);
+      if (!next.selectedId) {
+        setPreviewing(false);
+        // A close that is already animating gets to finish; anything else
+        // drops the panel now, because this step has no world open.
+        if (!closingRef.current) {
+          setSelected(null);
+          setClosing(false);
+        }
+      }
+    },
+    [selection.restore],
+  );
+  const applyViewStateRef = useRef(applyViewState);
+  applyViewStateRef.current = applyViewState;
+
+  // Keyed on the token: a step recorded by this view is already applied.
+  useEffect(() => {
+    if (!state) {
+      return;
+    }
+    applyViewStateRef.current(state);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [token]);
+
+  /**
+   * Resolve the open world for a restored step.
+   *
+   * A world can be opened from anywhere — another filter, a photo, another
+   * section — so this fetches by id rather than trusting the current results,
+   * and only swaps the drawer when the answer is for the world it is showing.
+   */
+  useEffect(() => {
+    if (!active || !selectedId || drawerWorldId.current !== selectedId) {
+      return;
+    }
+    const wanted = selectedId;
+    const generation = ++drawerGeneration.current;
+    // A restored step can predate an add or deletion. Use current membership
+    // rather than the preview flag captured when that step was first opened.
+    const found = rowsReady ? worldsRef.current.find((world) => world.id === wanted) : null;
+    const preview = selectedVisit ? !selectedVisit.inLibrary : !found && applyRef.current.previewId === wanted;
+    if (found && !preview) {
+      closingRef.current = false;
+      setClosing(false);
+      setPreviewing(false);
+      setSelected(found);
+      return;
+    }
+    // The library may still be loading, and a world that just opened from this
+    // very list is in the rows. Wait for them rather than fetching twice.
+    if (!rowsReady) {
+      return;
+    }
+    const request = preview ? previewCache.current.get(wanted) : null;
+    if (request) {
+      closingRef.current = false;
+      setClosing(false);
+      setPreviewing(true);
+      setSelected(request);
+      return;
+    }
+    const pending = preview ? worldPreview(wanted) : worldGet(wanted);
+    pending
+      .then((world) => {
+        if (generation !== drawerGeneration.current || drawerWorldId.current !== world.id) {
+          return;
+        }
+        if (preview) previewCache.current.set(world.id, world);
+        closingRef.current = false;
+        setClosing(false);
+        setPreviewing(preview);
+        setSelected(world);
+      })
+      .catch((reason: unknown) => {
+        if (generation !== drawerGeneration.current || drawerWorldId.current !== wanted) {
+          return;
+        }
+        // The step outlives the world: keep its filters and say so, rather than
+        // reopening something stale or silently landing somewhere else.
+        dismissRemovedWorld();
+        setClosing(false);
+        closingRef.current = false;
+        setError(messageOf(reason));
+      });
+    return () => {
+      drawerGeneration.current++;
+    };
+  }, [active, selectedId, worlds, rowsReady, filterKey, selectedVisit?.inLibrary, remote.generation]);
+
+  /** Put a restored list back where it was, once its own rows are on screen. */
+  useEffect(() => {
+    if (!state) {
+      return;
+    }
+    const anchor = pendingAnchor.current;
+    const destination = applyRef.current;
+    if (!anchor || !active || !resultsRef.current || destination.searchMode !== searchMode ||
+        (searchMode === "visited"
+          ? !visitsReady || destination.visitedQuery !== visitedQuery
+          : !rowsReady || worldsKey(destination) !== filterKey)) {
+      return;
+    }
+    pendingAnchor.current = null;
+    resultsRef.current?.restoreAnchor(anchor);
+  }, [state, rowsReady, filterKey, active, worlds, searchMode, visitsReady, visitedQuery, visitedWorlds]);
+
+  /** Put a restored drawer back where it was, once its world is drawn. */
+  useEffect(() => {
+    const target = pendingDrawerScroll.current;
+    if (target == null || !selected || !active) {
+      return;
+    }
+    const handle = window.requestAnimationFrame(() => {
+      if (!restoreScroll(drawerRef.current, { key: "", offset: 0, index: 0, scrollTop: target })) {
+        return;
+      }
+      pendingDrawerScroll.current = null;
+    });
+    return () => window.cancelAnimationFrame(handle);
+  }, [selected, active]);
+
 
   const filtersActive =
     tags.length > 0 ||
@@ -221,92 +534,64 @@ export function WorldsView({
     queryDraft.trim().length > 0;
 
   useEffect(() => {
-    if (searchMode !== "library") {
+    if (!active || searchMode !== "library") {
       return;
     }
-    const handle = window.setTimeout(() => setQuery(queryDraft), 250);
+    const handle = window.setTimeout(() => {
+      if (queryDraft === query) {
+        return;
+      }
+      setQuery(queryDraft);
+      // One step per edit session: the first committed term pushes, and the
+      // rest of the typing continues that same step.
+      go({ ...leaveDetail(), queryDraft, query: queryDraft }, { merge: MERGE_SEARCH });
+    }, 250);
     return () => window.clearTimeout(handle);
-  }, [queryDraft, searchMode]);
+  }, [active, queryDraft, query, searchMode, go]);
+
+  function commitVisitedSearch() {
+    if (queryDraft !== visitedQuery) {
+      go({ ...leaveDetail(), visitedQuery: queryDraft, anchor: TOP_ANCHOR }, { merge: MERGE_SEARCH });
+    }
+  }
 
   useEffect(() => {
-    if (searchMode !== "vrchat") {
-      return;
-    }
-    const handle = window.setTimeout(() => setRemoteQuery(queryDraft.trim()), 400);
+    if (!active || searchMode !== "visited" || queryDraft === visitedQuery) return;
+    const handle = window.setTimeout(commitVisitedSearch, 250);
     return () => window.clearTimeout(handle);
-  }, [queryDraft, searchMode]);
+  }, [active, queryDraft, visitedQuery, searchMode, go]);
 
   useEffect(() => {
     if (!active || searchMode !== "vrchat") {
       return;
     }
-    let cancelled = false;
-    authAccount()
-      .then((account) => {
-        if (!cancelled) {
-          setRemoteSignedIn(account != null);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setRemoteSignedIn(false);
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [active, searchMode]);
+    const handle = window.setTimeout(() => {
+      const next = queryDraft.trim();
+      if (next === remoteQuery) {
+        return;
+      }
+      setRemoteQuery(next);
+      go({ queryDraft, remoteQuery: next }, { merge: MERGE_SEARCH });
+    }, 400);
+    return () => window.clearTimeout(handle);
+  }, [active, queryDraft, remoteQuery, searchMode, go]);
 
-  useEffect(() => {
-    if (searchMode !== "vrchat" || remoteSignedIn !== true) {
-      return;
-    }
-    const token = ++remoteToken.current;
-    remoteOffset.current = 0;
-    setRemoteLoading(remoteQuery.length >= 2);
-    setRemoteError(null);
-    worldsVrchatSearch(remoteQuery, 0)
-      .then((page) => {
-        if (token !== remoteToken.current) {
-          return;
-        }
-        setRemoteHits(page.hits);
-        setRemoteHasMore(page.hasMore);
-        remoteOffset.current = 20;
-      })
-      .catch((reason: unknown) => {
-        if (token !== remoteToken.current) {
-          return;
-        }
-        setRemoteHits([]);
-        setRemoteHasMore(false);
-        setRemoteError(messageOf(reason));
-      })
-      .finally(() => {
-        if (token === remoteToken.current) {
-          setRemoteLoading(false);
-        }
-      });
-  }, [searchMode, remoteQuery, remoteSignedIn]);
 
   useEffect(() => {
     let cancelled = false;
-    const filter = { query, tags, platforms, releaseStatuses, favoritedOnly, neverVisited, untagged, exclude, authorId, authorName, sort: sortValue };
+    const key = filterKey;
+    setLibraryError(null);
     worldsSearch(filter)
       .then((rows) => {
         if (!cancelled) {
+          setRowsFor(key);
           setWorlds(rows);
-          setError(null);
         }
       })
       .catch((reason: unknown) => {
         if (!cancelled) {
-          setError(messageOf(reason));
-        }
-      })
-      .finally(() => {
-        if (!cancelled) {
-          setLoadedOnce(true);
+          setRowsFor("");
+          setLibraryError(messageOf(reason));
         }
       });
     tagsSummary(filter)
@@ -323,7 +608,8 @@ export function WorldsView({
     return () => {
       cancelled = true;
     };
-  }, [query, tags, platforms, releaseStatuses, favoritedOnly, neverVisited, untagged, exclude, authorId, authorName, sortValue, revision, visitTick]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [filterKey, revision, visitTick, libraryTick]);
 
   useEffect(() => {
     if (revision === 0) {
@@ -370,6 +656,7 @@ export function WorldsView({
     // yet, so refresh both the rows and the tag counts.
     void listen("world-added", () => {
       if (!cancelled) {
+        remote.invalidate();
         setVisitTick((value) => value + 1);
         void refreshMeta();
       }
@@ -379,7 +666,8 @@ export function WorldsView({
       } else {
         unlistenAdded = stop;
       }
-    });    return () => {
+    });
+    return () => {
       cancelled = true;
       unlistenPresence?.();
       unlistenVisit?.();
@@ -471,8 +759,8 @@ export function WorldsView({
     setCardPaletteId(null);
   }
 
-  const cardPaletteWorld = cardPaletteId ? worlds.find((world) => world.id === cardPaletteId) ?? null : null;
-  const cardMenuWorld = cardMenu ? worlds.find((world) => world.id === cardMenu.id) ?? null : null;
+  const cardPaletteWorld = rowsReady && cardPaletteId ? worlds.find((world) => world.id === cardPaletteId) ?? null : null;
+  const cardMenuWorld = rowsReady && cardMenu ? worlds.find((world) => world.id === cardMenu.id) ?? null : null;
 
   async function copyWorld(world: World, kind: CopyKind) {
     const text = kind === "id" ? world.id : kind === "link" ? worldPageUrl(world.id) : world.name || world.id;
@@ -501,18 +789,19 @@ export function WorldsView({
     if (!presence?.inLibrary) {
       return;
     }
-    worldGet(presence.worldId).then(
-      (world) => {
-        closingRef.current = false;
-        setClosing(false);
-        setDrawerKey((key) => key + 1);
-        setPreviewing(false);
-        setSelected(world);
-        setSelectedId(world.id);
-        scrollWorldIntoView(world.id);
+    // The drawer resolves the world by id, so a presence world outside the
+    // current filter still opens — and the step remembers which list it was
+    // opened over.
+    go(
+      {
+        selectedId: presence.worldId,
+        selectedName: presence.worldName || null,
+        previewId: null,
+        lastSelectedId: presence.worldId,
       },
-      (reason: unknown) => setNotice(messageOf(reason)),
+      { detail: true },
     );
+    scrollWorldIntoView(presence.worldId);
   }
 
   function addPresence() {
@@ -522,21 +811,13 @@ export function WorldsView({
     addingRef.current = true;
     setAdding(true);
     const current = presence;
+    const stillCurrent = beginOpen();
     worldAdd(current.worldId)
       .then((outcome) => {
-        setPresence({
-          ...current,
-          inLibrary: true,
-          worldName: outcome.world.name || current.worldName,
-        });
-        setPresenceWorld(outcome.world);
-        setVisitTick((value) => value + 1);
-        closingRef.current = false;
-        setClosing(false);
-        setDrawerKey((key) => key + 1);
-        setPreviewing(false);
-        setSelected(outcome.world);
-        setSelectedId(outcome.world.id);
+        setPresence((live) => live?.worldId === current.worldId
+          ? { ...live, inLibrary: true, worldName: outcome.world.name || live.worldName } : live);
+        membershipChanged([outcome.world.id], true);
+        if (stillCurrent()) openResult(outcome.world.id, outcome.world.name, true);
         void refreshMeta();
         if (!outcome.ok && outcome.message) {
           setNotice(outcome.message);
@@ -550,23 +831,8 @@ export function WorldsView({
   }
 
   useEffect(() => {
-    // Tag counts come from the search effect. This only loads saved filters,
-    // so startup does not run the tag summary twice.
-    let cancelled = false;
-    savedFiltersList()
-      .then((filters) => {
-        if (!cancelled) {
-          setSavedFilters(filters);
-        }
-      })
-      .catch((reason: unknown) => {
-        if (!cancelled) {
-          setError(messageOf(reason));
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
+    void refreshMeta();
+    return () => { savedFiltersRequest.current++; };
   }, []);
 
   useEffect(() => {
@@ -574,58 +840,6 @@ export function WorldsView({
       setLastSelectedId(selectedId);
     }
   }, [selectedId]);
-
-  useEffect(() => {
-    if (selectedId) {
-      const found = worlds.find((world) => world.id === selectedId);
-      if (!found) {
-        return;
-      }
-      if (closingRef.current || !selectedRef.current) {
-        setDrawerKey((key) => key + 1);
-      }
-      closingRef.current = false;
-      setClosing(false);
-      setPreviewing(false);
-      setSelected(found);
-      return;
-    }
-    if (!selectedRef.current) {
-      return;
-    }
-    closingRef.current = true;
-    setClosing(true);
-  }, [worlds, selectedId]);
-
-  useEffect(() => {
-    if (!focusId) {
-      return;
-    }
-    let cancelled = false;
-    worldGet(focusId).then(
-      (world) => {
-        if (cancelled) {
-          return;
-        }
-        closingRef.current = false;
-        setClosing(false);
-        setDrawerKey((key) => key + 1);
-        setPreviewing(false);
-        setSelected(world);
-        setSelectedId(world.id);
-        onFocusHandled();
-        scrollWorldIntoView(world.id);
-      },
-      () => {
-        if (!cancelled) {
-          onFocusHandled();
-        }
-      },
-    );
-    return () => {
-      cancelled = true;
-    };
-  }, [focusId, onFocusHandled]);
 
   useEffect(() => {
     const id = pendingScrollId.current;
@@ -656,9 +870,7 @@ export function WorldsView({
   }, [closing]);
 
   useEffect(() => {
-    // A live selection needs these listeners even with no drawer open, so this
-    // effect cannot bail on `selectedId` alone.
-    if (!active && !selection.active) {
+    if (!active) {
       return;
     }
     function onKey(event: KeyboardEvent) {
@@ -674,7 +886,7 @@ export function WorldsView({
         selection.clear();
         return;
       }
-      setSelectedId(null);
+      closeDrawer();
     }
     function onPointer(event: PointerEvent) {
       const target = event.target;
@@ -685,11 +897,17 @@ export function WorldsView({
       // button in either clears the selection on pointerdown, before that click runs.
       // `.tag-palette-menu` is portalled to the body, so it is no longer inside
       // the `.card` / `.row` that opened it. `.world-ctx` is the right-click menu.
-      if (target.closest(".rail, .drawer, .card, .row, .remote-list, .presence-card, .selection-bar, .tag-palette-menu, .world-ctx")) {
+      // `.nav-bar` is history chrome: pressing Back must capture this step before
+      // it closes the drawer, or the step would be left without its open world.
+      if (
+        target.closest(
+          ".rail, .drawer, .card, .row, .remote-list, .presence-card, .selection-bar, .tag-palette-menu, .world-ctx, .nav-bar",
+        )
+      ) {
         return;
       }
       selection.clear();
-      setSelectedId(null);
+      closeDrawer();
     }
     window.addEventListener("keydown", onKey);
     window.addEventListener("pointerdown", onPointer);
@@ -697,6 +915,8 @@ export function WorldsView({
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("pointerdown", onPointer);
     };
+    // `closeDrawer` is stable enough for this handler: it reads the live step.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active, selectedId, selection]);
 
   const countLabel = useMemo(() => {
@@ -704,7 +924,18 @@ export function WorldsView({
     return `${worlds.length} ${noun}`;
   }, [worlds.length]);
 
+  function openResult(id: string, name: string, inLibrary: boolean) {
+    go({ selectedId: id, selectedName: name || id, previewId: inLibrary ? null : id, lastSelectedId: id }, { detail: true });
+  }
+
   function selectWorld(id: string, event?: MouseEvent) {
+    if (searchMode === "visited") {
+      const visit = visitedWorlds.find((row) => row.worldId === id);
+      if (!visit) return;
+      if (selectedId === id) return closeDrawer();
+      openResult(id, visit.worldName, visit.inLibrary);
+      return;
+    }
     if (event && (event.ctrlKey || event.metaKey)) {
       selection.toggle(id);
       return;
@@ -719,12 +950,57 @@ export function WorldsView({
       selection.toggle(id);
       return;
     }
-    setSelectedId((current) => (current === id ? null : id));
+    // Clicking the open world closes it; anything else opens that world on top
+    // of this list, so Back returns to the list you were reading.
+    if (selectedId === id) {
+      closeDrawer();
+      return;
+    }
+    const world = worlds.find((row) => row.id === id);
+    go(
+      {
+        selectedId: id,
+        selectedName: world?.name ?? id,
+        previewId: null,
+        lastSelectedId: id,
+      },
+      { detail: true },
+    );
+  }
+
+  /** Close the drawer, returning to the list step it was opened from. */
+  function closeDrawer() {
+    if (!selectedId) {
+      return;
+    }
+    setPreviewing(false);
+    drawerWorldId.current = null;
+    closingRef.current = true;
+    setClosing(true);
+    // Dismiss in place, without replaying the parent list's saved position.
+    setSelectedId(null);
+    nav.closeDetail({
+      section: "worlds",
+      state: snapshotRef.current({ selectedId: null, selectedName: null, previewId: null }),
+    });
+  }
+
+  /**
+   * The fields that switch to library search.
+   *
+   * Returned as a patch rather than written directly, so a filter action records
+   * the source switch in the same step as the filter it applies. `snapshot`
+   * reads the render's state, which has not changed yet at click time.
+   */
+  function libraryPatch(): Partial<WorldsState> {
+    if (searchMode === "visited") return { searchMode: "library", queryDraft: query, anchor: TOP_ANCHOR, ...leaveDetail() };
+    return searchMode === "library" ? {} : { searchMode: "library" as const, query: queryDraft };
   }
 
   function showLibrary() {
-    setSearchMode("library");
-    setQuery(queryDraft);
+    if (searchMode !== "library") {
+      go(libraryPatch());
+    }
   }
 
   function filterAuthor(world: World) {
@@ -734,14 +1010,25 @@ export function WorldsView({
       return;
     }
     if ((id && id === authorId) || (!id && name === authorName)) {
-      setAuthorId("");
-      setAuthorName("");
+      go({ ...libraryPatch(), ...leaveDetail(), authorId: "", authorName: "", anchor: TOP_ANCHOR });
       return;
     }
-    setAuthorId(id);
-    setAuthorName(name || id);
+    go({ ...libraryPatch(), ...leaveDetail(), authorId: id, authorName: name || id, anchor: TOP_ANCHOR });
   }
 
+  /**
+   * Step to an adjacent world.
+   *
+   * With a world open this is the same step, a different world: stepping is
+   * browsing within a detail, not opening another one, so it rewrites the
+   * current entry rather than pushing. That keeps the crumb naming the world
+   * actually on screen and leaves the step's parent — the list it was opened
+   * from — intact.
+   *
+   * From a closed list the first press opens a detail instead, exactly as a
+   * click would: otherwise it would replace the list step and leave Back and
+   * Escape with nowhere to return to.
+   */
   function moveSelection(delta: number) {
     if (worlds.length === 0 || delta === 0) {
       return;
@@ -759,10 +1046,31 @@ export function WorldsView({
     }
     resultsRef.current?.scrollToWorld(nextIndex);
     setSelectedId(next.id);
+    closingRef.current = false;
+    setClosing(false);
+    drawerWorldId.current = next.id;
+    if (!selectedId) {
+      go(
+        { selectedId: next.id, selectedName: next.name, previewId: null, drawerScroll: 0 },
+        { detail: true },
+      );
+      return;
+    }
+    // `opened` is the world on screen now, so the new name has to be passed
+    // rather than read from it.
+    nav.update({
+      section: "worlds",
+      state: snapshotRef.current({
+        selectedId: next.id,
+        selectedName: next.name,
+        previewId: null,
+        drawerScroll: 0,
+      }),
+    });
   }
 
   function openInGame(id: string) {
-    void openExternal(instanceLaunchUrl(id, ownUserId, instanceType));
+    if (isCanonicalWorldId(id)) void openExternal(instanceLaunchUrl(id, ownUserId, instanceType));
   }
 
   function chooseLayout(next: Layout) {
@@ -792,34 +1100,52 @@ export function WorldsView({
    * which for release chips is the capitalised label. The three states are
    * mutually exclusive, so a chip is never both included and excluded.
    */
-  function cycleList(
+  function toggleChip(
     excludeId: string,
     includeValue: string,
     list: string[],
-    setList: (next: string[]) => void,
+    field: "platforms" | "releaseStatuses",
   ) {
+    let nextList = list;
+    let nextExclude = exclude;
     if (exclude.includes(excludeId)) {
-      setExclude(exclude.filter((item) => item !== excludeId));
+      nextExclude = exclude.filter((item) => item !== excludeId);
     } else if (list.includes(includeValue)) {
-      setList(list.filter((item) => item !== includeValue));
-      setExclude([...exclude, excludeId]);
+      nextList = list.filter((item) => item !== includeValue);
+      nextExclude = [...exclude, excludeId];
     } else {
-      setList([...list, includeValue]);
-      setExclude(exclude.filter((item) => item !== excludeId));
+      nextList = [...list, includeValue];
+      nextExclude = exclude.filter((item) => item !== excludeId);
     }
+    go({ ...libraryPatch(), ...leaveDetail(), [field]: nextList, exclude: nextExclude, anchor: TOP_ANCHOR } as Partial<WorldsState>);
+  }
+
+  function togglePlatform(id: string) {
+    toggleChip(id, id, platforms, "platforms");
+  }
+
+  function toggleRelease(status: string) {
+    toggleChip(status.toLowerCase(), status, releaseStatuses, "releaseStatuses");
   }
 
   /** The same cycle for a chip backed by a boolean flag. */
-  function cycleFlag(id: string, value: boolean, setValue: (next: boolean) => void) {
+  function toggleFlag(
+    id: string,
+    value: boolean,
+    field: "favoritedOnly" | "neverVisited" | "untagged",
+  ) {
+    let next = value;
+    let nextExclude = exclude;
     if (exclude.includes(id)) {
-      setExclude(exclude.filter((item) => item !== id));
+      nextExclude = exclude.filter((item) => item !== id);
     } else if (value) {
-      setValue(false);
-      setExclude([...exclude, id]);
+      next = false;
+      nextExclude = [...exclude, id];
     } else {
-      setValue(true);
-      setExclude(exclude.filter((item) => item !== id));
+      next = true;
+      nextExclude = exclude.filter((item) => item !== id);
     }
+    go({ ...libraryPatch(), ...leaveDetail(), [field]: next, exclude: nextExclude, anchor: TOP_ANCHOR } as Partial<WorldsState>);
   }
 
   /** `chip not` / `chip on` / `chip`, plus whether the chip is inverted. */
@@ -832,62 +1158,107 @@ export function WorldsView({
     };
   }
 
-  function filterTag(tag: string, extend: boolean) {
-    showLibrary();
-    setTags((current) => {
-      if (!tag) {
-        return [];
-      }
-      const same = (item: string) => item.toLowerCase() === tag.toLowerCase();
-      if (extend) {
-        return current.some(same) ? current.filter((item) => !same(item)) : [...current, tag];
-      }
-      if (current.length === 1 && same(current[0])) {
-        return [];
-      }
-      return [tag];
-    });
+  /**
+   * Leave the open world when the list changes underneath it.
+   *
+   * A filter or a new search produces a different list, so the drawer must not
+   * travel with the step: recording it still open would put the same world on
+   * the trail twice and hide the filter that was just applied.
+   *
+   * A pinned drawer is different — it is docked beside the list precisely so the
+   * list can be re-filtered while reading a world — so it stays.
+   */
+  function leaveDetail(): Partial<WorldsState> {
+    if (!selectedId || pinnedRef.current) {
+      return {};
+    }
+    return { selectedId: null, selectedName: null, previewId: null };
   }
+
+  function filterTag(tag: string, extend: boolean) {
+    const same = (item: string) => item.toLowerCase() === tag.toLowerCase();
+    let next: string[];
+    if (!tag) {
+      next = [];
+    } else if (extend) {
+      next = tags.some(same) ? tags.filter((item) => !same(item)) : [...tags, tag];
+    } else if (tags.length === 1 && same(tags[0])) {
+      next = [];
+    } else {
+      next = [tag];
+    }
+    go({ ...libraryPatch(), ...leaveDetail(), tags: next, anchor: TOP_ANCHOR });
+  }
+
   function applyFilter(filter: SavedFilter) {
-    showLibrary();
     const next = parseSort(filter.sort);
-    setQueryDraft(filter.query);
-    setQuery(filter.query);
-    setTags(filter.tags);
-    setPlatforms(filter.platforms);
-    setReleaseStatuses(filter.releaseStatuses);
-    setFavoritedOnly(filter.favoritedOnly);
-    setNeverVisited(filter.neverVisited);
-    setUntagged(filter.untagged);
-    setExclude(filter.exclude ?? []);
-    setAuthorId(filter.authorId);
-    setAuthorName(filter.authorName);
-    setSort(next.key);
-    setSortDesc(next.desc);
+    go({
+      searchMode: "library",
+      queryDraft: filter.query,
+      query: filter.query,
+      remoteQuery,
+      ...leaveDetail(),
+      tags: filter.tags,
+      platforms: filter.platforms,
+      releaseStatuses: filter.releaseStatuses,
+      favoritedOnly: filter.favoritedOnly,
+      neverVisited: filter.neverVisited,
+      untagged: filter.untagged,
+      exclude: filter.exclude ?? [],
+      authorId: filter.authorId,
+      authorName: filter.authorName,
+      sort: next.key,
+      sortDesc: next.desc,
+      anchor: TOP_ANCHOR,
+    });
   }
 
   function clearFilters() {
-    setQueryDraft("");
-    setQuery("");
-    setTags([]);
-    setPlatforms([]);
-    setReleaseStatuses([]);
-    setFavoritedOnly(false);
-    setNeverVisited(false);
-    setUntagged(false);
-    setExclude([]);
-    setAuthorId("");
-    setAuthorName("");
-    setSortDesc(false);
+    go({
+      queryDraft: "",
+      query: "",
+      ...leaveDetail(),
+      tags: [],
+      platforms: [],
+      releaseStatuses: [],
+      favoritedOnly: false,
+      neverVisited: false,
+      untagged: false,
+      exclude: [],
+      authorId: "",
+      authorName: "",
+      sortDesc: false,
+      anchor: TOP_ANCHOR,
+    });
+  }
+
+  /** Leaving the search box commits what was typed and closes the edit group. */
+  function commitSearch() {
+    if (searchMode === "visited") {
+      commitVisitedSearch();
+    } else if (searchMode === "vrchat") {
+      const next = queryDraft.trim();
+      if (next !== remoteQuery) {
+        setRemoteQuery(next);
+        go({ ...leaveDetail(), queryDraft, remoteQuery: next }, { merge: MERGE_SEARCH });
+      }
+    } else if (queryDraft !== query) {
+      setQuery(queryDraft);
+      // A new search is a new list, so the open world closes with it: the crumb
+      // should describe the search, not keep naming the world it was opened on.
+      go({ ...leaveDetail(), queryDraft, query: queryDraft }, { merge: MERGE_SEARCH });
+    }
+    // Enter or leaving ends the edit: the next search starts its own step.
+    nav.endGroup();
   }
 
   async function refreshMeta() {
+    const owner = ++savedFiltersRequest.current;
     try {
-      const [counts, filters] = await Promise.all([tagsSummary(libraryFilterRef.current), savedFiltersList()]);
-      setTagCounts(counts);
-      setSavedFilters(filters);
+      const filters = await savedFiltersList();
+      if (owner === savedFiltersRequest.current) setSavedFilters(filters);
     } catch (reason) {
-      setError(messageOf(reason));
+      if (owner === savedFiltersRequest.current) setError(messageOf(reason));
     }
   }
 
@@ -931,11 +1302,11 @@ export function WorldsView({
 
   async function renameTag(from: string, to: string) {
     setError(null);
-    const nextTags = renamedFilterTags(from, to, tags);
     try {
       const changed = await tagsRename(from, to);
-      setTags(nextTags);
-      await reloadLibrary(nextTags);
+      setTags((current) => renamedFilterTags(from, to, current));
+      setLibraryTick((value) => value + 1);
+      await refreshMeta();
       setNotice(`Renamed ${changed} ${changed === 1 ? "world" : "worlds"}`);
     } catch (reason) {
       setError(messageOf(reason));
@@ -945,58 +1316,31 @@ export function WorldsView({
   async function deleteTag(name: string) {
     setError(null);
     const gone = name.toLowerCase();
-    const nextTags = tags.filter((tag) => {
-      const value = tag.toLowerCase();
-      return value !== gone && !value.startsWith(`${gone}/`);
-    });
     try {
       const changed = await tagsDelete(name);
-      setTags(nextTags);
-      await reloadLibrary(nextTags);
+      setTags((current) => current.filter((tag) => {
+        const value = tag.toLowerCase();
+        return value !== gone && !value.startsWith(`${gone}/`);
+      }));
+      setLibraryTick((value) => value + 1);
+      await refreshMeta();
       setNotice(`Removed ${name} from ${changed} ${changed === 1 ? "world" : "worlds"}`);
     } catch (reason) {
       setError(messageOf(reason));
     }
   }
 
-  /** Re-run the current search and refresh the tag catalogue and open drawer. */
-  async function reloadLibrary(activeTags: string[] = tags) {
-    const rows = await worldsSearch({
-      query,
-      tags: activeTags,
-      platforms,
-      releaseStatuses,
-      favoritedOnly,
-      neverVisited,
-      untagged,
-      exclude,
-      authorId,
-      authorName,
-      sort: sortValue,
-    });
-    setWorlds(rows);
-    await refreshMeta();
-    if (selectedId) {
-      try {
-        const world = await worldGet(selectedId);
-        setSelected(world);
-        setWorlds((current) => current.map((item) => (item.id === world.id ? world : item)));
-      } catch {
-        // The drawer already shows what it had; a missing world is not worth an error here.
-      }
-    }
-  }
 
   function updateWorld(world: World) {
     setWorlds((current) => current.map((item) => (item.id === world.id ? world : item)));
     setPresenceWorld((current) => (current?.id === world.id ? world : current));
   }
 
-  function replaceWorld(world: World) {
+  function publishEdit(world: World) {
     updateWorld(world);
-    setPreviewing(false);
-    setSelectedId(world.id);
-    setSelected(world);
+    // A completed write updates data, not navigation. The user may have
+    // already dismissed this drawer or moved to another detail.
+    if (drawerWorldId.current === world.id) setSelected(world);
   }
 
   function claimWorld(id: string) {
@@ -1013,6 +1357,17 @@ export function WorldsView({
     setBusyWorlds(new Set(busyWorldsRef.current));
   }
 
+  function membershipChanged(ids: string[], inLibrary: boolean) {
+    const changed = new Set(ids);
+    remote.membershipChanged(changed, inLibrary);
+    if (drawerWorldId.current && changed.has(drawerWorldId.current)) drawerGeneration.current++;
+    updateMembership(changed, inLibrary);
+
+    // The active filters may have changed while the mutation was in flight.
+    // Reload through the cancellable Library and Visited effects.
+    setVisitTick((value) => value + 1);
+  }
+
   async function addWorld() {
     const value = input.trim();
     if (!value || addingRef.current) {
@@ -1022,40 +1377,23 @@ export function WorldsView({
     setAdding(true);
     setNotice(null);
     setError(null);
+    const stillCurrent = beginOpen();
     try {
       const outcome = await worldAdd(value);
-      setPreviewing(false);
-      setSelectedId(outcome.world.id);
-      setSelected(outcome.world);
-      if (presence?.worldId === outcome.world.id) {
-        setPresence({
-          ...presence,
-          inLibrary: true,
-          worldName: outcome.world.name || presence.worldName,
-        });
-        setPresenceWorld(outcome.world);
+      membershipChanged([outcome.world.id], true);
+      if (stillCurrent()) {
+        openResult(outcome.world.id, outcome.world.name, true);
+        setPreviewing(false);
+        setSelected(outcome.world);
       }
+      setPresence((live) => live?.worldId === outcome.world.id
+        ? { ...live, inLibrary: true, worldName: outcome.world.name || live.worldName } : live);
       if (outcome.ok) {
         setNotice(`Added ${outcome.world.name || outcome.world.id}`);
-        setInput("");
+        setInput((draft) => draft.trim() === value ? "" : draft);
       } else {
         setError(outcome.message);
       }
-      const rows = await worldsSearch({
-        query,
-        tags,
-        platforms,
-        releaseStatuses,
-        favoritedOnly,
-        neverVisited,
-        untagged,
-        exclude,
-        authorId,
-        authorName,
-        sort: sortValue,
-      });
-      setWorlds(rows);
-      await refreshMeta();
     } catch (reason) {
       setError(messageOf(reason));
     } finally {
@@ -1064,46 +1402,32 @@ export function WorldsView({
     }
   }
 
-  async function addRemote(hit: VrchatWorldHit) {
+  async function addById(id: string) {
     if (addingRef.current) {
       return;
     }
     addingRef.current = true;
-    setRemoteAddingId(hit.id);
+    setAddingWorldId(id);
     setNotice(null);
     setError(null);
     try {
-      const outcome = await worldAdd(hit.id);
+      const outcome = await worldAdd(id);
       if (outcome.ok) {
         setNotice(`Added ${outcome.world.name || outcome.world.id}`);
-        setRemoteHits((current) =>
-          current.map((item) =>
-            item.id === outcome.world.id
-              ? {
-                  ...item,
-                  inLibrary: true,
-                  name: outcome.world.name || item.name,
-                }
-              : item,
-          ),
-        );
+        membershipChanged([outcome.world.id], true);
         setSelected((current) => (current?.id === outcome.world.id ? outcome.world : current));
-        setPreviewing((open) => (open && hit.id === outcome.world.id ? false : open));
-        const rows = await worldsSearch({
-          query,
-          tags,
-          platforms,
-          releaseStatuses,
-          favoritedOnly,
-          neverVisited,
-          untagged,
-          exclude,
-          authorId,
-          authorName,
-          sort: sortValue,
-        });
-        setWorlds(rows);
-        await refreshMeta();
+
+        if (drawerWorldId.current === outcome.world.id) setPreviewing(false);
+
+        // The step still holds the world it opened; it is in the library now,
+        // so a later Back must not ask VRChat to preview it again.
+        if (drawerWorldId.current === outcome.world.id && applyRef.current.previewId === outcome.world.id) {
+          const next = snapshotRef.current({ previewId: null, selectedName: outcome.world.name || null });
+          applyRef.current = next;
+          if (navRef.current.current?.section === "worlds") {
+            navRef.current.update({ section: "worlds", state: next });
+          }
+        }
       } else {
         setError(outcome.message);
       }
@@ -1111,52 +1435,30 @@ export function WorldsView({
       setError(messageOf(reason));
     } finally {
       addingRef.current = false;
-      setRemoteAddingId(null);
-    }
-  }
-
-  async function loadMoreRemote() {
-    if (remoteLoading || !remoteHasMore) {
-      return;
-    }
-    const token = remoteToken.current;
-    const offset = remoteOffset.current;
-    setRemoteLoading(true);
-    setRemoteError(null);
-    try {
-      const page = await worldsVrchatSearch(remoteQuery, offset);
-      if (token !== remoteToken.current) {
-        return;
-      }
-      setRemoteHits((current) => [...current, ...page.hits]);
-      setRemoteHasMore(page.hasMore);
-      remoteOffset.current = offset + 20;
-    } catch (reason) {
-      if (token === remoteToken.current) {
-        setRemoteError(messageOf(reason));
-      }
-    } finally {
-      if (token === remoteToken.current) {
-        setRemoteLoading(false);
-      }
+      setAddingWorldId(null);
     }
   }
 
   async function openRemote(hit: VrchatWorldHit) {
+    const stillCurrent = beginOpen();
     setRemoteOpeningId(hit.id);
     setError(null);
     try {
-      const world = hit.inLibrary ? await worldGet(hit.id) : await worldPreview(hit.id);
-      closingRef.current = false;
-      setClosing(false);
-      setDrawerKey((key) => key + 1);
-      setPreviewing(!hit.inLibrary);
-      setSelectedId(world.id);
-      setSelected(world);
+      const world = hit.inLibrary
+        ? await worldGet(hit.id)
+        : previewCache.current.get(hit.id) ?? (await worldPreview(hit.id));
+      if (!stillCurrent()) return;
+      if (!hit.inLibrary) {
+        previewCache.current.set(world.id, world);
+      }
+      setRemoteName(world.name || world.id);
+      // A remote hit is not in the library rows, so the preview flag is what
+      // tells the drawer (and a later restore) to resolve it by preview.
+      openResult(world.id, world.name, hit.inLibrary);
     } catch (reason) {
-      setError(messageOf(reason));
+      if (stillCurrent()) setError(messageOf(reason));
     } finally {
-      setRemoteOpeningId(null);
+      if (stillCurrent()) setRemoteOpeningId(null);
     }
   }
 
@@ -1166,7 +1468,9 @@ export function WorldsView({
     }
     try {
       const outcome = await worldRefresh(id);
-      replaceWorld(outcome.world);
+      setVisitTick((value) => value + 1);
+      updateWorld(outcome.world);
+      if (drawerWorldId.current === id) setSelected(outcome.world);
       setNotice(outcome.ok ? null : outcome.message);
       await refreshMeta();
     } catch (reason) {
@@ -1181,7 +1485,10 @@ export function WorldsView({
       return;
     }
     try {
-      replaceWorld(await worldSetFavorite(id, favorited));
+      publishEdit(await worldSetFavorite(id, favorited));
+      if (applyRef.current.favoritedOnly || applyRef.current.exclude.includes("favorited")) {
+        setLibraryTick((value) => value + 1);
+      }
     } catch (reason) {
       setError(messageOf(reason));
     } finally {
@@ -1189,20 +1496,13 @@ export function WorldsView({
     }
   }
 
-  async function saveTags(id: string, next: string[], revealDrawer = true) {
+  async function saveTags(id: string, next: string[]) {
     if (!claimWorld(id)) {
       return;
     }
     try {
-      const world = await worldSetTags(id, next);
-      // The card picker edits tags in place; opening the drawer for it would be
-      // a surprise, so only the drawer path reveals the selection.
-      if (revealDrawer) {
-        replaceWorld(world);
-      } else {
-        updateWorld(world);
-      }
-      await refreshMeta();
+      publishEdit(await worldSetTags(id, next));
+      setLibraryTick((value) => value + 1);
     } catch (reason) {
       setError(messageOf(reason));
     } finally {
@@ -1215,7 +1515,7 @@ export function WorldsView({
       return;
     }
     try {
-      replaceWorld(await worldSetNote(id, next));
+      publishEdit(await worldSetNote(id, next));
     } catch (reason) {
       setError(messageOf(reason));
     } finally {
@@ -1249,17 +1549,14 @@ export function WorldsView({
   }, [worlds, selection.selected]);
 
   async function bulkSetTags(add: string[], remove: string[]) {
-    if (selection.selected.size === 0 || bulkBusy) {
+    if (!rowsReady || selection.selected.size === 0 || bulkBusy) {
       return;
     }
     setBulkBusy(true);
     setError(null);
     try {
       await worldsSetTags([...selection.selected], add, remove);
-      setWorlds(
-        await worldsSearch({ query, tags, platforms, releaseStatuses, favoritedOnly, neverVisited, untagged, exclude, authorId, authorName, sort: sortValue }),
-      );
-      await refreshMeta();
+      setLibraryTick((value) => value + 1);
     } catch (reason) {
       setError(messageOf(reason));
     } finally {
@@ -1268,7 +1565,7 @@ export function WorldsView({
   }
 
   async function bulkRefresh() {
-    if (selection.selected.size === 0 || bulkBusy) {
+    if (!rowsReady || selection.selected.size === 0 || bulkBusy) {
       return;
     }
     setBulkBusy(true);
@@ -1292,10 +1589,7 @@ export function WorldsView({
           `Refreshed ${report.refreshed}, ${report.failed.length} failed: ${names}${report.failed.length > 3 ? ", …" : ""}`,
         );
       }
-      setWorlds(
-        await worldsSearch({ query, tags, platforms, releaseStatuses, favoritedOnly, neverVisited, untagged, exclude, authorId, authorName, sort: sortValue }),
-      );
-      await refreshMeta();
+      setVisitTick((value) => value + 1);
     } catch (reason) {
       setError(messageOf(reason));
     } finally {
@@ -1316,25 +1610,36 @@ export function WorldsView({
   }
 
   async function bulkRemove() {
-    if (selection.selected.size === 0 || bulkBusy) {
+    if (!rowsReady || selection.selected.size === 0 || bulkBusy) {
       return;
     }
     setBulkBusy(true);
     setError(null);
     try {
-      const removed = await worldsDelete([...selection.selected]);
+      const ids = [...selection.selected];
+      const removed = await worldsDelete(ids);
+      membershipChanged(ids, false);
       selection.clear();
-      setSelectedId(null);
+      if (drawerWorldId.current && ids.includes(drawerWorldId.current)) dismissRemovedWorld();
       setNotice(`Removed ${removed} ${removed === 1 ? "world" : "worlds"}`);
-      setWorlds(
-        await worldsSearch({ query, tags, platforms, releaseStatuses, favoritedOnly, neverVisited, untagged, exclude, authorId, authorName, sort: sortValue }),
-      );
-      await refreshMeta();
     } catch (reason) {
       setError(messageOf(reason));
     } finally {
       setBulkBusy(false);
     }
+  }
+
+  function dismissRemovedWorld() {
+    const live = navRef.current;
+    if (live.current?.section === "worlds" && live.current.state.selectedId === drawerWorldId.current) {
+      const next = snapshotRef.current({ selectedId: null, previewId: null, selectedName: null, drawerScroll: 0 });
+      applyRef.current = next;
+      live.update({ section: "worlds", state: next });
+    }
+    drawerWorldId.current = null;
+    setSelectedId(null);
+    setSelected(null);
+    setPreviewing(false);
   }
 
   async function removeWorld(id: string) {
@@ -1343,15 +1648,13 @@ export function WorldsView({
     }
     try {
       await worldDelete(id);
+      membershipChanged([id], false);
       setWorlds((current) => current.filter((world) => world.id !== id));
       if (presence?.worldId === id) {
         setPresence({ ...presence, inLibrary: false });
         setPresenceWorld(null);
       }
-      if (selectedId === id) {
-        setSelectedId(null);
-      }
-      await refreshMeta();
+      if (drawerWorldId.current === id) dismissRemovedWorld();
     } catch (reason) {
       setError(messageOf(reason));
     } finally {
@@ -1380,7 +1683,7 @@ export function WorldsView({
         searchRef.current?.select();
         return;
       }
-      if (searchMode === "vrchat") {
+      if (searchMode !== "library" || !rowsReady) {
         return;
       }
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a") {
@@ -1413,7 +1716,7 @@ export function WorldsView({
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [active, layout, selectedId, worlds, selection, searchMode]);
+  }, [active, layout, selectedId, worlds, selection, searchMode, rowsReady]);
 
   return (
     <div className={drawerPinned && selected ? "workspace pinned" : "workspace"}>
@@ -1460,10 +1763,7 @@ export function WorldsView({
                     aria-pressed={state.pressed}
                     aria-label={state.excluded ? `${platform.label} (excluded)` : undefined}
                     title={state.excluded ? "Excluded: this filter is inverted" : undefined}
-                    onClick={() => {
-                      showLibrary();
-                      cycleList(platform.id, platform.id, platforms, setPlatforms);
-                    }}
+                    onClick={() => togglePlatform(platform.id)}
                   >
                     {platform.label}
                   </button>
@@ -1481,10 +1781,7 @@ export function WorldsView({
                     aria-pressed={state.pressed}
                     aria-label={state.excluded ? `${status} (excluded)` : undefined}
                     title={state.excluded ? "Excluded: this filter is inverted" : undefined}
-                    onClick={() => {
-                      showLibrary();
-                      cycleList(status.toLowerCase(), status, releaseStatuses, setReleaseStatuses);
-                    }}
+                    onClick={() => toggleRelease(status)}
                   >
                     {status}
                   </button>
@@ -1498,10 +1795,7 @@ export function WorldsView({
                 aria-pressed={chipState("favorited", favoritedOnly).pressed}
                 aria-label={exclude.includes("favorited") ? "Favorited (excluded)" : undefined}
                 title={exclude.includes("favorited") ? "Excluded: this filter is inverted" : undefined}
-                onClick={() => {
-                  showLibrary();
-                  cycleFlag("favorited", favoritedOnly, setFavoritedOnly);
-                }}
+                onClick={() => toggleFlag("favorited", favoritedOnly, "favoritedOnly")}
               >
                 Favorited
               </button>
@@ -1515,10 +1809,7 @@ export function WorldsView({
                     ? "Excluded: this filter is inverted"
                     : "Worlds with no visit recorded"
                 }
-                onClick={() => {
-                  showLibrary();
-                  cycleFlag("never_visited", neverVisited, setNeverVisited);
-                }}
+                onClick={() => toggleFlag("never_visited", neverVisited, "neverVisited")}
               >
                 Unvisited
               </button>
@@ -1532,10 +1823,7 @@ export function WorldsView({
                     ? "Excluded: this filter is inverted"
                     : "Worlds with none of your tags"
                 }
-                onClick={() => {
-                  showLibrary();
-                  cycleFlag("untagged", untagged, setUntagged);
-                }}
+                onClick={() => toggleFlag("untagged", untagged, "untagged")}
               >
                 Untagged
               </button>
@@ -1556,9 +1844,16 @@ export function WorldsView({
             ref={searchRef}
             className="search"
             value={queryDraft}
-            placeholder={searchMode === "vrchat" ? "Search VRChat by world name" : "Search worlds, #tags, AND / OR / NOT"}
+            placeholder={searchMode === "library" ? "Search worlds, #tags, AND / OR / NOT" : searchLabel}
             onChange={(event) => setQueryDraft(event.target.value)}
-            aria-label={searchMode === "vrchat" ? "Search VRChat by world name" : "Search worlds"}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") {
+                event.preventDefault();
+                commitSearch();
+              }
+            }}
+            onBlur={commitSearch}
+            aria-label={searchLabel}
           />
           <div className="switcher" role="group" aria-label="Search source">
             <button
@@ -1571,9 +1866,25 @@ export function WorldsView({
             </button>
             <button
               type="button"
+              className={searchMode === "visited" ? "on" : undefined}
+              aria-pressed={searchMode === "visited"}
+              onClick={() => {
+                if (searchMode !== "visited") {
+                  go({ ...leaveDetail(), searchMode: "visited", queryDraft: visitedQuery, anchor: TOP_ANCHOR });
+                }
+              }}
+            >
+              Visited
+            </button>
+            <button
+              type="button"
               className={searchMode === "vrchat" ? "on" : undefined}
               aria-pressed={searchMode === "vrchat"}
-              onClick={() => setSearchMode("vrchat")}
+              onClick={() => {
+                if (searchMode !== "vrchat") {
+                  go(searchMode === "visited" ? { ...leaveDetail(), searchMode: "vrchat", queryDraft: remoteQuery } : { searchMode: "vrchat" });
+                }
+              }}
             >
               VRChat
             </button>
@@ -1588,7 +1899,7 @@ export function WorldsView({
             />
           ) : null}
         </div>
-        {searchMode === "vrchat" ? <p className="hint search-hint">Library filters are paused.</p> : null}
+        {searchMode !== "library" ? <p className="hint search-hint">Library filters are paused.</p> : null}
         {searchMode === "library" && (tags.length > 0 || filtersActive) ? (
           <div className="chip-row active-tags">
             {authorName ? (
@@ -1596,10 +1907,7 @@ export function WorldsView({
                 type="button"
                 className="tag-pill on"
                 aria-label={`Remove ${authorName}`}
-                onClick={() => {
-                  setAuthorId("");
-                  setAuthorName("");
-                }}
+                onClick={() => go({ authorId: "", authorName: "", anchor: TOP_ANCHOR })}
               >
                 <span className="tag-leaf">{authorName}</span>
                 <span className="tag-pill-mark" aria-hidden="true">
@@ -1613,7 +1921,9 @@ export function WorldsView({
                 type="button"
                 className="tag-pill on"
                 aria-label={`Remove ${tag}`}
-                onClick={() => setTags(tags.filter((item) => item !== tag))}
+                onClick={() =>
+                  go({ ...leaveDetail(), tags: tags.filter((item) => item !== tag), anchor: TOP_ANCHOR })
+                }
               >
                 <TagName name={tag} />
                 <span className="tag-pill-mark" aria-hidden="true">
@@ -1628,7 +1938,7 @@ export function WorldsView({
             ) : null}
           </div>
         ) : null}
-        {searchMode === "library" && selection.active ? (
+        {searchMode === "library" && rowsReady && selection.active ? (
           <SelectionBar
             count={selection.selected.size}
             tags={selectionTags}
@@ -1654,11 +1964,13 @@ export function WorldsView({
                   : remoteQuery.length < 2
                     ? null
                     : `${remoteHits.length} ${remoteHits.length === 1 ? "world" : "worlds"}`
+              : searchMode === "visited"
+                ? recentVisits ? `${visitedWorlds.length} ${visitedWorlds.length === 1 ? "world" : "worlds"} · Most recent first` : visitError ? null : "Loading visits…"
               : selection.active
                 ? null
-                : loadedOnce
+                : rowsReady
                   ? countLabel
-                  : "Loading library…"}
+                  : libraryError ? null : "Loading library…"}
           </span>
           <div className="meta-side">
             {notice ? <span className="notice">{notice}</span> : null}
@@ -1669,9 +1981,8 @@ export function WorldsView({
                 value={sort}
                 aria-label="Sort"
                 onChange={(event) => {
-                  setSort(event.target.value as SortKey);
                   // Each key starts at its natural direction.
-                  setSortDesc(false);
+                  go({ sort: event.target.value as SortKey, sortDesc: false, anchor: TOP_ANCHOR });
                 }}
               >
                 <option value="added">Recently added</option>
@@ -1692,11 +2003,15 @@ export function WorldsView({
               aria-label="Sort direction"
               aria-pressed={sortDesc}
               title={sortArrow(sort, sortDesc) === "\u2193" ? "Descending" : "Ascending"}
-              onClick={() => setSortDesc((value) => !value)}
+              onClick={() => go({ sortDesc: !sortDesc, anchor: TOP_ANCHOR })}
             >
               {sortArrow(sort, sortDesc)}
             </button>
-            <div className="switcher" role="group" aria-label="Library layout">
+            </>
+            ) : null}
+            {searchMode !== "vrchat" ? (
+            <>
+            <div className="switcher" role="group" aria-label={searchMode === "visited" ? "Visited layout" : "Library layout"}>
               <button
                 type="button"
                 className={layout === "list" ? "on" : undefined}
@@ -1756,18 +2071,29 @@ export function WorldsView({
                 query={remoteQuery}
                 hits={remoteHits}
                 loading={remoteLoading || remoteSignedIn === null}
-                error={remoteError}
-                hasMore={remoteHasMore}
-                addingId={remoteAddingId}
+                error={remote.error}
+                hasMore={remote.hasMore}
+                addingId={addingWorldId}
                 openingId={remoteOpeningId}
                 selectedId={selectedId}
-                onAdd={(hit) => void addRemote(hit)}
+                onAdd={(hit) => void addById(hit.id)}
                 onOpen={(hit) => void openRemote(hit)}
-                onMore={() => void loadMoreRemote()}
+                onMore={remote.loadMore}
                 onOpenSettings={onOpenSettings}
               />
             )
-          ) : loadedOnce && worlds.length === 0 ? (
+          ) : searchMode === "visited" && (visitError || !visitedWorlds.length) ? (
+            <div className="empty">{visitError ?? (!recentVisits ? "Loading visits…" : visitedQuery.trim() ? "No visited worlds match your search." : "No visits recorded yet.")}</div>
+          ) : searchMode === "library" && !rowsReady ? (
+            <div className="empty">
+              {libraryError ? (
+                <div role="alert">
+                  <p>{libraryError}</p>
+                  <button type="button" onClick={() => setLibraryTick((value) => value + 1)}>Retry</button>
+                </div>
+              ) : "Loading worlds…"}
+            </div>
+          ) : searchMode === "library" && worlds.length === 0 ? (
             <div className="empty">
               {filtersActive
                 ? "No worlds match these filters."
@@ -1776,7 +2102,9 @@ export function WorldsView({
           ) : (
             <WorldResults
               ref={resultsRef}
-              worlds={worlds}
+              worlds={searchMode === "visited" ? visitedWorlds : worlds}
+              onAdd={addById}
+              addingId={addingWorldId}
               layout={layout}
               cardSize={cardSize}
               active={active}
@@ -1817,24 +2145,31 @@ export function WorldsView({
           }}
         />
       ) : null}
+      {/* The `palette-` key prefix is load-bearing: the drawer below is keyed on
+          the same world id, so right-clicking a world that is also open in the
+          drawer gave React two siblings with an identical key. That clash made
+          reconciliation lose the portal's DOM node, and the picker was left
+          orphaned in `body` with no fiber pointing at it — on screen forever and
+          dismissed by nothing, because every handler it owned went with it. */}
       {cardPaletteId && cardPaletteWorld ? (
         <TagPaletteDialog
-          key={cardPaletteWorld.id}
+          key={`palette-${cardPaletteWorld.id}`}
           id={cardPaletteDialogId}
           anchorRef={cardPalettePlacement === "right" ? cardMenuAnchor : cardPaletteAnchor}
           placement={cardPalettePlacement}
           tags={cardPaletteWorld.userTags}
           busy={busyWorlds.has(cardPaletteWorld.id)}
-          onChange={(next) => void saveTags(cardPaletteWorld.id, next, false)}
+          onChange={(next) => void saveTags(cardPaletteWorld.id, next)}
           onClose={closeCardPalette}
         />
       ) : null}
       {selected ? (
         <WorldDrawer
-          key={drawerKey}
+          key={selected.id}
+          drawerRef={drawerRef}
           world={selected}
-          busy={previewing ? remoteAddingId === selected.id : busyWorlds.has(selected.id)}
-          onOpenPicture={onOpenPicture}
+          busy={previewing ? addingWorldId === selected.id : busyWorlds.has(selected.id)}
+          onOpenPicture={onOpenPicture ? (path) => onOpenPicture(path, selected.id, selected.name) : undefined}
           onOpenWorldGallery={onOpenWorldGallery}
           closing={closing}
           pinned={drawerPinned}
@@ -1857,21 +2192,7 @@ export function WorldsView({
           preview={previewing}
           onAdd={() => {
             if (selected) {
-              void addRemote({
-                id: selected.id,
-                name: selected.name,
-                authorId: selected.authorId,
-                authorName: selected.authorName,
-                favorites: selected.apiFavoriteCount,
-                visits: selected.visits,
-                thumbnailUrl: selected.thumbnailImageUrl,
-                description: selected.description,
-                capacity: selected.capacity,
-                publicationDate: selected.publicationDate,
-                platforms: selected.platforms,
-                authorTags: [],
-                inLibrary: false,
-              });
+              void addById(selected.id);
             }
           }}
         />

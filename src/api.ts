@@ -53,8 +53,8 @@ export function worldGet(id: string): Promise<World> {
   return invoke("world_get", { id });
 }
 
-export function worldThumbnail(id: string): Promise<string | null> {
-  return invoke("world_thumbnail", { id });
+export function worldThumbnail(id: string, repair = false): Promise<string | null> {
+  return invoke("world_thumbnail", repair ? { id, repair } : { id });
 }
 
 export function worldAdd(input: string): Promise<AddOutcome> {
@@ -295,8 +295,8 @@ export function worldVisitHistory(id: string, limit?: number): Promise<VisitEntr
   return invoke("world_visit_history", { id, limit });
 }
 
-export function visitsRecent(limit?: number): Promise<RecentVisit[]> {
-  return invoke("visits_recent", { limit });
+export function visitsRecent(limit?: number | "all"): Promise<RecentVisit[]> {
+  return invoke("visits_recent", limit === "all" ? { all: true } : { limit });
 }
 
 /** Whether VRCX's database can be found, and how much was imported before. */
