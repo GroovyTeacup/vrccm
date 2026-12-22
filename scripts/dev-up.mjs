@@ -1,119 +1,96 @@
 #!/usr/bin/env node
-/**
- * Start the app with the dev bridge and wait until it is actually usable.
- *
- * This exists so the same thing is not retyped as a PowerShell one-liner: the
- * inline version needed a background process, a redirect to a log file, and a
- * polling loop over `Get-NetTCPConnection`, and its quoting broke repeatedly.
- *
- *   node scripts/dev-up.mjs            # start, wait, print the URL
- *   node scripts/dev-up.mjs --fresh    # stop anything already running first
- *
- * The SteamVR overlay is part of every build. `--vr` is accepted and ignored.
- *
- * Exits non-zero if the bridge does not come up within the timeout, and prints
- * the tail of the dev log so the reason is visible without hunting for it.
+/** Start the app in the background and wait for the owned dev bridge.
+ *   node scripts/dev-up.mjs [--fresh] [--vr]
+ * The overlay is always built. --vr remains a no-op.
  */
-import { spawn } from "node:child_process";
-import { mkdirSync, openSync, readFileSync } from "node:fs";
+import { closeSync, mkdirSync, openSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { current, inspect, ready, recorded, root, runtime, validPort } from "./dev-lifecycle.mjs";
+import { stop } from "./dev-stop.mjs";
 
-const root = join(dirname(fileURLToPath(import.meta.url)), "..");
-const stateFile = join(root, ".cursor", "hooks", "state", "devbridge.json");
-const logFile = join(root, ".cursor", "hooks", "state", "dev.log");
-
-const argv = process.argv.slice(2);
-const port = process.env.VRCCM_DEV_BRIDGE_PORT ?? "1422";
-const debugPort = 9222;
-
-function recorded() {
-  try {
-    return JSON.parse(readFileSync(stateFile, "utf8"));
-  } catch {
-    return undefined;
-  }
+export function upOptions(argv) {
+  if (argv.some((arg) => arg !== "--fresh" && arg !== "--vr")) return null;
+  return { fresh: argv.includes("--fresh") };
 }
 
-async function probe(token) {
+function start(io) {
+  mkdirSync(dirname(io.logFile), { recursive: true });
+  const log = openSync(io.logFile, "a", 0o600);
   try {
-    const response = await fetch(`http://127.0.0.1:${port}/invoke`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-      body: JSON.stringify({ cmd: "capabilities", args: {} }),
-      signal: AbortSignal.timeout(1500),
+    // Spawn the actual owner, not npm/cmd: its PID must match the new record.
+    return io.spawn(process.execPath, [join(root, "scripts", "dev-bridge.mjs")], {
+      cwd: root, env: io.env, detached: true, windowsHide: true, stdio: ["ignore", log, log],
     });
-    return response.ok;
-  } catch {
-    return false;
+  } finally {
+    closeSync(log);
   }
 }
 
-async function portOpen(port) {
+
+async function debuggerStatus(io) {
   try {
-    await fetch(`http://127.0.0.1:${port}/json`, { signal: AbortSignal.timeout(1000) });
-    return true;
+    await io.fetch("http://127.0.0.1:9222/json", { redirect: "error", signal: AbortSignal.timeout(1000) });
+    return "http://127.0.0.1:9222";
   } catch {
-    return false;
+    return "not listening";
   }
 }
 
-if (argv.includes("--fresh")) {
-  const { stop } = await import("./dev-stop.mjs");
-  await stop({ quiet: false });
-}
-
-// Already up? Say so instead of starting a second copy, which would fail on the
-// Vite port and look like a crash.
-const existing = recorded();
-if (existing && (await probe(existing.token))) {
-  console.log("already running; reusing it");
-  console.log(`frontend: http://localhost:1420`);
-  console.log(`token:    ${existing.token}`);
-  process.exit(0);
-}
-
-mkdirSync(dirname(logFile), { recursive: true });
-const log = openSync(logFile, "a");
-const args = ["run", "dev:bridge"];
-const child = spawn(
-  process.platform === "win32" ? "npm run dev:bridge" : "npm",
-  process.platform === "win32" ? [] : args,
-  {
-    cwd: root,
-    detached: true,
-    shell: process.platform === "win32",
-    stdio: ["ignore", log, log],
-  },
-);
-child.unref();
-
-const started = Date.now();
-const deadline = started + 180_000;
-let lastReport = 0;
-while (Date.now() < deadline) {
-  await new Promise((resolve) => setTimeout(resolve, 400));
-  const state = recorded();
-  if (state && (await probe(state.token))) {
-    const seconds = ((Date.now() - started) / 1000).toFixed(1);
-    console.log(`ready in ${seconds}s`);
-    console.log(`frontend: http://localhost:1420`);
-    console.log(`bridge:   http://127.0.0.1:${port}`);
-    console.log(`token:    ${state.token}`);
-    console.log(`debugger: ${(await portOpen(debugPort)) ? `http://127.0.0.1:${debugPort}` : "not listening"}`);
-    process.exit(0);
+export async function up(argv, io = runtime()) {
+  const options = upOptions(argv);
+  const port = io.env.VRCCM_DEV_BRIDGE_PORT ?? "1422";
+  if (!options || !validPort(port)) {
+    io.log("Usage: node scripts/dev-up.mjs [--fresh] [--vr] (requires a valid bridge port)");
+    return 2;
   }
-  const waited = Math.round((Date.now() - started) / 1000);
-  if (waited >= lastReport + 20) {
-    lastReport = waited;
-    console.log(`still building... ${waited}s`);
+  try {
+    if (options.fresh) {
+      await stop({ strict: true }, io);
+    } else {
+      const { state, record } = await inspect(io);
+      if (state === "live" && String(record.port) === String(port) && await ready(io, record)) {
+        io.log("already running; reusing it");
+        io.log("frontend: http://localhost:1420");
+        return 0;
+      }
+      if (state !== "absent" && state !== "stale") throw new Error();
+    }
+    const child = start(io);
+    let exited = false;
+    child.once("error", () => { exited = true; });
+    child.once("exit", () => { exited = true; });
+    child.unref();
+    const started = io.now();
+    let lastReport = 0;
+    while (!exited && io.now() - started < 180_000) {
+      await io.sleep(400);
+      if (exited) break;
+      // An exclusive create can briefly be visible before its JSON is complete.
+      let record;
+      try { record = recorded(io); } catch { continue; }
+      if (record && (record.pid !== child.pid || String(record.port) !== String(port))) throw new Error();
+      if (record && await ready(io, record)) {
+        const debug = await debuggerStatus(io);
+        if (exited || !current(io, record) || io.pidStatus(record.pid) !== "live") break;
+        io.log(`ready in ${((io.now() - started) / 1000).toFixed(1)}s`);
+        io.log("frontend: http://localhost:1420");
+        io.log(`bridge:   http://127.0.0.1:${port}`);
+        io.log(`debugger: ${debug}`);
+        return 0;
+      }
+      const waited = Math.round((io.now() - started) / 1000);
+      if (waited >= lastReport + 20) {
+        lastReport = waited;
+        io.log(`still building... ${waited}s`);
+      }
+    }
+    // Old logs can contain bearer tokens. Don't echo them, even on failure.
+    io.log(`Development launcher ${exited ? "exited before readiness" : "not ready within 180s"}. See ${io.logFile}.`);
+  } catch {
+    io.log("Cannot verify the development launcher. Check the previous session before retrying.");
   }
+  return 1;
 }
 
-console.error(`bridge did not come up within 180s. Tail of ${logFile}:`);
-try {
-  console.error(readFileSync(logFile, "utf8").split("\n").slice(-25).join("\n"));
-} catch {
-  console.error("(no log)");
-}
-process.exit(1);
+if (process.argv[1] === fileURLToPath(import.meta.url)) process.exitCode = await up(process.argv.slice(2));

@@ -1,59 +1,31 @@
 #!/usr/bin/env node
-/**
- * Stop whatever `dev-up` started: the app, Vite, and the debugger.
- *
- * The inline version of this was a chain of `Get-Process` and
- * `Get-NetTCPConnection` piped into `Stop-Process`, which was easy to get subtly
- * wrong and hard to read.
- *
- *   node scripts/dev-stop.mjs
- */
-import { execFileSync } from "node:child_process";
+/** Only the owning dev-bridge launcher can stop its own child tree. */
+import { fileURLToPath } from "node:url";
+import { inspect, recorded, request, runtime } from "./dev-lifecycle.mjs";
 
-/** Kill whatever is listening on a port, if anything. */
-function killPort(port) {
-  if (process.platform === "win32") {
-    // `Get-NetTCPConnection` is the reliable way to map port -> pid on Windows.
-    const script = [
-      `$owners = (Get-NetTCPConnection -LocalPort ${port} -State Listen -ErrorAction SilentlyContinue).OwningProcess`,
-      "$owners | Sort-Object -Unique | ForEach-Object { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue }",
-    ].join("; ");
-    try {
-      execFileSync("powershell", ["-NoProfile", "-Command", script], { stdio: "ignore" });
-    } catch {
-      // Nothing listening, or already gone: both are fine.
-    }
-    return;
-  }
+export async function stop({ quiet = false, strict = false } = {}, io = runtime()) {
+  let result = { state: "unverified" };
   try {
-    execFileSync("sh", ["-c", `lsof -ti tcp:${port} | xargs -r kill -9`], { stdio: "ignore" });
+    const { state, record } = await inspect(io);
+    if (state === "absent" || state === "stale") result = { state };
+    if (state === "live" && await request(io, record, "stop") && !recorded(io) &&
+        await io.portClosed(record.port) === true) result = { state: "stopped", pid: record.pid };
   } catch {
-    // Same.
+    // Bad state, denied access and lost acknowledgements are not successful stops.
   }
+  const message = {
+    absent: "no recorded development bridge; nothing stopped",
+    stale: "removed stale development bridge record; no process stopped",
+    stopped: "recorded development launcher confirmed shutdown",
+    unverified: "cannot verify development launcher or shutdown; check the previous session manually",
+  }[result.state];
+  if (strict && result.state === "unverified") throw new Error(message);
+  if (!quiet) io.log(message);
+  return result;
 }
 
-/** Kill the app by name; it owns the bridge and the VR thread. */
-function killApp() {
-  try {
-    execFileSync(
-      "powershell",
-      ["-NoProfile", "-Command", "Get-Process vrccm -ErrorAction SilentlyContinue | Stop-Process -Force"],
-      { stdio: "ignore" },
-    );
-  } catch {
-    // Not running.
-  }
+export async function stopCli(io = runtime()) {
+  return (await stop({}, io)).state === "unverified" ? 2 : 0;
 }
 
-export async function stop({ quiet = false } = {}) {
-  killApp();
-  for (const port of [1420, 1421, 1422, 9222]) {
-    killPort(port);
-  }
-  if (!quiet) console.log("stopped app, vite, bridge and debugger");
-}
-
-// Only run when invoked directly, so dev-up can import `stop` without acting.
-if (process.argv[1] && process.argv[1].endsWith("dev-stop.mjs")) {
-  await stop();
-}
+if (process.argv[1] === fileURLToPath(import.meta.url)) process.exitCode = await stopCli();
